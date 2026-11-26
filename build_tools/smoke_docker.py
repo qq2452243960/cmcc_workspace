@@ -5,7 +5,7 @@ import time
 from uuid import uuid4
 
 
-PROBE = '''
+PROBE = r'''
 import json
 import os
 import re

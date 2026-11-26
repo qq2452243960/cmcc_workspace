@@ -1,4 +1,7 @@
 """Isolated WeChat channel; all activity requests run in Python."""
+from copy import deepcopy
+from hashlib import sha256
+import re
 from threading import RLock
 
 from flask import Blueprint, jsonify, render_template, request
@@ -7,9 +10,18 @@ from activities.checkin_common.client import WebCheckinClient, WebCheckinError, 
 from activities.checkin_common.scheduler import WebCheckinScheduler
 
 SCOPE = 'wechat-checkin:1021122301'
+ACCOUNTS_KEY = 'wechat-checkin-accounts'
 WECHAT_UA = ('Mozilla/5.0 (Linux; Android 16; 2210132C; wv) AppleWebKit/537.36 '
              '(KHTML, like Gecko) Version/4.0 Chrome/133.0.6943.143 Mobile Safari/537.36 '
              'MicroMessenger/8.0.63 WeChat/arm64 Weixin NetType/WIFI Language/zh_CN')
+
+
+def _mask_phone(phone):
+    return phone[:3] + '****' + phone[-4:]
+
+
+def _phone_id(phone):
+    return 'wx-' + sha256(phone.encode()).hexdigest()[:16]
 
 
 def client_for(provider, cache):
@@ -25,24 +37,141 @@ class WechatLoginManager(WebLoginManager):
 class Controller:
     def __init__(self, credentials, accounts, database):
         self.deleted = False
+        self.database = database
+        self.shared_credentials = credentials
+        self.shared_accounts = accounts
         self.cache = CredentialCache(database)
-        self.login = WechatLoginManager(credentials,self.cache)
         self.lock, self.auth_busy = RLock(), set()
-        self.scheduler = WebCheckinScheduler(credentials,accounts,storage=database,platform_id='wechat-checkin',
-            client_factory=lambda provider:client_for(provider,self.cache))
+        self.phones = {}
+        self._load_phones()
+        self.login = WechatLoginManager(self._credentials, self.cache)
+        self.scheduler = WebCheckinScheduler(
+            self._credentials, self._accounts, storage=database, platform_id='wechat-checkin',
+            client_factory=lambda provider: client_for(provider, self.cache),
+            independent=True, shared_references=self.shared_references,
+        )
+
+    def _load_phones(self):
+        saved = self.database.load_activity_data(ACCOUNTS_KEY) if self.database is not None else None
+        if isinstance(saved, dict):
+            for key, item in saved.items():
+                if isinstance(item, dict) and re.fullmatch(r'1[3-9]\d{9}', str(item.get('phone', ''))):
+                    phone = str(item['phone'])
+                    label = str(item.get('label') or '').strip()[:40]
+                    self.phones[key] = {'id': key, 'phone': phone, 'label': label}
+
+    def _save_phones(self):
+        if self.database is not None:
+            self.database.save_activity_data(ACCOUNTS_KEY, deepcopy(self.phones))
+
+    def _credentials(self, account_id):
+        with self.lock:
+            entry = self.phones.get(account_id)
+        if entry is not None:
+            return {'id': entry['id'], 'phone': entry['phone']}
+        value = self.shared_credentials(account_id) if callable(self.shared_credentials) else None
+        if isinstance(value, dict) and re.fullmatch(r'1[3-9]\d{9}', str(value.get('phone', ''))):
+            return {'id': account_id, 'phone': str(value['phone'])}
+        return None
+
+    def _accounts(self):
+        with self.lock:
+            entries = list(self.phones.values())
+        rows = []
+        for entry in entries:
+            snapshot = {'id': entry['id'], 'phone': entry['phone']}
+            logged_in = self.cache.load(SCOPE, snapshot) is not None
+            masked = _mask_phone(entry['phone'])
+            rows.append({
+                'id': entry['id'],
+                'name': entry['label'] or masked,
+                'phone_masked': masked,
+                'status': 'active',
+                'channel_logged_in': logged_in,
+            })
+        return rows
+
+    def shared_references(self):
+        if not callable(self.shared_accounts):
+            return []
+        existing_masks = set()
+        with self.lock:
+            existing_phones = {item['phone'] for item in self.phones.values()}
+        refs = []
+        for account in self.shared_accounts():
+            cred = self.shared_credentials(account['id']) if callable(self.shared_credentials) else None
+            phone = str(cred.get('phone', '')) if isinstance(cred, dict) else ''
+            if phone and phone in existing_phones:
+                continue
+            refs.append({
+                'id': account['id'],
+                'label': account.get('name') or account.get('phone_masked', ''),
+                'phone_masked': account.get('phone_masked', ''),
+            })
+        return refs
+
+    def add_account(self, *, phone='', label='', shared_id=''):
+        phone = str(phone or '').strip()
+        label = str(label or '').strip()[:40]
+        if shared_id and not phone:
+            cred = self.shared_credentials(shared_id) if callable(self.shared_credentials) else None
+            if not isinstance(cred, dict) or not re.fullmatch(r'1[3-9]\d{9}', str(cred.get('phone', ''))):
+                raise WebCheckinError('未找到该参考账号的有效手机号，请手动输入手机号。', 'ACCOUNT_MISSING', 404)
+            phone = str(cred['phone'])
+            if not label and callable(self.shared_accounts):
+                ref = next((a for a in self.shared_accounts() if a['id'] == shared_id), None)
+                if ref:
+                    label = str(ref.get('name') or '').strip()[:40]
+        if not re.fullmatch(r'1[3-9]\d{9}', phone):
+            raise WebCheckinError('请输入有效的 11 位中国大陆手机号。', 'INVALID_PHONE', 400)
+        account_id = _phone_id(phone)
+        with self.lock:
+            if account_id in self.phones:
+                if label and not self.phones[account_id]['label']:
+                    self.phones[account_id]['label'] = label
+                    self._save_phones()
+                entry = dict(self.phones[account_id])
+            else:
+                entry = {'id': account_id, 'phone': phone, 'label': label}
+                self.phones[account_id] = entry
+                self._save_phones()
+        return {'id': entry['id'], 'label': entry['label'] or _mask_phone(phone),
+                'phone_masked': _mask_phone(phone), 'message': '手机号已加入微信渠道独立列表，请使用短信登录。'}
+
+    def remove_account(self, account_id):
+        if not isinstance(account_id, str) or not account_id:
+            raise WebCheckinError('请选择需要移除的微信渠道号码。', 'INVALID_OPERATION', 400)
+        with self.lock:
+            if account_id not in self.phones:
+                raise WebCheckinError('该号码不在微信渠道列表中。', 'ACCOUNT_MISSING', 404)
+            if account_id in self.auth_busy or self.scheduler.busy_login(account_id):
+                raise WebCheckinError('该号码正在登录或签到，请稍候再移除。', 'ACCOUNT_BUSY', 409)
+            self.phones.pop(account_id)
+            self._save_phones()
+        self.scheduler.forget(account_id)
+        self.login.forget(account_id)
+        return {'message': '已从微信渠道移除该号码及本渠道记录。'}
+
+    def _ensure_auth_account(self, account_id):
+        with self.lock:
+            if account_id in self.phones:
+                return account_id
+        # Backward-compatible path when caller passes a reference ID directly.
+        cred = self.shared_credentials(account_id) if callable(self.shared_credentials) else None
+        if isinstance(cred, dict) and re.fullmatch(r'1[3-9]\d{9}', str(cred.get('phone', ''))):
+            return account_id
+        raise WebCheckinError('该渠道号码不存在，请先添加手机号。', 'ACCOUNT_MISSING', 404)
 
     def metadata(self):
         return {'active':not self.deleted,'ended':False,'server_time':self.scheduler.now().isoformat()}
 
     def busy_login(self, login_id):
-        with self.lock:
-            return login_id in self.auth_busy or self.scheduler.busy_login(login_id)
+        # WeChat channel is completely independent of the shared APP account pool.
+        return False
 
     def forget(self, login_id):
-        if self.busy_login(login_id):
-            raise WebCheckinError('微信渠道正在处理此账号，请稍候再退出。','ACCOUNT_BUSY',409)
-        self.scheduler.forget(login_id)
-        self.login.forget(login_id)
+        # Exiting or rotating a shared APP account must never clear WeChat channel state.
+        return None
 
     def stop(self, wait=True):
         self.scheduler.shutdown(wait=wait)
@@ -76,6 +205,24 @@ def register(app, credentials, accounts, storage):
     def status():
         return jsonify(controller.scheduler.status())
 
+    @blueprint.post('/api/checkin-wechat/accounts')
+    def add_account():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            raise WebCheckinError('请输入手机号或选择参考号码。', 'INVALID_OPERATION', 400)
+        return jsonify(controller.add_account(
+            phone=payload.get('phone', ''),
+            label=payload.get('label', ''),
+            shared_id=payload.get('shared_id', ''),
+        ))
+
+    @blueprint.post('/api/checkin-wechat/accounts/remove')
+    def remove_account():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            raise WebCheckinError('请选择需要移除的号码。', 'INVALID_OPERATION', 400)
+        return jsonify(controller.remove_account(payload.get('id')))
+
     @blueprint.post('/api/checkin-wechat/settings')
     def settings():
         return jsonify(controller.scheduler.update_settings(request.get_json()))
@@ -92,12 +239,11 @@ def register(app, credentials, accounts, storage):
     def authenticate():
         payload = request.get_json()
         if not isinstance(payload,dict) or not isinstance(payload.get('id'),str):
-            raise WebCheckinError('请选择需要授权的共享账号。','INVALID_OPERATION',400)
-        login_id = payload['id']
-        controller.scheduler._account(login_id)
+            raise WebCheckinError('请选择需要登录的微信渠道号码。','INVALID_OPERATION',400)
+        login_id = controller._ensure_auth_account(payload['id'])
         with controller.lock:
-            if controller.busy_login(login_id):
-                raise WebCheckinError('该账号正在处理登录，请稍候。','ACCOUNT_BUSY',409)
+            if login_id in controller.auth_busy or controller.scheduler.busy_login(login_id):
+                raise WebCheckinError('该号码正在处理登录或签到，请稍候。','ACCOUNT_BUSY',409)
             controller.auth_busy.add(login_id)
         try:
             if request.path.endswith('/sms'):

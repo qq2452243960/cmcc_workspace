@@ -1,4 +1,4 @@
-import { ApiError } from '../core/http';
+import { ApiError, checkWorkspaceResponseHeaders } from '../core/http';
 import type { AccountPublic } from './types';
 
 export interface RechargePrizeItem {
@@ -103,6 +103,7 @@ export interface RechargeInviteResponse {
 }
 
 let cachedCsrfToken: string | null = null;
+let pendingCsrfRefresh: Promise<string> | null = null;
 
 function readCsrfFromDom(): string {
   if (cachedCsrfToken) return cachedCsrfToken;
@@ -123,17 +124,44 @@ export function ensureRechargeCsrf(): Promise<string> {
 }
 
 async function refreshCsrfToken(base: string): Promise<string> {
-  const res = await fetch(`${base}/`, { credentials: 'same-origin', cache: 'no-store' });
-  if (!res.ok) return '';
-  const html = await res.text();
-  const match = html.match(/<meta\s+name="csrf-token"\s+content="([^"]+)"/i);
-  if (match?.[1]) {
-    cachedCsrfToken = match[1];
-    const meta = document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]');
-    if (meta) meta.content = match[1];
-    return match[1];
+  if (pendingCsrfRefresh) return pendingCsrfRefresh;
+  pendingCsrfRefresh = (async () => {
+    const res = await fetch(`${base}/`, { credentials: 'same-origin', cache: 'no-store' });
+    checkWorkspaceResponseHeaders(res);
+    if (!res.ok) return '';
+    const html = await res.text();
+    const match = html.match(/<meta\s+name="csrf-token"\s+content="([^"]+)"/i);
+    if (match?.[1]) {
+      cachedCsrfToken = match[1];
+      const meta = document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]');
+      if (meta) meta.content = match[1];
+      return match[1];
+    }
+    return '';
+  })().finally(() => {
+    pendingCsrfRefresh = null;
+  });
+  return pendingCsrfRefresh;
+}
+
+async function parseRechargeJson(response: Response): Promise<Record<string, unknown>> {
+  const contentType = response.headers.get('Content-Type') ?? '';
+  if (!contentType.includes('application/json')) {
+    throw new ApiError(
+      `本机服务返回异常（HTTP ${response.status}），请稍后重试。`,
+      response.status,
+      'NON_JSON_RESPONSE',
+    );
   }
-  return '';
+  try {
+    return (await response.json()) as Record<string, unknown>;
+  } catch {
+    throw new ApiError(
+      `本机服务响应无法解析（HTTP ${response.status}），请稍后重试。`,
+      response.status,
+      'NON_JSON_RESPONSE',
+    );
+  }
 }
 
 export async function rechargeApiRequest<T>(
@@ -164,13 +192,9 @@ export async function rechargeApiRequest<T>(
   }
   let response = await attempt(csrfToken);
 
-  if (response.headers.get('X-Workspace-Access')) {
-    const next = encodeURIComponent(window.location.pathname + window.location.search);
-    window.location.replace(`/access?next=${next}`);
-    throw new ApiError('需要验证工作台访问密码。', response.status, 'WORKSPACE_ACCESS_REQUIRED');
-  }
+  checkWorkspaceResponseHeaders(response);
 
-  let payload = (await response.json()) as Record<string, unknown>;
+  let payload = await parseRechargeJson(response);
 
   // F-09: handle 403 CSRF_REJECTED cleanly; only retry idempotent reads/refreshes once, NEVER writes
   if (
@@ -181,7 +205,8 @@ export async function rechargeApiRequest<T>(
     const fresh = await refreshCsrfToken(base);
     if (fresh) {
       response = await attempt(fresh);
-      payload = (await response.json()) as Record<string, unknown>;
+      checkWorkspaceResponseHeaders(response);
+      payload = await parseRechargeJson(response);
     }
   }
 

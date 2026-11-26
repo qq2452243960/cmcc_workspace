@@ -85,23 +85,29 @@ def _windows_addresses():
     function = c.WinDLL('iphlpapi').GetAdaptersAddresses
     function.argtypes = [w.ULONG,w.ULONG,c.c_void_p,c.POINTER(Adapter),c.POINTER(w.ULONG)]
     function.restype = w.ULONG
-    size = w.ULONG()
-    result = function(socket.AF_UNSPEC,14,None,None,c.byref(size))
-    if result == 232:
-        return []
-    if result != 111:
-        raise OSError(result,'无法读取网卡地址')
-    buffer = c.create_string_buffer(size.value)
-    first = c.cast(buffer,c.POINTER(Adapter))
-    result = function(socket.AF_UNSPEC,14,None,first,c.byref(size))
-    if result:
-        raise OSError(result,'无法读取网卡地址')
+    size = w.ULONG(15 * 1024)
+    buffer = None
+    first = None
+    for _ in range(4):
+        buffer = c.create_string_buffer(max(size.value, 1))
+        first = c.cast(buffer,c.POINTER(Adapter))
+        result = function(socket.AF_UNSPEC,14,None,first,c.byref(size))
+        if result == 0:
+            break
+        if result == 232:
+            return []
+        if result != 111:
+            raise OSError(result,'无法读取网卡地址')
+    else:
+        raise OSError(111,'无法读取网卡地址')
     rows, adapter = [], first
     while adapter:
         value = adapter.contents
         # RAS creates a new adapter GUID on redial; the connection profile name
         # remains stable. Physical/virtual NICs retain their adapter GUID.
-        identity = 'ppp:'+value.friendly if value.kind == 23 else value.name.decode('ascii')
+        friendly = value.friendly or ''
+        adapter_name = value.name.decode('ascii', 'ignore') if value.name else ''
+        identity = ('ppp:'+friendly if friendly else 'ppp:'+adapter_name) if value.kind == 23 else adapter_name
         address = value.unicast if value.status == 1 else None
         while address:
             item = address.contents.address
@@ -110,7 +116,7 @@ def _windows_addresses():
             if family in (socket.AF_INET,socket.AF_INET6):
                 offset,length = (4,4) if family == socket.AF_INET else (8,16)
                 rows.append({'address':socket.inet_ntop(family,raw[offset:offset+length]),
-                    'interface_id':identity,'interface_name':value.friendly})
+                    'interface_id':identity,'interface_name':friendly})
             address = address.contents.next
         adapter = value.next
     return rows

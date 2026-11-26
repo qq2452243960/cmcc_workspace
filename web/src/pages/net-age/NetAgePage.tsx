@@ -34,7 +34,7 @@ import type {
 import type { AccountPublic } from '../../api/types';
 import { AccountRail } from '../../components/AccountRail';
 import { ApiError } from '../../core/http';
-import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../shell/events';
+import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../core/events';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
 
 const { Text, Title } = Typography;
@@ -110,44 +110,48 @@ export function NetAgePage() {
     }
   }, []);
 
-  useEffect(
-    () => () => {
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      queryVersionRef.current += 1;
       clearPolls();
       clearSmsTimer();
-    },
-    [clearPolls, clearSmsTimer],
-  );
+    };
+  }, [clearPolls, clearSmsTimer]);
 
   const pollSurprise = useCallback(async (id: string, version: number) => {
-    if (version !== queryVersionRef.current || currentIdRef.current !== id) return;
+    if (!mountedRef.current || version !== queryVersionRef.current || currentIdRef.current !== id) return;
     if (surpriseTimerRef.current !== null) {
       window.clearTimeout(surpriseTimerRef.current);
       surpriseTimerRef.current = null;
     }
     try {
       const data = await fetchNetAgeSurpriseAuto();
-      if (version !== queryVersionRef.current || currentIdRef.current !== id) return;
+      if (!mountedRef.current || version !== queryVersionRef.current || currentIdRef.current !== id) return;
       setSurprise(data);
       setSurpriseError('');
       if (data.accounts.find((a) => a.id === id)?.running) {
         surpriseTimerRef.current = window.setTimeout(() => void pollSurprise(id, version), 1500);
       }
     } catch (error) {
-      if (version === queryVersionRef.current) {
+      if (mountedRef.current && version === queryVersionRef.current) {
         setSurpriseError(error instanceof Error ? error.message : '惊喜礼状态读取失败。');
       }
     }
   }, []);
 
   const pollSeven = useCallback(async (id: string, announce: boolean, version: number) => {
-    if (version !== queryVersionRef.current || currentIdRef.current !== id) return;
+    if (!mountedRef.current || version !== queryVersionRef.current || currentIdRef.current !== id) return;
     if (sevenTimerRef.current !== null) {
       window.clearTimeout(sevenTimerRef.current);
       sevenTimerRef.current = null;
     }
     try {
       const data = await fetchSevenDayStatus();
-      if (version !== queryVersionRef.current || currentIdRef.current !== id) return;
+      if (!mountedRef.current || version !== queryVersionRef.current || currentIdRef.current !== id) return;
       setSevenDay(data);
       if (data?.accounts.find((a) => a.id === id)?.running) {
         sevenTimerRef.current = window.setTimeout(
@@ -156,7 +160,7 @@ export function NetAgePage() {
         );
       }
     } catch (error) {
-      if (announce && version === queryVersionRef.current) {
+      if (mountedRef.current && announce && version === queryVersionRef.current) {
         setFeedback(error instanceof Error ? error.message : '七日打卡状态读取失败。');
       }
     }

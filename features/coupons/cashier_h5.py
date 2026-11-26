@@ -146,6 +146,8 @@ class CouponCashierH5:
         except (ValueError, TypeError, KeyError) as error:
             raise CouponCashierError('官方订单响应无法解析，本次没有继续付款。', 'CASHIER_FORMAT') from error
         flow.current()
+        if not auth and str(result.get('returnCode')) == '401':
+            raise CouponCashierError('官方订单会话已失效。', 'CASHIER_SESSION_EXPIRED', 401)
         if str(result.get('returnCode')) != '0':
             code = str(result.get('returnCode', 'unknown'))
             code = code if re.fullmatch(r'[A-Za-z0-9_-]{1,32}', code) else 'unknown'
@@ -270,9 +272,8 @@ class CouponCashierH5:
             def read_candidate():
                 rows = [row for row in self._list_orders(flow) if str(row.get('orderType')) == '004']
                 record = next((row for row in rows if order_id and str(row.get('orderId')) == order_id), None)
-                if record is None:
-                    record = next((row for row in rows if str(row.get('status')) == '17'), None)
-                if record is None:
+                matched_local = record is not None
+                if record is None and not order_id:
                     cutoff = datetime.now(SHANGHAI) - timedelta(hours=window_hours)
                     for row in rows:
                         if str(row.get('status')) == '10':
@@ -285,9 +286,12 @@ class CouponCashierH5:
                     return None
                 _, detail, summary = self._read_record_detail(flow, record, None)
                 credit = _amount(detail.get('chargeFee') or detail.get('charge') or detail.get('chargeChoseFee'))
+                coupon_linked = bool(matched_local or detail.get('pCardNo') or detail.get('pcardNo')
+                                     or detail.get('couponNo') or detail.get('couponId'))
                 return {**summary, 'credit_amount': format(credit, '.2f'),
                         'created_at_text': str(detail.get('createTime') or record.get('createTime') or ''),
-                        'cancellable': summary['payable']}
+                        'matched_local': matched_local, 'coupon_linked': coupon_linked,
+                        'cancellable': summary['payable'] and coupon_linked}
 
             return self._with_bearer(flow, read_candidate)
 
@@ -313,7 +317,13 @@ class CouponCashierH5:
                     raise CouponCashierError('取消订单请求结果待核实，请点击“核对官方订单状态”确认，本次不会自动重发。',
                                              'CASHIER_CANCEL_UNKNOWN', 502) from error
                 raise
-            _, _, verified = self._read_order(flow, order_id, None)
+            try:
+                _, _, verified = self._read_order(flow, order_id, None)
+            except CouponCashierError as error:
+                if error.code in ('CASHIER_NETWORK', 'CASHIER_HTTP', 'CASHIER_FORMAT'):
+                    raise CouponCashierError('取消订单请求已提交，但核对最新订单状态失败，请点击“核对官方订单状态”确认。',
+                                             'CASHIER_CANCEL_UNCONFIRMED', 502) from error
+                raise
             if self.cache is not None:
                 self.cache.sync(flow.client)
             if not verified['closed']:

@@ -28,7 +28,7 @@ import type {
 import type { AccountPublic } from '../../api/types';
 import { CouponCaptchaFrame } from '../../components/CouponCaptchaFrame';
 import { ApiError, copyToClipboard } from '../../core/http';
-import { buildAccountManagerUrl } from '../../shell/events';
+import { buildAccountManagerUrl } from '../../core/events';
 
 const { Paragraph, Text } = Typography;
 
@@ -182,6 +182,8 @@ export function CouponUseModal({
   const [reloginResume, setReloginResume] = useState<
     null | 'prepare' | 'payment' | 'status' | 'locked' | 'cancel'
   >(null);
+  const reloginResumeRef = useRef(reloginResume);
+  reloginResumeRef.current = reloginResume;
   const [reloginBusy, setReloginBusy] = useState(false);
 
   const [infoMessage, setInfoMessage] = useState('');
@@ -286,7 +288,7 @@ export function CouponUseModal({
         if (error instanceof ApiError) {
           onApplyAccount(error.data.account as AccountPublic | undefined, loginIdRef.current);
           if (LOGIN_REQUIRED_CODES.has(error.code)) {
-            void triggerRelogin('status', gen, !reloginResume);
+            void triggerRelogin('status', gen, !reloginResumeRef.current);
             return;
           }
         }
@@ -296,7 +298,7 @@ export function CouponUseModal({
         if (gen === generationRef.current) setBusy(false);
       }
     },
-    [onApplyAccount, onOrderClosed, onOrderStatusUpdated, reloginResume, triggerRelogin],
+    [onApplyAccount, onOrderClosed, onOrderStatusUpdated, triggerRelogin],
   );
 
   const loadPaymentInternal = useCallback(
@@ -353,7 +355,7 @@ export function CouponUseModal({
         if (error instanceof ApiError) {
           onApplyAccount(error.data.account as AccountPublic | undefined, loginIdRef.current);
           if (LOGIN_REQUIRED_CODES.has(error.code)) {
-            void triggerRelogin('payment', gen, !reloginResume);
+            void triggerRelogin('payment', gen, !reloginResumeRef.current);
             return;
           }
         }
@@ -363,7 +365,7 @@ export function CouponUseModal({
         if (gen === generationRef.current) setBusy(false);
       }
     },
-    [onApplyAccount, onOrderClosed, onOrderStatusUpdated, reloginResume, triggerRelogin],
+    [onApplyAccount, onOrderClosed, onOrderStatusUpdated, triggerRelogin],
   );
 
   const loadLockedInternal = useCallback(
@@ -410,7 +412,7 @@ export function CouponUseModal({
         if (error instanceof ApiError) {
           onApplyAccount(error.data.account as AccountPublic | undefined, loginIdRef.current);
           if (LOGIN_REQUIRED_CODES.has(error.code)) {
-            void triggerRelogin('locked', gen, !reloginResume);
+            void triggerRelogin('locked', gen, !reloginResumeRef.current);
             return;
           }
         }
@@ -420,7 +422,7 @@ export function CouponUseModal({
         if (gen === generationRef.current) setBusy(false);
       }
     },
-    [loadPaymentInternal, onApplyAccount, reloginResume, triggerRelogin],
+    [loadPaymentInternal, onApplyAccount, triggerRelogin],
   );
 
   const runPrepare = useCallback(
@@ -479,7 +481,7 @@ export function CouponUseModal({
         if (error instanceof ApiError) {
           onApplyAccount(error.data.account as AccountPublic | undefined, loginIdRef.current);
           if (LOGIN_REQUIRED_CODES.has(error.code)) {
-            void triggerRelogin('prepare', gen, !reloginResume);
+            void triggerRelogin('prepare', gen, !reloginResumeRef.current);
             return;
           }
         }
@@ -496,7 +498,6 @@ export function CouponUseModal({
       onApplyAccount,
       onClose,
       onSuccessToast,
-      reloginResume,
       triggerRelogin,
     ],
   );

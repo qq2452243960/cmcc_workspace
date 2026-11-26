@@ -50,10 +50,17 @@ function render(){
     if(state==='login_required'||account.activity_login_required){const login=node('button','primary','短信登录');login.type='button';login.disabled=busy;login.addEventListener('click',()=>openLogin(account.id));actions.append(login);}
     else{const signin=node('button','secondary','签到');signin.type='button';signin.disabled=busy||complete||account.today_signed===true||state==='ineligible';signin.addEventListener('click',()=>run(account.id,'signin'));actions.append(signin);}
     const history=node('button','quiet','记录');history.type='button';history.addEventListener('click',()=>{historyId=account.id;renderHistory();$('web-checkin-history').showModal();});actions.append(history);
+    if(wechat&&model.independent){const remove=node('button','quiet','移除');remove.type='button';remove.disabled=busy;remove.addEventListener('click',()=>removeAccount(account.id));actions.append(remove);}
     actionsCell.append(actions);row.append(identity,today,count,recent,next,actionsCell);return row;
   });
-  if(!rows.length){const row=node('tr'),cell=node('td','checkin-empty',model.accounts.length?'当前筛选下没有账号。':'共享账号池为空，请先从左侧“账号管理”添加账号。');cell.colSpan=6;row.append(cell);rows.push(row);}
+  if(!rows.length){const row=node('tr'),cell=node('td','checkin-empty',model.accounts.length?'当前筛选下没有账号。':(wechat?'尚未添加微信渠道手机号，请点击上方“添加手机号”。':'共享账号池为空，请先从左侧“账号管理”添加账号。'));cell.colSpan=6;row.append(cell);rows.push(row);}
   $('web-checkin-accounts').replaceChildren(...rows);
+  if($('web-checkin-add-ref')){
+    const currentRef=$('web-checkin-add-ref').value;
+    const options=[node('option','','手动输入手机号')];options[0].value='';
+    for(const ref of model.shared_references||[]){const opt=node('option','',`${ref.label} · ${ref.phone_masked}`);opt.value=ref.id;options.push(opt);}
+    $('web-checkin-add-ref').replaceChildren(...options);$('web-checkin-add-ref').value=currentRef;
+  }
   $('web-checkin-warning').textContent=model.warning||'';$('web-checkin-warning').hidden=!model.warning;
   $('web-checkin-sync').textContent='北京时间 · 最近同步 '+dateText(model.server_time);
   $('web-checkin-settings-open').disabled=false;
@@ -71,11 +78,15 @@ async function run(id,kind){
   try{await api('/api/checkin-web/run',{id,kind});await refreshLocal();}
   catch(error){feedback(error.message);}
 }
+async function removeAccount(id){
+  try{const res=await api('/api/checkin-web/accounts/remove',{id});await refreshLocal();feedback(res.message||'已移除号码。',true);}
+  catch(error){feedback(error.message);}
+}
 async function refreshOfficial(){
   if(refreshing)return;refreshing=true;$('web-checkin-refresh').disabled=true;
   try{
     if(!await refreshLocal())return;
-    const accounts=model.accounts.filter(account=>account.status==='active');let cursor=0;
+    const accounts=model.accounts.filter(account=>model.independent?accountState(account)!=='login_required':account.status==='active');let cursor=0;
     await Promise.all(Array.from({length:Math.min(4,accounts.length)},async()=>{while(cursor<accounts.length){const account=accounts[cursor++];await run(account.id,'refresh');}}));
     await refreshLocal();
   }finally{refreshing=false;$('web-checkin-refresh').disabled=false;}
@@ -93,11 +104,23 @@ async function sendSms(){
   catch(error){if(error.retryAfter)smsDeadlines.set(id,Date.now()+error.retryAfter*1000);if(id===loginId){$('web-checkin-login-error').textContent=error.message;$('web-checkin-login-error').hidden=false;}}
   finally{smsPending.delete(id);updateSms();}
 }
-async function openLogin(id){
+function openLogin(id){
   loginId=id;const account=model.accounts.find(item=>item.id===id);
-  $('web-checkin-code').value='';$('web-checkin-login-error').hidden=true;$('web-checkin-sms-status').textContent='';
-  $('web-checkin-login-account').textContent=`${account.label} · ${account.phone_masked}`;updateSms();$('web-checkin-login').showModal();await sendSms();
+  $('web-checkin-code').value='';$('web-checkin-login-error').hidden=true;$('web-checkin-sms-status').textContent='请点击“获取验证码”主动发送本渠道登录短信。';
+  $('web-checkin-login-account').textContent=`${account.label} · ${account.phone_masked}`;updateSms();$('web-checkin-login').showModal();
 }
+if($('web-checkin-add-open'))$('web-checkin-add-open').addEventListener('click',()=>{$('web-checkin-add-phone').value='';$('web-checkin-add-label').value='';if($('web-checkin-add-ref'))$('web-checkin-add-ref').value='';$('web-checkin-add-error').hidden=true;$('web-checkin-add').showModal();});
+if($('web-checkin-add-form'))$('web-checkin-add-form').addEventListener('submit',async event=>{
+  event.preventDefault();$('web-checkin-add-submit').disabled=true;$('web-checkin-add-error').hidden=true;
+  try{
+    const shared_id=$('web-checkin-add-ref')?.value||'';
+    const phone=$('web-checkin-add-phone').value.trim();
+    const label=$('web-checkin-add-label').value.trim();
+    const res=await api('/api/checkin-web/accounts',{phone,label,shared_id});
+    await refreshLocal();$('web-checkin-add').close();feedback(res.message||'手机号已添加。',true);
+  }catch(error){$('web-checkin-add-error').textContent=error.message;$('web-checkin-add-error').hidden=false;}
+  finally{$('web-checkin-add-submit').disabled=false;}
+});
 $('web-checkin-refresh').addEventListener('click',refreshOfficial);
 $('web-checkin-search').addEventListener('input',render);$('web-checkin-filter').addEventListener('change',render);
 $('web-checkin-settings-open').addEventListener('click',()=>{$('web-checkin-enabled').checked=model.settings.enabled;$('web-checkin-time').value=model.settings.time;$('web-checkin-settings-error').hidden=true;$('web-checkin-settings').showModal();});

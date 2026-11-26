@@ -13,10 +13,10 @@ from workspace.accounts.login import AppLoginError, AppLoginSession
 from workspace.http_transport import requests
 from workspace.ui_assets import render_ui_page
 from recharge.cmcc import SHANGHAI
+from ._gateway import AUTH_CODES, call_native_gateway, mask_phone_text as _text
 
 BILLS_PATH = '/biz-orange/BH/newBillsQry/getNewBills'
 BALANCE_PATH = '/biz-orange/BN/realFeeQuery/getRealFee'
-AUTH_CODES = {'400007', '400009', '410000', '420000'}
 ENTRY_NAMES = {'01': '套餐及固定费', '02': '套餐外通话费', '03': '套餐外上网费',
                '04': '套餐外短彩信费', '05': '增值业务费', '06': '代收费', '07': '其他费用'}
 PAY_NAMES = {'1': '单位代付', '2': '他人代付', '3': '使用专款', '4': '活动返费', '9': '其他返费'}
@@ -26,10 +26,6 @@ class BillError(Exception):
     def __init__(self, message, code='BILLS_ERROR', status=502):
         super().__init__(message)
         self.code, self.status = code, status
-
-
-def _text(value):
-    return re.sub(r'(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)', r'\1****\2', str(value or ''))
 
 
 def _money(value, *, deduction=False):
@@ -128,27 +124,10 @@ class BillQueries:
 
     @staticmethod
     def _call(flow, path, payload):
-        try:
-            _, value, _ = flow.call(path, payload)
-        except AppLoginError as error:
-            raise BillError('连接官方账单服务失败，请稍后手动刷新。', 'BILLS_NETWORK') from error
-        code = str(value.get('retCode', 'unknown'))
-        if code != '000000':
-            if code in AUTH_CODES:
-                raise BillError('APP 会话需要恢复，请重新登录对应共享账号。', 'BILLS_LOGIN_REQUIRED', 401)
-            if code in ('-800', '8053') or '频繁' in str(value.get('retDesc', '')):
-                raise BillError('官方提示请求频繁，请稍后再试；尝试更换服务ip再试。', 'RATE_LIMITED', 429)
-            safe_code = code if re.fullmatch(r'[A-Za-z0-9_-]{1,32}', code) else 'unknown'
-            raise BillError('官方账单查询未完成（'+safe_code+'）：'+_text(value.get('retDesc') or '请稍后再试。')[:200], safe_code)
-        body = value.get('rspBody') or {}
-        if isinstance(body, str):
-            try:
-                body = json.loads(body)
-            except ValueError as error:
-                raise BillError('官方账单响应无法解析。', 'BILLS_FORMAT') from error
-        if not isinstance(body, dict):
-            raise BillError('官方账单响应格式异常。', 'BILLS_FORMAT')
-        return body
+        return call_native_gateway(
+            flow, path, payload, error_cls=BillError, service_label='账单',
+            prefix='BILLS', text_fn=_text, allow_empty_body=True,
+        )
 
     def query(self, login_id, month):
         if month not in self.months():
@@ -165,8 +144,16 @@ class BillQueries:
             with requests.Session() as transport:
                 for attempt in range(2):
                     snapshot = self.credentials(login_id)
-                    if snapshot is None or not snapshot.get('cookie'):
+                    if snapshot is None:
                         raise BillError('共享账号不存在或尚未登录，请在账号管理恢复登录。', 'BILLS_LOGIN_REQUIRED', 401)
+                    if not snapshot.get('cookie'):
+                        if attempt or self.recover is None:
+                            raise BillError('共享账号不存在或尚未登录，请在账号管理恢复登录。', 'BILLS_LOGIN_REQUIRED', 401)
+                        try:
+                            self.recover(snapshot)
+                        except AppLoginError as recovery_error:
+                            raise BillError('APP 会话未能恢复，请完成当前验证或在账号管理重新登录后再查询。', 'BILLS_LOGIN_REQUIRED', 401) from recovery_error
+                        continue
                     flow = self.app_factory(snapshot)
                     flow.transport = transport
                     selected_month = month[:4]+'-'+month[4:]

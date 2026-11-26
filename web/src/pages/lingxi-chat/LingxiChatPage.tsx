@@ -27,7 +27,7 @@ import {
 import type { ChatAccountState } from '../../api/lingxiChat';
 import type { AccountPublic } from '../../api/types';
 import { AccountRail } from '../../components/AccountRail';
-import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../shell/events';
+import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../core/events';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { useVisibilityPoll } from '../../shell/hooks/useVisibilityPoll';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
@@ -173,12 +173,16 @@ export function LingxiChatPage() {
     }
   });
 
+  const pendingAccountsReloadRef = useRef(false);
+
   useEffect(() => {
     void loadAccounts(true);
     const unsub = subscribeWindowEvents([WORKSPACE_EVENTS.accountsChanged], () => {
-      if (!streamingRef.current && !switchingRef.current) {
-        void loadAccounts(true);
+      if (streamingRef.current || switchingRef.current) {
+        pendingAccountsReloadRef.current = true;
+        return;
       }
+      void loadAccounts(true);
     });
     const onFocus = () => {
       if (!streamingRef.current && !switchingRef.current) {
@@ -194,6 +198,13 @@ export function LingxiChatPage() {
       abortRef.current?.abort();
     };
   }, [loadAccounts, refreshStatus]);
+
+  useEffect(() => {
+    if (!streaming && !switching && pendingAccountsReloadRef.current) {
+      pendingAccountsReloadRef.current = false;
+      void loadAccounts(true);
+    }
+  }, [streaming, switching, loadAccounts]);
 
   useVisibilityPoll(() => {
     if (!streamingRef.current && !switchingRef.current) {

@@ -33,6 +33,7 @@ public final class RuntimeSmokeTest {
         PyObject builtins=python.getModule("builtins");
         PyObject values=builtins.callAttr("dict");
         values.put("data_dir",target.getFilesDir().getAbsolutePath()+"/isolated-smoke");
+        values.put("expected_version",BuildConfig.VERSION_NAME);
         values.put("ground",fixture(test,"image-ground.png"));
         values.put("patch",fixture(test,"image-patch.png"));
         builtins.callAttr("exec","""
@@ -41,7 +42,7 @@ public final class RuntimeSmokeTest {
             os.environ['LINGXI_DATA_DIR']=data_dir
             from app import app
             from runtime_paths import VERSION
-            assert VERSION=='2.0.0'
+            assert VERSION==expected_version
             assert not app.extensions['unified_logins'].public()
             assert 'net_age_surprise_scheduler' in app.extensions
             from activities.net_age_protocol import PythonWheel

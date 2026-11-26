@@ -34,6 +34,8 @@ public final class WorkspaceService extends Service {
                     token = result.getString("token"); url = result.getString("url");
                 } catch (Exception failure) {
                     error = "本机服务启动失败，请关闭后重试。";
+                    starting = false;
+                    if (wake != null && wake.isHeld()) wake.release();
                     android.util.Log.e("LingxiWorkspace", "Startup failed", failure);
                 }
             }, "lingxi-start").start();

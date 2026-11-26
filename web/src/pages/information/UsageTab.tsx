@@ -19,7 +19,7 @@ import {
 import { useState } from 'react';
 import type { UsageGroup, UsageItem, UsageResponse } from '../../api/information';
 import type { AccountPublic } from '../../api/types';
-import { openAccountManager } from '../../shell/events';
+import { openAccountManager } from '../../core/events';
 
 const { Text } = Typography;
 

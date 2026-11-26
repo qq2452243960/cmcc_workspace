@@ -1,16 +1,23 @@
 """Portable activity manifests and versioned, writable package storage."""
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, replace
 from io import BytesIO
 import json
-from pathlib import Path, PurePosixPath, PureWindowsPath
+import ntpath
+import os
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
 from tempfile import TemporaryDirectory
-from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 from zlib import error as CompressionError
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 
 FORMAT_VERSION = 1
@@ -74,7 +81,7 @@ def read_manifest(folder, *, packaged=False):
     if (not isinstance(platform_id, str) or not ACTIVITY_ID.fullmatch(platform_id)
             or not isinstance(title, str) or not 1 <= len(title.strip()) <= 80
             or not isinstance(home, str) or not re.fullmatch(r'/[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*', home)
-            or not FOLDER_NAME.fullmatch(folder.name) or PureWindowsPath(folder.name).is_reserved()
+            or not FOLDER_NAME.fullmatch(folder.name) or ntpath.isreserved(folder.name)
             or module != f'activities.{folder.name}.plugin' or type(temporary) is not bool
             or navigation not in ('main', 'checkin')):
         raise PlatformError('活动清单的标识、入口、目录或类型有误。')
@@ -90,12 +97,30 @@ def read_manifest(folder, *, packaged=False):
 def _valid_member(parts):
     return all(part and not part.startswith('.') and not part.endswith((' ', '.'))
                and not any(char in '<>:"\\|?*' or ord(char) < 32 for char in part)
-               and not PureWindowsPath(part).is_reserved() and len(part) <= 160 for part in parts)
+               and not ntpath.isreserved(part) and len(part) <= 160 for part in parts)
 
 
 def _portable_file(parts):
     return (not any(part.casefold() in EXCLUDED for part in parts)
             and (PurePosixPath(parts[-1]).suffix.lower() in ASSET_SUFFIXES or parts[-1] in {'LICENSE', 'NOTICE'}))
+
+
+def verify_package_signature(payload: bytes, signature: str | None = None, public_key_pem: str | None = None) -> None:
+    """Verify Ed25519 signature over the archive bytes when a signing public key is configured."""
+    key_source = public_key_pem if public_key_pem is not None else os.environ.get('LINGXI_PACKAGE_PUBLIC_KEY', '').strip()
+    if not key_source:
+        return
+    if not signature or not isinstance(signature, str):
+        raise PlatformError('已启用活动包签名校验，缺少有效的签名头 X-Package-Signature。', 403)
+    try:
+        key_bytes = key_source.encode('utf-8') if 'BEGIN PUBLIC KEY' in key_source else base64.b64decode(key_source)
+        public_key = (serialization.load_pem_public_key(key_bytes) if b'BEGIN PUBLIC KEY' in key_bytes
+                      else Ed25519PublicKey.from_public_bytes(key_bytes))
+        if not isinstance(public_key, Ed25519PublicKey):
+            raise ValueError('unsupported key type')
+        public_key.verify(base64.b64decode(signature.strip()), payload)
+    except (ValueError, InvalidSignature) as error:
+        raise PlatformError('活动包数字签名校验失败，已拒绝导入。', 403) from error
 
 
 def _extract(payload, stage):
@@ -106,8 +131,10 @@ def _extract(payload, stage):
             members = archive.infolist()
             if not members or len(members) > MAX_FILES or sum(member.file_size for member in members) > MAX_EXPANDED:
                 raise PlatformError('活动包须包含 1～512 个条目，解压后不超过 48 MB。')
-            roots, seen = set(), {}
+            roots, seen, expanded = set(), {}, 0
             for member in members:
+                if member.compress_type not in (ZIP_STORED, ZIP_DEFLATED):
+                    raise PlatformError('活动 ZIP 包使用了不支持的压缩格式。')
                 name = member.orig_filename.removesuffix('/')
                 parts = name.split('/')
                 mode = stat.S_IFMT(member.external_attr >> 16)
@@ -134,7 +161,11 @@ def _extract(payload, stage):
                 else:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(member) as source, path.open('xb') as target:
-                        shutil.copyfileobj(source, target)
+                        while chunk := source.read(65536):
+                            expanded += len(chunk)
+                            if expanded > MAX_EXPANDED:
+                                raise PlatformError('活动包须包含 1～512 个条目，解压后不超过 48 MB。')
+                            target.write(chunk)
             if len(roots) != 1:
                 raise PlatformError('每个活动包必须只包含一个活动文件夹。')
     except (BadZipFile, NotImplementedError, RuntimeError, EOFError, CompressionError) as error:
@@ -196,11 +227,24 @@ class ActivityPackages:
 
 class ActivityPackageStorage:
     """Give new packages a data namespace separate from built-in feature state."""
+    __slots__ = ('activity_id', 'state_key', 'scope_prefix', '_ops')
+
     def __init__(self, database, activity_id):
-        self.database = database
         self.activity_id = activity_id
         self.state_key = 'activity-plugin:' + activity_id
         self.scope_prefix = self.state_key + ':'
+        state_key, scope_prefix = self.state_key, self.scope_prefix
+        self._ops = (
+            lambda: database.load_activity_data(state_key),
+            lambda data: database.save_activity_data(state_key, data),
+            lambda: database.delete_activity_data(state_key),
+            lambda scope, login_id: database.load_credentials(scope_prefix + scope, login_id),
+            lambda scope, login_id, data: database.save_credentials(scope_prefix + scope, login_id, data),
+            lambda login_id, scope: (
+                database.delete_credentials(login_id=login_id, scope_prefix=scope_prefix)
+                if scope is None else database.delete_credentials(login_id=login_id, scope=scope_prefix + scope)
+            ),
+        )
 
     def _state_key(self, activity_id):
         if activity_id != self.activity_id:
@@ -208,25 +252,25 @@ class ActivityPackageStorage:
         return self.state_key
 
     def load_activity_data(self, activity_id):
-        return self.database.load_activity_data(self._state_key(activity_id))
+        self._state_key(activity_id)
+        return self._ops[0]()
 
     def save_activity_data(self, activity_id, data):
-        self.database.save_activity_data(self._state_key(activity_id), data)
+        self._state_key(activity_id)
+        self._ops[1](data)
 
     def delete_activity_data(self, activity_id):
-        self.database.delete_activity_data(self._state_key(activity_id))
+        self._state_key(activity_id)
+        self._ops[2]()
 
     def load_credentials(self, scope, login_id):
-        return self.database.load_credentials(self.scope_prefix + scope, login_id)
+        return self._ops[3](scope, login_id)
 
     def save_credentials(self, scope, login_id, data):
-        self.database.save_credentials(self.scope_prefix + scope, login_id, data)
+        self._ops[4](scope, login_id, data)
 
     def delete_credentials(self, login_id=None, scope=None):
-        if scope is None:
-            self.database.delete_credentials(login_id=login_id, scope_prefix=self.scope_prefix)
-        else:
-            self.database.delete_credentials(login_id=login_id, scope=self.scope_prefix + scope)
+        self._ops[5](login_id, scope)
 
 
 def export_package(manifest):

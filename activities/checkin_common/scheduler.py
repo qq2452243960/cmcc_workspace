@@ -1,11 +1,11 @@
 """Independent daily progress and durable sign-in intents for the web channel."""
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta
 import re
 from threading import Event, RLock, Thread
 
 from workspace.accounts.storage import LoginStorageError
+from workspace.feature_runtime import ThreadPoolExecutor
 from recharge.cmcc import SHANGHAI
 from .client import WebCheckinClient, WebCheckinError
 
@@ -21,10 +21,12 @@ def _message(value):
 
 class WebCheckinScheduler:
     def __init__(self, credentials, accounts, *, storage=None, client_factory=WebCheckinClient,
-                 now=None, executor=None, platform_id=PLATFORM_ID):
+                 now=None, executor=None, platform_id=PLATFORM_ID, independent=False, shared_references=None):
         self.credentials, self.accounts, self.storage = credentials, accounts, storage
         self.client_factory = client_factory
         self.platform_id = platform_id
+        self.independent = independent
+        self.shared_references = shared_references
         self.now = now or (lambda: datetime.now(SHANGHAI))
         self.executor = executor or ThreadPoolExecutor(max_workers=12, thread_name_prefix='checkin-web')
         self.lock, self.quit, self.thread = RLock(), Event(), None
@@ -43,8 +45,10 @@ class WebCheckinScheduler:
                     self.data = saved
                 known = {account['id'] for account in self.accounts()}
                 updated = deepcopy(self.data)
-                for key in ('observations', 'records', 'attempts'):
-                    updated[key] = {login_id: value for login_id, value in updated[key].items() if login_id in known}
+                has_persisted = any(updated[k] for k in ('observations', 'records', 'attempts'))
+                if not getattr(self.accounts, 'load_error', '') and (known or not has_persisted):
+                    for key in ('observations', 'records', 'attempts'):
+                        updated[key] = {login_id: value for login_id, value in updated[key].items() if login_id in known}
                 for days in updated['attempts'].values():
                     for attempt in days.values():
                         if attempt.get('state') == 'running':
@@ -65,8 +69,9 @@ class WebCheckinScheduler:
     def _account(self, login_id):
         account = next((account for account in self.accounts() if account['id'] == login_id), None)
         if account is None:
-            raise WebCheckinError('共享账号不存在，请刷新账号列表。', 'ACCOUNT_MISSING', 404)
-        if account['status'] != 'active':
+            raise WebCheckinError('该渠道号码不存在，请先添加号码或刷新列表。' if self.independent
+                                  else '共享账号不存在，请刷新账号列表。', 'ACCOUNT_MISSING', 404)
+        if not self.independent and account['status'] != 'active':
             raise WebCheckinError('请先恢复该共享账号登录。', 'APP_LOGIN_REQUIRED', 401)
         return account
 
@@ -83,7 +88,10 @@ class WebCheckinScheduler:
 
     def _next(self, account, observation, attempt, now):
         settings = self.data['settings']
-        if not settings['enabled'] or account['status'] != 'active' or attempt.get('state') == 'login_required':
+        if (not settings['enabled']
+                or (not self.independent and account['status'] != 'active')
+                or (self.independent and account.get('channel_logged_in') is False)
+                or attempt.get('state') == 'login_required'):
             return None
         hour, minute = map(int, settings['time'].split(':'))
         start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -119,24 +127,31 @@ class WebCheckinScheduler:
                 observation = deepcopy(self.data['observations'].get(login_id, {}))
                 attempt = self.data['attempts'].get(login_id, {}).get(day, {})
                 signed = bool(observation.get('today_signed') and observation.get('sign_date') == day)
+                needs_channel_login = self.independent and account.get('channel_logged_in') is False
                 state = ('running' if login_id in self.running else 'signed' if signed
+                         else 'login_required' if needs_channel_login
                          else attempt.get('state', 'completed' if observation.get('cycle_complete') else 'unknown'))
                 message = attempt.get('message') or (observation.get('message')
                     if str(observation.get('last_at','')).startswith(day) else '') or '今日尚未查询本渠道签到。'
-                if attempt.get('state') == 'login_required' and attempt.get('code') == 'ACTIVITY_LOGIN_REQUIRED':
+                if needs_channel_login or (attempt.get('state') == 'login_required' and attempt.get('code') == 'ACTIVITY_LOGIN_REQUIRED'):
                     message = '该渠道尚未登录或会话已失效，请点击“短信登录”。'
                 rows.append({'id': login_id, 'label': account.get('name') or account.get('phone_masked', ''),
                     'phone_masked': account.get('phone_masked', ''), 'status': account['status'],
                     'activity_state': state, 'today_signed': signed, 'cycle_complete': bool(observation.get('cycle_complete')),
-                    'activity_login_required': attempt.get('state') == 'login_required',
+                    'activity_login_required': needs_channel_login or attempt.get('state') == 'login_required',
                     'marked_times': observation.get('marked_times'), 'total_times': observation.get('total_times'),
                     'prizes': observation.get('prizes', []), 'channel': observation.get('channel', ''),
                     'message': message,
                     'last_at': observation.get('last_at') or attempt.get('finished_at'),
                     'next_run_at': self._next(account, observation, attempt, now),
                     'records': deepcopy(self.data['records'].get(login_id, []))})
-            return {'settings': deepcopy(self.data['settings']), 'accounts': rows,
-                    'server_time': now.isoformat(), 'warning': self.warning}
+            payload = {'settings': deepcopy(self.data['settings']), 'accounts': rows,
+                       'server_time': now.isoformat(), 'warning': self.warning}
+            if self.independent:
+                payload['independent'] = True
+                if callable(self.shared_references):
+                    payload['shared_references'] = self.shared_references()
+            return payload
 
     def run(self, login_id, kind='refresh'):
         if not isinstance(login_id, str) or kind not in ('refresh', 'signin'):
@@ -261,7 +276,7 @@ class WebCheckinScheduler:
                 return
         for account in accounts:
             login_id = account['id']
-            if account['status'] != 'active':
+            if (not self.independent and account['status'] != 'active') or (self.independent and account.get('channel_logged_in') is False):
                 continue
             with self.lock:
                 observation = self.data['observations'].get(login_id, {})

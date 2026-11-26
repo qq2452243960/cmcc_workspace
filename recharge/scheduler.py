@@ -74,6 +74,10 @@ class ClaimScheduler:
                 account = self.manager.get(account_id)
                 if account.pool_login_id not in known and account_id not in self.workers:
                     self.jobs.pop(account_id)
+                    if hasattr(account.client, 'close'):
+                        account.client.close()
+                    elif hasattr(account.client, 'logout'):
+                        account.client.logout()
                     changed = True
                 elif account_id not in self.workers and by_id[account.pool_login_id]['status'] != 'active' and not job.get('blocked_login'):
                     job.update(managed=True, enabled=False, next_run_at=None, state='failed', blocked_login=True,
@@ -101,7 +105,9 @@ class ClaimScheduler:
                     if finished and job['state'] in {'success','completed','exhausted'}:
                         job['completed_week'] = finished.date().isoformat()
                     changed = True
-                next_at = target+timedelta(days=7) if week in (job.get('completed_week'), job.get('skip_week')) else target
+                account_hour = job.get('start_hour', 8)
+                account_target = target.replace(hour=account_hour) if account_hour in (8, 10) else target
+                next_at = account_target+timedelta(days=7) if week in (job.get('completed_week'), job.get('skip_week')) else account_target
                 retry_at = parse_server_time(job.get('retry_at'))
                 revision_changed = (job.get('attempt_revision') != item.get('credential_revision', 0)
                                     or job.get('attempt_status') != item['status'])
@@ -164,6 +170,8 @@ class ClaimScheduler:
         with self.lock:
             for event in self.cancellations.values():
                 event.set()
+        if self.daily is not None and hasattr(self.daily, 'shutdown'):
+            self.daily.shutdown()
 
     def snapshots(self):
         with self.lock:
@@ -273,7 +281,7 @@ class ClaimScheduler:
             if self.daily is not None:self.daily.forget(self.manager.get(account_id).pool_login_id)
             self._save()
 
-    def _update(self, account_id, *, message=None, log=False, **fields):
+    def _update(self, account_id, *, message=None, log=False, persist=True, **fields):
         with self.lock:
             job = self.jobs[account_id]
             job.update(fields, updated_at=self.now().isoformat())
@@ -283,7 +291,8 @@ class ClaimScheduler:
                     job['history'].append({'time': self.now().isoformat(), 'message': message,
                                            'attempt': job['attempts']})
                     job['history'] = job['history'][-45:]
-            self._save()
+            if persist:
+                self._save()
 
     def _start_worker(self, account_id, target):
         event = threading.Event()
@@ -314,6 +323,17 @@ class ClaimScheduler:
                 self._start_worker(account_id, target)
         if self.daily is not None:self.daily.tick()
 
+    def _idle_interval(self):
+        current = self.now()
+        with self.lock:
+            for account_id, job in self.jobs.items():
+                if not job.get('enabled') or account_id in self.workers:
+                    continue
+                target = parse_server_time(job.get('next_run_at'))
+                if target is not None and (target - current).total_seconds() <= 360:
+                    return 0.5
+        return 5.0
+
     def _loop(self):
         while not self.shutdown_event.is_set():
             try:
@@ -321,7 +341,7 @@ class ClaimScheduler:
             except Exception:
                 # A bad individual job must not terminate dispatch for other accounts.
                 pass
-            self.wake.wait(0.1)
+            self.wake.wait(self._idle_interval())
             self.wake.clear()
 
     def _finish(self, account_id, state, message, *, result=None, current=None, error=None):
@@ -390,9 +410,15 @@ class ClaimScheduler:
             if not state['device_ready']:
                 self._update(account_id, message='已准备，等待官方设备标识', log=True)
             if not self.jobs[account_id]['immediate'] and state.get('start_hour', 8) > target.hour:
-                target = target.replace(hour=state['start_hour'], minute=0, second=0, microsecond=0)
-                self._update(account_id, run_at=target.isoformat(), next_run_at=target.isoformat(),
-                             message=f'该省官方 {state["start_hour"]}:00 开放，按官方时间执行', log=True)
+                start_hour = state['start_hour']
+                target = target.replace(hour=start_hour, minute=0, second=0, microsecond=0)
+                if (target - client.server_now()).total_seconds() > 360:
+                    self._update(account_id, state='waiting', start_hour=start_hour,
+                                 run_at=target.isoformat(), next_run_at=target.isoformat(),
+                                 message=f'该省官方 {start_hour}:00 开放，将在 {start_hour - 1:02d}:55 重新准备', log=True)
+                    return
+                self._update(account_id, start_hour=start_hour, run_at=target.isoformat(), next_run_at=target.isoformat(),
+                             message=f'该省官方 {start_hour}:00 开放，按官方时间执行', log=True)
             self._update(account_id, state='armed', message='准备就绪，等待执行时间')
             while not cancellation.is_set() and not self.shutdown_event.is_set() and feature_running():
                 remaining = (target - client.server_now()).total_seconds()
@@ -441,7 +467,7 @@ class ClaimScheduler:
                 return
             attempt += 1
             previous_submissions = submissions
-            self._update(account_id, state='running', attempts=attempt,
+            self._update(account_id, state='running', attempts=attempt, persist=False,
                          message=f'第 {attempt} 轮检查，已发起 {submissions}/{limit} 次领取')
             try:
                 with client.operation_lock:
@@ -458,7 +484,7 @@ class ClaimScheduler:
                 last_message = str(error)
                 self.manager.update(account, error=error)
                 phase = '提交前检查' if submissions == previous_submissions else '领取提交'
-                self._update(account_id, uncertain=client.uncertain,
+                self._update(account_id, uncertain=client.uncertain, persist=False,
                              message=f'{phase}：{last_message}', log=True)
                 if error.code == 'ROUND_COMPLETED':
                     self._finish(account_id, 'completed', last_message)
@@ -472,8 +498,8 @@ class ClaimScheduler:
             interval = self.rng.uniform(settings['interval_min'], settings['interval_max'])
             if checks_without_submit >= QUICK_CHECK_LIMIT:
                 interval = RETRY_DELAY_SECONDS
-                self._update(account_id, message=f'提交前检查持续未通过，{interval} 秒后继续检查', log=True)
-            self._update(account_id, retry_in=round(interval, 3))
+                self._update(account_id, persist=False, message=f'提交前检查持续未通过，{interval} 秒后继续检查', log=True)
+            self._update(account_id, persist=False, retry_in=round(interval, 3))
             if cancellation.wait(interval):
                 self._finish(account_id, 'cancelled', '已停止')
                 return

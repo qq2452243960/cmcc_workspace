@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from activities.coc_client import CocError
-from activities import net_age_wheel
+from activities import net_age_protocol
 from workspace.accounts.credentials import CredentialCache
 from workspace.http_transport import requests
 from features.net_age.service import AI_IDS, APP_ENTRY, BIRTH_IDS, CHANNEL, ENTRY, FLOW_CODES, FLOW_IDS, MEMBER_ALREADY_CLAIMED, MEMBER_HISTORY_IDS, MEMBER_ID, PAGE_ID, WASM_PROFILE, NetAge, NetAgeClient, _config, _wrong_sms
@@ -320,41 +320,11 @@ class NetAgeTests(unittest.TestCase):
                 client.post.assert_called_once()
                 client.orders.assert_called_once_with([offer['activity']], recover=False)
 
-    def test_node_wheel_bridge_passes_page_storage_and_cookies(self):
-        import io
-        reply = Mock()
-        reply.stdin = io.StringIO()
-        reply.stdout = io.StringIO(json.dumps({'ok':True,'result':{'cookies':[]}})+'\n'+json.dumps({'type':'http','body':{'encryptedText':'fixture'},'headers':{'coc-aurora':'fixture'}})+'\n'+json.dumps({'ok':True, 'result':{
-            'data':{'cocEnContent':'fixture'}, 'headers':{'coc-aurora':'fixture'},
-            'cookies':[], 'user_agent':'fixture-agent',
-        }}) + '\n')
-        captured = []
-        reply.stdin.close = lambda:captured.append(reply.stdin.getvalue())
-        transport = Mock(return_value={'code':'0','data':'fixture-token','success':True})
-        with patch('activities.net_age_wheel.shutil.which', return_value='node'), \
-                patch('activities.net_age_wheel.subprocess.Popen', return_value=reply):
-            result = net_age_wheel.encrypt(
-                {'lotteryId':'fixture'},
-                [{'name':'User-Token','value':'fixture','domain':'dev.coc.10086.cn','path':'/'}],
-                'Mozilla/5.0 Mobile leadeon/12.5.6',
-                transport=transport,
-                environment=lambda:{'local_storage':{'pageId':PAGE_ID,'channelId':CHANNEL}})
-
-        commands = [json.loads(line) for line in captured[0].splitlines()]
-        command = commands[0]
-        self.assertEqual(command['storage'], {'pageId':PAGE_ID,'channelId':CHANNEL})
-        self.assertEqual(command['cookies'][0]['name'], 'User-Token')
-        self.assertIn('leadeon/', command['userAgent'])
-        self.assertEqual(result['user_agent'], 'fixture-agent')
-        transport.assert_called_once_with({'encryptedText':'fixture'}, {'coc-aurora':'fixture'})
-        self.assertEqual(commands[1], {'type':'encrypt','payload':{'lotteryId':'fixture'}})
-        self.assertEqual(commands[2], {'type':'http_result','value':transport.return_value})
-
     def test_wheel_user_agent_matches_the_workbench_app_ticket_device_model(self):
         device = AppLoginSession().envelope({})
-        self.assertIn('; '+device['sn']+';', net_age_wheel.MOBILE_APP_UA)
-        self.assertIn('Android '+device['sv']+';', net_age_wheel.MOBILE_APP_UA)
-        self.assertIn('leadeon/'+device['cv']+'/CMCCIT', net_age_wheel.MOBILE_APP_UA)
+        self.assertIn('; '+device['sn']+';', net_age_protocol.MOBILE_APP_UA)
+        self.assertIn('Android '+device['sv']+';', net_age_protocol.MOBILE_APP_UA)
+        self.assertIn('leadeon/'+device['cv']+'/CMCCIT', net_age_protocol.MOBILE_APP_UA)
 
     def test_wheel_snapshot_seeds_page_cookies_before_node_generation(self):
         session = Mock(headers={'User-Agent':'official-agent'}, cookies=requests.Cookies())
@@ -839,7 +809,7 @@ class NetAgeTests(unittest.TestCase):
         self.assertEqual(CHANNEL, 'P00000001090')
         self.assertEqual(ENTRY, 'https://dev.coc.10086.cn/coc/web6/ageFeedbackV2/'
                          '?pageId=1879720710683729920&channelId=P00000001090')
-        self.assertTrue(net_age_wheel.MOBILE_APP_UA.endswith(' leadeon/12.5.6/CMCCIT'))
+        self.assertTrue(net_age_protocol.MOBILE_APP_UA.endswith(' leadeon/12.5.6/CMCCIT'))
 
     def test_net_age_uses_an_activity_session_separate_from_seven_day(self):
         snapshot = {'id':'account-a', 'phone':'13800138000', 'cookie':'JSESSIONID=test; UID=test'}

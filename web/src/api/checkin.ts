@@ -128,7 +128,7 @@ export interface CheckinBeanTask {
   id: string;
   name: string;
   group?: string;
-  reward: number;
+  reward: string | number;
   state: 'unfinished' | 'claimable' | 'claimed' | string;
   automatic?: boolean;
   progress?: number | null;
@@ -142,14 +142,14 @@ export interface CheckinBeanTask {
 export interface CheckinBeanPrize {
   id: string;
   name: string;
-  cost: number;
+  cost: string | number;
   state: 'available' | 'before_open' | 'sold_out' | 'insufficient' | 'processing' | 'redeemed' | string;
 }
 
 export interface CheckinBeansState {
-  balance?: number | null;
-  earned?: number | null;
-  spent?: number | null;
+  balance?: string | number | null;
+  earned?: string | number | null;
+  spent?: string | number | null;
   tasks: CheckinBeanTask[];
   prizes: CheckinBeanPrize[];
   tasks_available?: boolean;
@@ -161,7 +161,7 @@ export interface CheckinBeansState {
 
 export interface CheckinBeansTasksProgress {
   running: string[];
-  records: Record<string, { message?: string; balance?: number | null; checked_at?: string | null }>;
+  records: Record<string, { message?: string; balance?: string | number | null; checked_at?: string | null }>;
 }
 
 export interface PartnerServiceStatus {
@@ -243,7 +243,7 @@ export function fetchCheckinBeans(loginId: string): Promise<CheckinBeansState> {
 
 export function submitCheckinBeansOp(
   loginId: string,
-  operation: { kind: 'claim' | 'redeem'; item_id: string; cost?: number },
+  operation: { kind: 'claim' | 'redeem'; item_id: string; cost?: string },
 ): Promise<CheckinBeansState> {
   return apiRequest<CheckinBeansState>('/api/checkin/beans', {
     body: { login_id: loginId, ...operation },

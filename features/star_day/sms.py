@@ -34,11 +34,19 @@ class StarDaySmsLogin:
             raise StarDayAuthError(message, 'SMS_REJECTED', 400)
         return value
 
+    def _prune_expired(self):
+        now = self.now()
+        for key, record in list(self.pending.items()):
+            if now - record['sent_at'] > 600:
+                self.pending.pop(key, None)
+                record['client'].close()
+
     def send(self, snapshot):
         login_id, phone = snapshot['id'], snapshot['phone']
         if not re.fullmatch(r'1[3-9]\d{9}', phone):
             raise StarDayAuthError('该账号缺少有效的手机号。','INVALID_PHONE',400)
         with self.cache.account_lock(login_id):
+            self._prune_expired()
             previous = self.pending.get(login_id)
             if previous and self.now()-previous['sent_at'] < 60:
                 return {'sent':previous['sent'],'retry_after':max(1,int(60-self.now()+previous['sent_at'])),
@@ -59,6 +67,7 @@ class StarDaySmsLogin:
             raise StarDayAuthError('请输入 6 位短信验证码。','INVALID_SMS_CODE',400)
         login_id, phone = snapshot['id'], snapshot['phone']
         with self.cache.account_lock(login_id):
+            self._prune_expired()
             record = self.pending.get(login_id)
             if not record or record['phone'] != phone or self.now()-record['sent_at'] > 600:
                 raise StarDayAuthError('请先向该账号获取新的验证码。','SMS_REQUIRED',400)

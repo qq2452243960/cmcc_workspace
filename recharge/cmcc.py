@@ -26,6 +26,8 @@ ENDPOINTS = {'_pub/rec_login', 'queryActivityInfo', 'queryDrawPrizeInfo', 'getPr
 APP_UA = ('Mozilla/5.0 (Linux; Android 16; 2210132C; wv) AppleWebKit/537.36 '
           '(KHTML, like Gecko) Version/4.0 Chrome/145.0.0.0 Mobile Safari/537.36 leadeon/12.5.6')
 DEVICE_STATE_SCOPE = 'wednesday-recharge-dfp-state'
+DEVICE_TOKEN_SCOPE = 'wednesday-recharge-const-id'
+_DFP_SEMAPHORE = threading.Semaphore(2)
 RD_STATES = {0: '已参与', 1: '可参与', 2: '未中奖', 3: '发放中', 4: '去使用',
              5: '已使用', 6: '未到活动日', 7: '尚未开始', 10: '已锁定'}
 
@@ -229,13 +231,18 @@ class ActivityClient:
             data = self.credential_cache.connect('wed-recharge',snapshot,candidate,
                 lambda:{'user':self._connect_app(cookie,phone,profile,candidate=candidate,raw=True),'checked_at':time.time()})
             if self.http is not candidate:
-                self.http.close()
+                if self.http is not None:
+                    self.http.close()
                 self.http = candidate
             self.mode = 'app'
             self.app_material = {'phone':phone,'cookie':cookie,'profile':dict(profile or {})}
             self.app_credential_revision = snapshot.get('credential_revision')
             self.cached_user = data['user']
             self.user_checked_at = time.monotonic()-max(0,time.time()-data['checked_at'])
+            if not self.const_id:
+                saved_token = self._saved_const_id()
+                if saved_token:
+                    self.const_id = saved_token
             return self.public_identity(self.cached_user)
         except Exception:
             candidate.close()
@@ -311,7 +318,8 @@ class ActivityClient:
         except Exception:
             candidate.close()
             raise
-        self.http.close()
+        if self.http is not None:
+            self.http.close()
         self.http, self.mode = candidate, 'app'
         self.app_material = {'cookie': cookie, 'phone': phone, 'profile': dict(profile)}
         self.app_credential_revision = input_revision
@@ -325,19 +333,38 @@ class ActivityClient:
         raise ActivityError('请在账号管理中完成 APP 短信登录，活动会复用该账号。',
                             'APP_LOGIN_REQUIRED', 401)
 
-    def ensure_browser(self):
-        self.const_id = self._device_identifier()
-
-    def _device_identifier(self):
+    def _device_account_key(self):
         phone = str((self.app_material or {}).get('phone') or
                     (self.cached_user or {}).get('phone') or
                     (self.cached_user or {}).get('mobile') or '')
-        account_key = sha256((phone + '|' + DEVICE_APP_ID).encode()).hexdigest()[:24]
+        return sha256((phone + '|' + DEVICE_APP_ID).encode()).hexdigest()[:24]
+
+    def _saved_const_id(self):
         storage = getattr(self.credential_cache, 'storage', None)
+        if not storage:
+            return ''
+        saved = storage.load_activity_data(DEVICE_TOKEN_SCOPE)
+        if not isinstance(saved, dict):
+            return ''
+        token = saved.get(self._device_account_key())
+        return token if isinstance(token, str) and len(token) == 40 else ''
+
+    def ensure_browser(self, *, force=False):
+        self.const_id = self._device_identifier(force=force)
+
+    def _device_identifier(self, *, force=False):
+        account_key = self._device_account_key()
+        storage = getattr(self.credential_cache, 'storage', None)
+        if not force:
+            cached = self._saved_const_id()
+            if cached:
+                return cached
         saved = (storage.load_activity_data(DEVICE_STATE_SCOPE) or {}) if storage else {}
         RECHARGE_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        network_error = False
 
         def request(payload):
+            nonlocal network_error
             url = str(payload.get('url') or '')
             method = str(payload.get('method') or 'GET').upper()
             # The SDK can append an empty query delimiter to the configured endpoint.
@@ -349,14 +376,20 @@ class ActivityClient:
             kwargs = {'headers': headers, 'timeout': 20, 'allow_redirects': False}
             if body is not None:
                 kwargs['data'] = str(body).encode()
-            response = self.http.request(method, DEVICE_SERVER, **kwargs)
+            if self.http is None:
+                self.http = requests.Session(impersonate='chrome')
+            try:
+                response = self.http.request(method, DEVICE_SERVER, **kwargs)
+            except requests.RequestsError:
+                network_error = True
+                raise
             return {'status': response.status_code,
                     'headers': {'content-type': response.headers.get('content-type', 'application/json'),
                                 'etag': response.headers.get('etag', '')},
                     'body': response.text, 'transport': 'python-native'}
 
         try:
-            with TemporaryDirectory(dir=RECHARGE_DATA_DIR) as temporary:
+            with _DFP_SEMAPHORE, TemporaryDirectory(dir=RECHARGE_DATA_DIR) as temporary:
                 state = Path(temporary) / 'dfp-state.json'
                 if isinstance(saved.get(account_key), dict):
                     state.write_text(json.dumps(saved[account_key], ensure_ascii=False), encoding='utf-8')
@@ -372,11 +405,20 @@ class ActivityClient:
                         latest = storage.load_activity_data(DEVICE_STATE_SCOPE) or {}
                         storage.save_activity_data(DEVICE_STATE_SCOPE, {**latest, account_key: current})
         except Exception as error:
+            if network_error or isinstance(error, (requests.RequestsError, TimeoutError)) or 'timeout' in str(error).lower() or 'timed out' in str(error).lower():
+                raise ActivityError('官方设备认证网络超时，请稍后重试',
+                                    'DEVICE_AUTH_TIMEOUT', 503, retryable=True) from error
             raise ActivityError('官方设备认证未完成，请稍后主动刷新',
-                                'DEVICE_AUTH_FAILED', 503, retryable=True) from error
+                                'DEVICE_AUTH_FAILED', 503, retryable=False) from error
         token = (result.get('result') or {}).get('gr-risk-p3')
         if not isinstance(token, str) or len(token) != 40:
-            raise ActivityError('官方设备认证未返回有效标识', 'DEVICE_AUTH_FAILED', 503)
+            raise ActivityError('官方设备认证未返回有效标识', 'DEVICE_AUTH_FAILED', 503, retryable=False)
+        if storage:
+            with storage.lock:
+                latest_tokens = storage.load_activity_data(DEVICE_TOKEN_SCOPE)
+                if not isinstance(latest_tokens, dict):
+                    latest_tokens = {}
+                storage.save_activity_data(DEVICE_TOKEN_SCOPE, {**latest_tokens, account_key: token})
         return token
 
     def server_now(self):
@@ -414,7 +456,8 @@ class ActivityClient:
             self.cached_user, self.user_checked_at = old_user, old_checked
             candidate.close()
             raise
-        old_http.close()
+        if old_http is not None:
+            old_http.close()
         self.uncertain = False
 
     def call(self, endpoint, body=None):
@@ -422,6 +465,8 @@ class ActivityClient:
             raise ActivityError('不支持的接口', 'INVALID_ENDPOINT')
         if self.mode not in {'cookie', 'app'}:
             raise ActivityError('请先登录中国移动', 'LOGIN_REQUIRED', 401)
+        if self.http is None:
+            self.http = requests.Session(impersonate='chrome')
         headers = {'Content-Type': 'application/json;charset=UTF-8', 'login-check': '1',
                    'Referer': 'https://wx.10086.cn/hlwyxhdhub/act-wedrecharge/index.html',
                    'Origin': 'https://wx.10086.cn'}
@@ -582,15 +627,19 @@ class ActivityClient:
         finally:
             self.claim_lock.release()
 
-    def logout(self):
-        if self.credential_cache is not None and getattr(self.http,'_credential_binding',None):
+    def logout(self, *, reopen=True):
+        if self.credential_cache is not None and self.http is not None and getattr(self.http,'_credential_binding',None):
             _,snapshot,_,_,_ = self.http._credential_binding
             self.credential_cache.forget(self.credential_cache.account(snapshot),scope='wed-recharge')
-        self.http.close()
-        self.http = requests.Session(impersonate='chrome')
+        if self.http is not None:
+            self.http.close()
+        self.http = requests.Session(impersonate='chrome') if reopen else None
         self.mode, self.const_id, self.uncertain = 'none', '', False
         self.cached_user, self.clock_anchor = None, None
         self.app_material = None
         self.app_credential_revision = None
         self.app_credentials_provider = None
         self.app_login = AppLoginSession()
+
+    def close(self):
+        self.logout(reopen=False)

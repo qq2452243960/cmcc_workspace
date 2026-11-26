@@ -1,5 +1,4 @@
 """Finite campaign automation over the shared login pool, with durable intents."""
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta
 import math
@@ -9,7 +8,7 @@ import time
 
 from checkin_flash import run_flash_burst
 from login_storage import LoginStorageError
-from feature_runtime import feature_running
+from feature_runtime import ThreadPoolExecutor, feature_running
 from recharge.cmcc import SHANGHAI
 from .client import SevenDayClient, SevenDayError, DEFAULT_CAMPAIGN, DRAW_PRIZES, campaign_config
 
@@ -25,7 +24,7 @@ class SevenDayScheduler:
         self.client_factory, self.config_loader = client_factory, config_loader
         self.now = now or (lambda: datetime.now(SHANGHAI))
         self.lock, self.quit = RLock(), Event()
-        self.executor = executor or ThreadPoolExecutor(max_workers=16, thread_name_prefix='seven-day')
+        self.executor = executor or ThreadPoolExecutor(max_workers=8, thread_name_prefix='seven-day')
         self.thread = None
         self.running, self.pending, self.due, self.revisions = set(), {}, {}, {}
         self.prepared, self.config_due = {}, 0
@@ -149,7 +148,7 @@ class SevenDayScheduler:
             raise SevenDayError('自动任务已停止，本次没有提交', 'STOPPED', 409)
         self._record(login_id, kind, submitted=True, message=message)
 
-    def _observe(self, login_id, observation):
+    def _observe(self, login_id, observation, *, manual=False):
         with self.lock:
             updated = deepcopy(self.data)
             old = updated['observations'].get(login_id, {})
@@ -158,13 +157,14 @@ class SevenDayScheduler:
                 observation['draw_prize'] = old.get('draw_prize', '')
             updated['observations'][login_id] = {**observation, 'updated_at': self.now().isoformat()}
             attempt = updated['attempts'].get(login_id, {}).get(observation['date'], {})
-            if attempt.get('state') == 'ineligible' and observation.get('eligible'):
+            if attempt.get('state') == 'ineligible' and manual and observation.get('eligible') is True:
                 attempt.update(state='success', finished_at=self.now().isoformat())
             check = updated['records'].get(login_id, {}).get(observation['date'], {}).get('check')
             if check and check.get('code'):
-                check.pop('code', None)
-                check.pop('uncertain', None)
-                check.update(confirmed=True, message='已查询官方最新进度', at=self.now().isoformat())
+                if check.get('code') != 'INELIGIBLE' or (manual and observation.get('eligible') is True):
+                    check.pop('code', None)
+                    check.pop('uncertain', None)
+                    check.update(confirmed=True, message='已查询官方最新进度', at=self.now().isoformat())
             if observation['checked_today'] and observation['date'] == self.now().date().isoformat():
                 sign = updated['records'].get(login_id, {}).get(observation['date'], {}).get('signin')
                 if sign:
@@ -333,7 +333,7 @@ class SevenDayScheduler:
             self._available()
             client.connect()
             observation = client.inspect(self.now())
-            self._observe(login_id, observation)
+            self._observe(login_id, observation, manual=kind == 'refresh')
             if not self.data['campaign'].get('sold_out') and client.stock() == 0:
                 with self.lock:
                     updated = deepcopy(self.data)
@@ -526,13 +526,12 @@ class SevenDayScheduler:
             if retry_due and now < retry_due:
                 continue
             revision = account.get('credential_revision')
-            changed = self.revisions.get(login_id) != revision
             midnight = (now+timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
             if settings['draw_enabled'] and 0 < (midnight-now).total_seconds() <= 30 and self.prepared.get(login_id) != midnight.date():
                 self.prepared[login_id] = midnight.date()
                 self.run(login_id, 'prewarm', target=midnight)
                 continue
-            if not changed and now < self.due.get(login_id, now):
+            if now < self.due.get(login_id, now):
                 continue
             self.revisions[login_id] = revision
             observation = self.data['observations'].get(login_id, {})

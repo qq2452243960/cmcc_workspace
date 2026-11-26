@@ -45,7 +45,7 @@ async function fixture({fail=false,removed=false,endReason=null,packages=false}=
         return {ok:true,json:async()=>({features,message:'已保存'})};
       }
       return {ok:true,json:async()=>url==='/api/features'?{features,default_order:defaultOrder}:{platforms:[...features.filter(row=>row.can_delete),...packagesStatus],warning:''}};
-    },window:{addEventListener(){},dispatchEvent(event){events.push(event.type);}},Event:class{constructor(type){this.type=type;}},setInterval(){}});
+    },window:{addEventListener(){},dispatchEvent(event){events.push(event.type);},confirm(){return true;}},Event:class{constructor(type){this.type=type;}},setInterval(){}});
   await flush();return {get,calls,events};
 }
 

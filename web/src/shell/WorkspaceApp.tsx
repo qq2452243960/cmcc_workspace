@@ -17,7 +17,7 @@ import type { FeatureItem } from '../api/types';
 import { getInitialPageContext, setRuntimePageContext } from '../core/meta';
 import type { PageContext } from '../core/meta';
 import { WorkspaceProviders } from '../core/providers';
-import { registerSpaNavigator } from './events';
+import { registerSpaNavigator } from '../core/events';
 import { PersistentWorkspaceShell } from './WorkspaceShell';
 
 interface SpaRouteSpec {
@@ -223,29 +223,97 @@ function applyRouteEnvironment(baseContext: PageContext, spec: SpaRouteSpec): vo
   document.title = spec.documentTitle;
 }
 
-class ChunkErrorBoundary extends Component<
-  { locationKey: string; children: ReactNode },
-  { hasError: boolean }
-> {
-  state = { hasError: false };
+const CHUNK_ERROR_RE =
+  /ChunkLoadError|Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module/i;
+const CHUNK_RELOAD_WINDOW_MS = 30_000;
 
-  static getDerivedStateFromError(): { hasError: boolean } {
-    return { hasError: true };
+export class ChunkErrorBoundary extends Component<
+  { locationKey: string; children: ReactNode },
+  { hasError: boolean; message: string }
+> {
+  state = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: Error): { hasError: boolean; message: string } {
+    return {
+      hasError: true,
+      message: error?.message || '页面渲染出现异常。',
+    };
   }
 
-  componentDidCatch(_error: Error, _info: ErrorInfo): void {
-    // If a background Vite rebuild invalidated a hashed chunk, reload cleanly.
-    window.location.assign(window.location.href);
+  componentDidCatch(error: Error, _info: ErrorInfo): void {
+    if (!CHUNK_ERROR_RE.test(error?.message || '') && error?.name !== 'ChunkLoadError') {
+      return;
+    }
+    const key = `ws:chunk-reload:${window.location.pathname}`;
+    try {
+      const last = Number(window.sessionStorage.getItem(key) || '0');
+      const now = Date.now();
+      if (!Number.isFinite(last) || now - last > CHUNK_RELOAD_WINDOW_MS) {
+        window.sessionStorage.setItem(key, String(now));
+        window.location.assign(window.location.href);
+      }
+    } catch {
+      // Fall back to visible retry UI if sessionStorage is unavailable.
+    }
   }
 
   componentDidUpdate(prevProps: { locationKey: string }): void {
     if (prevProps.locationKey !== this.props.locationKey && this.state.hasError) {
-      this.setState({ hasError: false });
+      this.setState({ hasError: false, message: '' });
     }
   }
 
   render(): ReactNode {
-    return this.state.hasError ? null : this.props.children;
+    if (!this.state.hasError) return this.props.children;
+    return (
+      <div
+        role="alert"
+        style={{
+          margin: '32px auto',
+          maxWidth: 520,
+          padding: '20px 24px',
+          borderRadius: 12,
+          border: '1px solid var(--ws-line, #e2e8f0)',
+          background: 'var(--ws-paper, #ffffff)',
+          color: 'var(--ws-ink, #0f172a)',
+        }}
+      >
+        <h3 style={{ margin: '0 0 8px', fontSize: 16 }}>当前页面加载失败</h3>
+        <p style={{ margin: '0 0 16px', fontSize: 13, color: 'var(--ws-muted, #64748b)' }}>
+          {this.state.message}
+        </p>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button
+            type="button"
+            onClick={() => this.setState({ hasError: false, message: '' })}
+            style={{
+              padding: '6px 14px',
+              borderRadius: 8,
+              border: 0,
+              background: 'var(--ws-brand, #1677ff)',
+              color: '#ffffff',
+              cursor: 'pointer',
+            }}
+          >
+            重试
+          </button>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            style={{
+              padding: '6px 14px',
+              borderRadius: 8,
+              border: '1px solid var(--ws-line, #cbd5e1)',
+              background: 'transparent',
+              color: 'var(--ws-ink, #0f172a)',
+              cursor: 'pointer',
+            }}
+          >
+            刷新页面
+          </button>
+        </div>
+      </div>
+    );
   }
 }
 
@@ -321,9 +389,14 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
       false,
     ),
   );
-  const [navTarget, setNavTarget] = useState<{ routeKey: string; pathname: string }>(() => ({
+  const [navTarget, setNavTarget] = useState<{
+    routeKey: string;
+    pathname: string;
+    locationKey: string;
+  }>(() => ({
     routeKey: initialRouteKey,
     pathname: window.location.pathname,
+    locationKey: `${window.location.pathname}${window.location.search}${window.location.hash}`,
   }));
 
   const committedRef = useRef(committed);
@@ -430,7 +503,7 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
 
       window.history.pushState(null, '', nextHref);
       applyRouteEnvironment(baseContextRef.current, spec);
-      setNavTarget({ routeKey: spec.routeKey, pathname: normalizedPath });
+      setNavTarget({ routeKey: spec.routeKey, pathname: normalizedPath, locationKey: nextHref });
 
       const nextLoc = makeLocation(spec.routeKey, normalizedPath, target.search, target.hash, true);
       commitNavigation(spec, nextLoc, Boolean(options?.skipViewTransition));
@@ -477,7 +550,11 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
         return;
       }
       applyRouteEnvironment(baseContextRef.current, spec);
-      setNavTarget({ routeKey: spec.routeKey, pathname: window.location.pathname });
+      setNavTarget({
+        routeKey: spec.routeKey,
+        pathname: window.location.pathname,
+        locationKey: `${window.location.pathname}${window.location.search}${window.location.hash}`,
+      });
       const nextLoc = makeLocation(
         spec.routeKey,
         window.location.pathname,
@@ -508,6 +585,7 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
   return (
     <PersistentWorkspaceShell
       currentPath={navTarget.pathname}
+      currentLocationKey={navTarget.locationKey}
       currentWorkspace={activeSpec.workspace}
       currentFeature={activeSpec.feature}
       defaultTitle={activeSpec.title}

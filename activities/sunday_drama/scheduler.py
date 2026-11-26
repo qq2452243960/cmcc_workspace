@@ -478,7 +478,10 @@ class DramaScheduler:
             return
         def loop():
             while not self.quit.is_set():
-                self.tick()
+                try:
+                    self.tick()
+                except Exception as error:
+                    self.warning = str(error)
                 self.quit.wait(1)
         self.thread = Thread(target=loop, name=SCOPE+'-timer', daemon=True)
         self.thread.start()

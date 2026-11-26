@@ -46,9 +46,11 @@ def migrate_data(source, destination, *, recharge_source=None, private_files=())
         if not file.is_relative_to(source):raise DataDirectoryError('凭据备份不在指定的旧数据目录中。')
         private.append((file,destination/'private-backups'/file.relative_to(source)))
     if any(new.exists() for _,new in private):raise DataDirectoryError('目标已有同名凭据备份，未覆盖。')
-    destination.mkdir(parents=True,exist_ok=True)
+    destination.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if os.name!='nt':os.chmod(destination,0o700)
     temporary=destination/('accounts.'+uuid.uuid4().hex+'.migrating')
-    temporary.touch(exist_ok=False)
+    temporary.touch(mode=0o600,exist_ok=False)
+    if os.name!='nt':os.chmod(temporary,0o600)
     with closing(sqlite3.connect(original.as_uri()+'?mode=ro',uri=True)) as old,closing(sqlite3.connect(temporary)) as new:
         old.backup(new)
         if new.execute('PRAGMA integrity_check').fetchone()[0]!='ok' or database_digest(old)!=database_digest(new):
@@ -112,4 +114,6 @@ def prepare_default_data(root, destination, legacy_client):
     source=populated[0] if populated else candidates[0][0] if candidates else None
     if source is not None:
         migrate_data(source,destination,recharge_source=root/'recharge/.local' if source==root/'.local' else source/'recharge')
-    else:destination.mkdir(parents=True,exist_ok=True)
+    else:
+        destination.mkdir(mode=0o700,parents=True,exist_ok=True)
+        if os.name!='nt':os.chmod(destination,0o700)

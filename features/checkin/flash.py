@@ -208,8 +208,10 @@ def run_flash_burst(prepared, settings, before_submit, cancelled, *, followup_se
         if gwt_limited:
             message += '。官方状态未显示已领取' if checked else '。领取状态待核实'
     else:
+        last = None
         state, message = 'skipped', '场次已结束，本轮没有发送请求'
     message = f'已发起 {sent} 次 · '+message
-    return {**result, 'state': state, 'message': message, result_key+'_message': message,
+    extra = {'code': last.get('code', '')} if winner is None and not uncertain and not cancelled() and last and last.get('code') else {}
+    return {**result, **extra, 'state': state, 'message': message, result_key+'_message': message,
             'submitted': bool(sent), 'uncertain': uncertain and winner is None,
             'attempt_count': sent, 'attempts': records}

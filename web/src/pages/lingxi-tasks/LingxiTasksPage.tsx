@@ -37,7 +37,7 @@ import { AccountRail } from '../../components/AccountRail';
 import type { AccountRailItem } from '../../components/AccountRail';
 import { ExecutionDrawer } from '../../components/ExecutionDrawer';
 import { TaskStateTag } from '../../components/StatusBadge';
-import { WORKSPACE_EVENTS, buildAccountManagerUrl, subscribeWindowEvents } from '../../shell/events';
+import { WORKSPACE_EVENTS, buildAccountManagerUrl, subscribeWindowEvents } from '../../core/events';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { useSubmitGuard } from '../../shell/hooks/useSubmitGuard';
 import { useVisibilityPoll } from '../../shell/hooks/useVisibilityPoll';

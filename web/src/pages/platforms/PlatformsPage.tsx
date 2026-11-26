@@ -54,7 +54,7 @@ import {
 import type { UpdateStatus } from '../../api/types';
 import { ApiError } from '../../core/http';
 import { getPageContext } from '../../core/meta';
-import { WORKSPACE_EVENTS } from '../../shell/events';
+import { WORKSPACE_EVENTS } from '../../core/events';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { useVisibilityPoll } from '../../shell/hooks/useVisibilityPoll';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
@@ -336,6 +336,13 @@ export function PlatformsPage() {
 
   const handleImportPackage = async (file: File) => {
     if (featuresWorking) return;
+    if (
+      !window.confirm(
+        `确定导入活动包「${file.name}」？活动包包含将在本机执行的 Python 插件代码，请仅导入来自受信任官方渠道的文件。`,
+      )
+    ) {
+      return;
+    }
     setFeaturesWorking(true);
     setPackageFeedback({ type: 'info', text: '正在校验并导入活动包…' });
     try {

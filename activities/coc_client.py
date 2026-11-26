@@ -202,32 +202,28 @@ class CocClient:
         self.snapshot = snapshot
         try:
             flow = AppLoginSession.from_credentials(snapshot)
+            token = ''
             if self.app_token_source:
-                _, result, _ = flow.call('/leadeon-abilityopen-biz/BN/obtainToken/getBigNetToken', {
-                    'sourceId': self.app_token_source, 'url': self.entry, 'cellNum': snapshot['phone'],
-                })
+                from workspace.accounts.tokens import fetch_big_net_token
+                code, token, result = fetch_big_net_token(
+                    flow, source_id=self.app_token_source, url=self.entry, phone=snapshot['phone'],
+                )
             else:
                 _, result, _ = flow.call('/biz-orange/LN/checkUIDAction/checkUID', {
                     'channelId': '12093', 'domain': ORIGIN, 'url': self.entry,
                     'tel': snapshot['phone'], 'uId': uid[1],
                 })
+                code = str(result.get('retCode'))
         except AppLoginError as error:
             raise CocError('APP 活动认证暂未完成，请校验并重连', 'APP_UID_FAILED') from error
-        code = str(result.get('retCode'))
         if code in APP_SESSION_REJECTION_CODES:
             return self._recover_app_identity(snapshot, code, 'APP_LOGIN_REQUIRED')
         if code != '000000':
             raise CocError('APP 活动认证暂未完成（'+code[:40]+'）', 'APP_UID_FAILED')
         if self.app_token_source:
-            body = result.get('rspBody')
-            if isinstance(body, str):
-                try:
-                    body = json.loads(body)
-                except ValueError as error:
-                    raise CocError('APP 活动认证响应格式异常', 'APP_TOKEN_FORMAT') from error
-            if not isinstance(body, dict) or not isinstance(body.get('token'), str) or not body['token']:
+            if not token:
                 raise CocError('APP 未返回官方网龄登录票据', 'APP_TOKEN_FORMAT')
-            payload, encryption = {'verifyType':18, 'ext':body['token']}, None
+            payload, encryption = {'verifyType':18, 'ext':token}, None
         else:
             payload, encryption = {'uid':encrypt_uid(uid[1]), 'verifyType':1}, 'aurora'
         self.current()

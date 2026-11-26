@@ -37,7 +37,7 @@ import type {
 import type { AccountPublic } from '../../api/types';
 import { AccountRail } from '../../components/AccountRail';
 import { ApiError } from '../../core/http';
-import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../shell/events';
+import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../core/events';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
 
 const { Paragraph, Text, Title } = Typography;
@@ -96,11 +96,15 @@ export function MemberBenefitsPage() {
   const currentIdRef = useRef(currentId);
   currentIdRef.current = currentId;
 
+  const safeHttpsUrl = (url?: string): string | undefined =>
+    typeof url === 'string' && /^https:\/\//i.test(url.trim()) ? url.trim() : undefined;
+
   const selectAccount = useCallback(async (id: string) => {
     const version = ++requestIdRef.current;
     currentIdRef.current = id;
     setCurrentId(id);
     setData(null);
+    setEligibilityResult({});
     setLoading(true);
     setErrorCode('');
     setMessage('正在查询该账号的会员权益…');
@@ -572,12 +576,12 @@ export function MemberBenefitsPage() {
                           size="small"
                           title={member.name}
                           extra={
-                            member.url ? (
+                            safeHttpsUrl(member.url) ? (
                               <Button
                                 size="small"
                                 type="link"
                                 icon={<ExportOutlined />}
-                                href={member.url}
+                                href={safeHttpsUrl(member.url)}
                                 target="_blank"
                                 rel="noopener noreferrer"
                               >
@@ -734,11 +738,11 @@ export function MemberBenefitsPage() {
                                             >
                                               核对领取资格
                                             </Button>
-                                            {elig?.url && (
+                                            {elig && safeHttpsUrl(elig.url) && (
                                               <Button
                                                 size="small"
                                                 type="link"
-                                                href={elig.url}
+                                                href={safeHttpsUrl(elig.url)}
                                                 target="_blank"
                                                 rel="noopener noreferrer"
                                               >
@@ -864,10 +868,10 @@ export function MemberBenefitsPage() {
 
                 {externalVerify ? (
                   <Space wrap>
-                    {externalVerify.url && (
+                    {safeHttpsUrl(externalVerify.url) && (
                       <Button
                         icon={<ExportOutlined />}
-                        href={externalVerify.url}
+                        href={safeHttpsUrl(externalVerify.url)}
                         target="_blank"
                         rel="noopener noreferrer"
                       >

@@ -54,8 +54,14 @@ class _Tunnel(socketserver.BaseRequestHandler):
             self.request.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
             self.request.settimeout(None)
             upstream.settimeout(None)
+            last_active = time.monotonic()
             while True:
                 ready, _, _ = select.select((self.request, upstream), (), (), 1)
+                if not ready:
+                    if time.monotonic() - last_active >= 120:
+                        return
+                    continue
+                last_active = time.monotonic()
                 for source in ready:
                     block = source.recv(65536)
                     if not block:

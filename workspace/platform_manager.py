@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from importlib import import_module, invalidate_caches
 from importlib.util import module_from_spec, spec_from_file_location
+from ipaddress import ip_address
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -15,13 +17,24 @@ from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from activity_packages import (ActivityPackages, ActivityPackageStorage, BUNDLED_ACTIVITY_IDS, MAX_ARCHIVE,
-                               PlatformError, export_package, read_manifest)
+                               PlatformError, export_package, read_manifest, verify_package_signature)
+from activities.coc_client import COC_SCOPE
 from workspace.accounts.credentials import CredentialCache
 from workspace.accounts.storage import LoginStorageError
+from workspace.network_access import classify_access_host
 from workspace.ui_assets import render_ui_page
 
 SHANGHAI = timezone(timedelta(hours=8))
 PACKAGE_UPLOAD_PATH = '/api/platforms/packages'
+PACKAGE_SAFE_EXTENSIONS = (
+    'credential_cache',
+    'app_identity_recover',
+    'checkin_scheduler',
+    'usage_queries',
+    'bill_queries',
+    'services_queries',
+    'star_day_scheduler',
+)
 
 
 class PackageRegistration(Flask):
@@ -72,12 +85,26 @@ class PlatformManager:
                 'manifest': manifest, 'namespace': namespace, 'controller': controller,
                 'state': state, 'stopped': state != 'running', 'metadata': metadata or {}}
 
+    def _is_builtin_protected(self, manifest):
+        return (getattr(sys, 'frozen', False)
+                or (self.root_dir.parent / '.git').exists()
+                or not os.access(self.root_dir, os.W_OK)
+                or (manifest.folder.exists() and not os.access(manifest.folder, os.W_OK)))
+
     def _activate(self, platform_id, credentials, accounts):
         builtin = self.catalog.get(platform_id)
         if platform_id in self.registry:
             if builtin is not None:
                 self.platforms[platform_id] = self._entry(builtin, state='deleted')
-                self._remove_module(builtin, builtin.module.rsplit('.', 1)[0])
+                namespace = builtin.module.rsplit('.', 1)[0]
+                if self._is_builtin_protected(builtin):
+                    self._unload(namespace)
+                else:
+                    try:
+                        self._remove_module(builtin, namespace)
+                    except PlatformError as error:
+                        self.app.logger.warning('Deleted activity %s cleanup deferred: %s', platform_id, error)
+                        self._unload(namespace)
             return
         releases = self.releases.get(platform_id, [])
         for release in releases:
@@ -131,7 +158,9 @@ class PlatformManager:
         sys.modules[namespace] = package
         controller = None
         staging = PackageRegistration(namespace, static_folder=None)
-        staging.extensions.update(self.app.extensions)
+        for key in PACKAGE_SAFE_EXTENSIONS:
+            if key in self.app.extensions:
+                staging.extensions[key] = self.app.extensions[key]
         storage = self._package_storage(manifest.id)
         if isinstance(storage, ActivityPackageStorage):
             staging.extensions['credential_cache'] = CredentialCache(storage)
@@ -206,8 +235,24 @@ class PlatformManager:
         def platforms_status():
             return jsonify(platforms=self.public(), warning=self.warning, server_time=self.now().isoformat())
 
+        def is_local_management():
+            if request.environ.get('workspace.local_access', False):
+                return True
+            if Path('/.dockerenv').exists() or os.environ.get('LINGXI_DOCKER') == '1':
+                _, local_name = classify_access_host(request.host)
+                if local_name:
+                    try:
+                        peer = ip_address(request.remote_addr or '')
+                        if peer.version == 6 and peer.ipv4_mapped is not None:
+                            peer = peer.ipv4_mapped
+                        if peer.is_loopback or peer.is_private:
+                            return True
+                    except ValueError:
+                        pass
+            return False
+
         def can_manage_packages():
-            return self.packages is not None and request.environ.get('workspace.local_access', False)
+            return self.packages is not None and is_local_management()
 
         @self.app.post(PACKAGE_UPLOAD_PATH)
         def install_package():
@@ -220,6 +265,7 @@ class PlatformManager:
                 payload = request.get_data(cache=False)
             except RequestEntityTooLarge as error:
                 raise PlatformError('活动 ZIP 包不能超过 16 MB。', 413) from error
+            verify_package_signature(payload, request.headers.get('X-Package-Signature'))
             manifest = self.install(payload)
             return jsonify(message=f'{manifest.title} {manifest.version} 已导入，退出并重新启动工具台后生效。'), 201
 
@@ -238,6 +284,10 @@ class PlatformManager:
 
         @self.app.post('/api/platforms/<platform_id>/delete')
         def delete_platform(platform_id):
+            if 'workspace.local_access' in request.environ and not is_local_management():
+                raise PlatformError('请从本机工具台移除活动。', 403)
+            if self.packages is not None and not can_manage_packages():
+                raise PlatformError('请从本机工具台移除活动。', 403)
             payload = request.get_json(silent=True)
             if not isinstance(payload, dict) or payload.get('confirmation') != platform_id:
                 raise PlatformError('请输入活动标识，确认永久移除此活动。')
@@ -287,8 +337,9 @@ class PlatformManager:
                            end_at=meta.get('end_at'), end_reason=meta.get('end_reason'),
                            server_time=self.now().isoformat())
                 if entry['state'] == 'deleted':
+                    pending_builtin = not self._is_builtin_protected(entry['manifest']) and entry['folder'].exists()
                     row.update(deleted_at=self.registry[platform_id].get('deleted_at'),
-                               removal_pending=entry['folder'].exists() or bool(self.releases.get(platform_id)))
+                               removal_pending=pending_builtin or bool(self.releases.get(platform_id)))
                 rows.append(row)
             visible = {row['id']: row for row in rows}
             for platform_id, releases in self.releases.items():
@@ -391,7 +442,11 @@ class PlatformManager:
             if self.storage is not None:
                 storage = self._package_storage(platform_id) if self.packages is not None else self.storage
                 storage.delete_activity_data(platform_id)
-                storage.delete_credentials(scope=None if isinstance(storage, ActivityPackageStorage) else platform_id)
+                if isinstance(storage, ActivityPackageStorage):
+                    storage.delete_credentials(scope=None)
+                elif platform_id != COC_SCOPE:
+                    # Preserve shared COC_SCOPE credentials still used by permanent net-age feature.
+                    storage.delete_credentials(scope=platform_id)
             tombstone = {key: entry[key] for key in ('title', 'home', 'temporary')}
             tombstone.update(deleted_at=self.now().isoformat())
             updated = {**self.registry, platform_id: tombstone}
@@ -403,7 +458,11 @@ class PlatformManager:
             if entry['folder'] != entry['manifest'].folder:
                 raise PlatformError('活动目录发生变化，任务已停止，请检查后重新移除。', 409)
             if builtin is not None:
-                self._remove_module(builtin, builtin.module.rsplit('.', 1)[0])
+                namespace = builtin.module.rsplit('.', 1)[0]
+                if self._is_builtin_protected(builtin):
+                    self._unload(namespace)
+                else:
+                    self._remove_module(builtin, namespace)
             if self.packages is not None:
                 try:
                     self.packages.remove(platform_id)

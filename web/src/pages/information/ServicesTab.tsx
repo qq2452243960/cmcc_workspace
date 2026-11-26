@@ -35,7 +35,7 @@ import type {
 } from '../../api/information';
 import type { AccountPublic } from '../../api/types';
 import { ApiError } from '../../core/http';
-import { openAccountManager } from '../../shell/events';
+import { openAccountManager } from '../../core/events';
 
 const { Paragraph, Text } = Typography;
 

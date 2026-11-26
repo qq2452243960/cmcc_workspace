@@ -154,7 +154,16 @@
       render();
       if (changed && current()?.status==='active') refresh(selected);
     } catch(error) { feedback(error.message,true); }
-    finally { loading=false; if(pendingLoad) { pendingLoad=false; load(); } }
+    finally {
+      loading=false;
+      if(pendingLoad) {
+        pendingLoad=false;
+        void load();
+      } else if (pendingAccountsRefresh) {
+        pendingAccountsRefresh=false;
+        if (current()?.status==='active') void refresh(selected);
+      }
+    }
   }
   async function refresh(id) {
     if (model.accounts.find(a=>a.id===id)?.status!=='active') return;
@@ -206,8 +215,15 @@
       $('drama-command').value=typeof value.command==='string'?value.command:JSON.stringify(value.command);
       $('drama-invite-url').value=value.url || '';$('drama-copy-url').disabled=!value.url;
       $('drama-copy-command').disabled=false;$('drama-copy-status').textContent='';
-      $('drama-poster').src=$('drama-poster-link').href=value.poster_url;
-      $('drama-poster').hidden=$('drama-poster-link').hidden=false;
+      const safePoster = typeof value.poster_url === 'string' && /^https:\/\//i.test(value.poster_url.trim()) ? value.poster_url.trim() : '';
+      if (safePoster) {
+        $('drama-poster').src=$('drama-poster-link').href=safePoster;
+        $('drama-poster').hidden=$('drama-poster-link').hidden=false;
+      } else {
+        $('drama-poster').removeAttribute('src');
+        $('drama-poster-link').removeAttribute('href');
+        $('drama-poster').hidden=$('drama-poster-link').hidden=true;
+      }
     }catch(error){if(inviteOwner===id)$('drama-copy-status').textContent=error.message;}
   });
   async function copyInvitation(id, message) {
@@ -220,6 +236,7 @@
   $('drama-copy-command').addEventListener('click',()=>copyInvitation('drama-command','邀请口令已复制。'));
   $('drama-copy-url').addEventListener('click',()=>copyInvitation('drama-invite-url','邀请链接已复制。'));
   document.querySelectorAll('[data-drama-close]').forEach(button=>button.addEventListener('click',()=>$(button.dataset.dramaClose).close()));
-  window.addEventListener('accounts-changed',async()=>{await load();if(current()?.status==='active')refresh(selected);});
+  let pendingAccountsRefresh=false;
+  window.addEventListener('accounts-changed',async()=>{pendingAccountsRefresh=true;await load();if(!loading&&pendingAccountsRefresh){pendingAccountsRefresh=false;if(current()?.status==='active')void refresh(selected);}});
   load();setInterval(()=>{if(!document.hidden)load();},2500);
 })();

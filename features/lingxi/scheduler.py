@@ -217,7 +217,9 @@ class LingxiScheduler:
         return stopped
 
     def cancel_login(self,login_id):
-        with self.lock:ids=[j['id'] for j in self.jobs.values() if j['login_id']==login_id and j['enabled']]
+        with self.lock:
+            ids=[j['id'] for j in self.jobs.values()
+                 if j['login_id']==login_id and (j['enabled'] or j['id'] in self.workers or j['state'] in ACTIVE)]
         for task_id in ids:self.stop(task_id)
 
     def delete(self,task_id):
@@ -279,6 +281,7 @@ class LingxiScheduler:
 
     def _worker(self,task_id,target,cancel):
         sends=[]
+        failure_message=''
         try:
             with self.lock:
                 job=self.jobs[task_id];login_id=job['login_id'];content=job['content']
@@ -314,9 +317,10 @@ class LingxiScheduler:
             with self.lock:
                 job=self.jobs[task_id]
                 # Provider errors are already sanitized by the app boundary.
-                job['message']=str(error) if isinstance(error,TaskError) else '账号准备失败，本轮未发送，请校验账号后重新预约'
+                failure_message=str(error) if isinstance(error,TaskError) else '账号准备失败，本轮未发送，请校验账号后重新预约'
+                job['message']=failure_message
                 for attempt in job.get('attempts',[]):
-                    if attempt['status']=='planned':attempt['status']='failed';attempt['error']=job['message']
+                    if attempt['status']=='planned':attempt['status']='failed';attempt['error']=failure_message
         finally:
             for done in sends:done.wait()
             with self.lock:
@@ -326,7 +330,8 @@ class LingxiScheduler:
                 succeeded=sum(a['status']=='success' for a in job.get('attempts',[]))
                 state='cancelled' if cancel.is_set() else 'completed' if succeeded==job['repeat_count'] else 'partial' if succeeded else 'failed'
                 if self.shutdown_event.is_set():state='interrupted';job['enabled']=False
-                try:self._finish_locked(job,state,f'本轮收到 {succeeded}/{job["repeat_count"]} 次完整回复')
+                summary=failure_message if failure_message and succeeded==0 and not cancel.is_set() and not self.shutdown_event.is_set() else f'本轮收到 {succeeded}/{job["repeat_count"]} 次完整回复'
+                try:self._finish_locked(job,state,summary)
                 finally:self.workers.pop(task_id,None);self.cancellations.pop(task_id,None)
 
     def _dispatch(self):

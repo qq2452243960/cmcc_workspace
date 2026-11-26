@@ -1,18 +1,9 @@
-import {
-  DesktopOutlined,
-  LockOutlined,
-  MoonOutlined,
-  SafetyCertificateOutlined,
-  SunOutlined,
-} from '@ant-design/icons';
-import { Alert, Button, Card, Flex, Input, Segmented, Spin, Typography, theme as antdTheme } from 'antd';
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ApiError, apiRequest } from '../core/http';
-import { WorkspaceProviders, useThemeContext } from '../core/providers';
-import type { ThemePreference } from '../core/theme';
-
-const { Paragraph, Text, Title } = Typography;
+import { useWorkspaceTheme } from '../core/themeBase';
+import type { ThemePreference } from '../core/themeBase';
+import '../core/styles/tokens.css';
 
 interface AccessStatus {
   configured: boolean;
@@ -21,11 +12,18 @@ interface AccessStatus {
   retry_after: number;
 }
 
-function resolveDestination(): string {
-  const raw = new URLSearchParams(window.location.search).get('next') || '/';
+export function resolveDestination(rawInput?: string): string {
+  const raw = rawInput ?? (new URLSearchParams(window.location.search).get('next') || '/');
+  if (!raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\')) {
+    return '/';
+  }
   try {
     const target = new URL(raw, window.location.origin);
-    if (target.origin === window.location.origin && target.pathname !== '/access') {
+    if (
+      target.origin === window.location.origin
+      && target.pathname !== '/access'
+      && !target.pathname.startsWith('//')
+    ) {
       return `${target.pathname}${target.search}${target.hash}`;
     }
   } catch {
@@ -34,9 +32,14 @@ function resolveDestination(): string {
   return '/';
 }
 
+const THEME_OPTIONS: ReadonlyArray<{ value: ThemePreference; label: string }> = [
+  { value: 'light', label: '浅色' },
+  { value: 'system', label: '自动' },
+  { value: 'dark', label: '深色' },
+];
+
 export function AccessPage() {
-  const { token } = antdTheme.useToken();
-  const { preference, systemTheme, setPreference } = useThemeContext();
+  const { preference, systemTheme, setPreference } = useWorkspaceTheme();
   const [status, setStatus] = useState<AccessStatus | null>(null);
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
@@ -121,165 +124,130 @@ export function AccessPage() {
 
   return (
     <main className="ws-access-stage">
-      <Card className="ws-access-card" styles={{ body: { padding: 0 } }}>
+      <section className="ws-access-card ws-access-native-card">
         <div className="ws-access-accent-bar" aria-hidden="true" />
-        <div style={{ padding: '24px 24px 22px' }}>
-          <Flex vertical gap={18}>
-            <Flex align="center" justify="space-between" gap={8}>
-              <Flex align="center" gap={12} style={{ minWidth: 0 }}>
-                <span
-                  aria-hidden="true"
-                  className="ws-brand-mark"
-                  style={{ width: 38, height: 38, fontSize: 18 }}
-                >
-                  灵
-                </span>
-                <div style={{ minWidth: 0 }}>
-                  <Title
-                    level={1}
-                    className="ws-heading-balance"
-                    style={{ margin: 0, fontSize: '1.25rem', lineHeight: 1.3 }}
-                  >
-                    {!status ? '本地工具台' : configured ? '后台登录' : '设置访问密码'}
-                  </Title>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    本地工具台安全访问边界
-                  </Text>
-                </div>
-              </Flex>
-              <Segmented
-                size="small"
-                aria-label="切换主题"
-                value={preference}
-                onChange={(val) => setPreference(val as ThemePreference)}
-                options={[
-                  {
-                    value: 'light',
-                    icon: <SunOutlined />,
-                    label: <span className="ws-visually-hidden">浅色主题</span>,
-                    title: '浅色主题',
-                  },
-                  {
-                    value: 'system',
-                    icon: <DesktopOutlined />,
-                    label: <span className="ws-visually-hidden">{`跟随系统（当前${systemLabel}）`}</span>,
-                    title: `跟随系统（当前${systemLabel}）`,
-                  },
-                  {
-                    value: 'dark',
-                    icon: <MoonOutlined />,
-                    label: <span className="ws-visually-hidden">深色主题</span>,
-                    title: '深色主题',
-                  },
-                ]}
-              />
-            </Flex>
-
-            {!status && !error ? (
-              <Flex justify="center" style={{ padding: 32 }}>
-                <Spin />
-              </Flex>
-            ) : status ? (
-              <form
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void handleSubmit();
-                }}
+        <div className="ws-access-native-body">
+          <div className="ws-access-native-header">
+            <div className="ws-access-native-brand">
+              <span
+                aria-hidden="true"
+                className="ws-brand-mark"
+                style={{ width: 38, height: 38, fontSize: 18 }}
               >
-                <Flex vertical gap={14}>
-                  <Paragraph
-                    id="access-login-hint"
-                    type="secondary"
-                    className="ws-prose-pretty"
-                    style={{ marginBottom: 0, fontSize: 13 }}
-                  >
-                    {configured
-                      ? '请输入访问密码，继续使用本地工具台。'
-                      : '首次访问尚未设置密码。请先设置 8～128 位访问密码，再进入工作台。'}
-                  </Paragraph>
+                灵
+              </span>
+              <div style={{ minWidth: 0 }}>
+                <h1 className="ws-access-native-title ws-heading-balance">
+                  {!status ? '本地工具台' : configured ? '后台登录' : '设置访问密码'}
+                </h1>
+                <div className="ws-access-native-subtitle">本地工具台安全访问边界</div>
+              </div>
+            </div>
+            <div className="ws-access-theme-group" role="group" aria-label="切换主题">
+              {THEME_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className="ws-access-theme-btn"
+                  aria-pressed={preference === opt.value}
+                  title={opt.value === 'system' ? `跟随系统（当前${systemLabel}）` : `${opt.label}主题`}
+                  onClick={() => setPreference(opt.value)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
 
-                  <div>
-                    <label
-                      htmlFor="access-login-password"
-                      style={{ display: 'block', marginBottom: 6 }}
-                    >
-                      <Text strong style={{ fontSize: 13 }}>
-                        {configured ? '访问密码' : '访问密码（至少 8 位）'}
-                      </Text>
-                    </label>
-                    <Input.Password
-                      id="access-login-password"
-                      size="large"
-                      prefix={<LockOutlined style={{ color: token.colorTextTertiary }} />}
-                      maxLength={128}
-                      autoComplete={configured ? 'current-password' : 'new-password'}
-                      aria-describedby="access-login-hint"
-                      required
-                      autoFocus
-                      disabled={busy}
-                      value={password}
-                      onChange={(event) => setPassword(event.target.value)}
-                    />
-                  </div>
+          {!status && !error ? (
+            <div className="ws-access-native-loading" role="status">
+              正在检查访问设置…
+            </div>
+          ) : status ? (
+            <form
+              className="ws-access-native-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void handleSubmit();
+              }}
+            >
+              <p id="access-login-hint" className="ws-access-native-hint ws-prose-pretty">
+                {configured
+                  ? '请输入访问密码，继续使用本地工具台。'
+                  : '首次访问尚未设置密码。请先设置 8～128 位访问密码，再进入工作台。'}
+              </p>
 
-                  {!configured && (
-                    <div>
-                      <label
-                        htmlFor="access-login-confirmation"
-                        style={{ display: 'block', marginBottom: 6 }}
-                      >
-                        <Text strong style={{ fontSize: 13 }}>
-                          确认访问密码
-                        </Text>
-                      </label>
-                      <Input.Password
-                        id="access-login-confirmation"
-                        size="large"
-                        prefix={<LockOutlined style={{ color: token.colorTextTertiary }} />}
-                        maxLength={128}
-                        autoComplete="new-password"
-                        required
-                        disabled={busy}
-                        value={confirmation}
-                        onChange={(event) => setConfirmation(event.target.value)}
-                      />
-                    </div>
-                  )}
+              <div className="ws-access-native-field">
+                <label htmlFor="access-login-password" className="ws-access-native-label">
+                  {configured ? '访问密码' : '访问密码（至少 8 位）'}
+                </label>
+                <input
+                  id="access-login-password"
+                  type="password"
+                  className="ws-access-native-input"
+                  maxLength={128}
+                  autoComplete={configured ? 'current-password' : 'new-password'}
+                  aria-describedby="access-login-hint"
+                  required
+                  autoFocus
+                  disabled={busy}
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                />
+              </div>
 
-                  {error && <Alert type="error" showIcon title={error} />}
+              {!configured && (
+                <div className="ws-access-native-field">
+                  <label htmlFor="access-login-confirmation" className="ws-access-native-label">
+                    确认访问密码
+                  </label>
+                  <input
+                    id="access-login-confirmation"
+                    type="password"
+                    className="ws-access-native-input"
+                    maxLength={128}
+                    autoComplete="new-password"
+                    required
+                    disabled={busy}
+                    value={confirmation}
+                    onChange={(event) => setConfirmation(event.target.value)}
+                  />
+                </div>
+              )}
 
-                  <Button
-                    type="primary"
-                    htmlType="submit"
-                    size="large"
-                    block
-                    loading={busy}
-                    disabled={busy || remaining > 0}
-                  >
-                    {remaining > 0
-                      ? `${remaining} 秒后可重试`
-                      : configured
-                        ? '登录'
-                        : '设置密码并进入'}
-                  </Button>
+              {error && (
+                <div className="ws-access-native-error" role="alert">
+                  {error}
+                </div>
+              )}
 
-                  <div className="ws-acct-security-note">
-                    <SafetyCertificateOutlined
-                      aria-hidden="true"
-                      style={{ color: token.colorSuccess, fontSize: 15, marginTop: 2, flexShrink: 0 }}
-                    />
-                    <Text type="secondary" style={{ fontSize: 12, lineHeight: 1.5 }}>
-                      登录状态最长保留 7 天；本机和远程访问均需密码验证。
-                    </Text>
-                  </div>
-                </Flex>
-              </form>
-            ) : (
-              <Alert type="error" showIcon title={error} />
-            )}
-          </Flex>
+              <button
+                type="submit"
+                className="ws-access-native-submit"
+                disabled={busy || remaining > 0}
+              >
+                {remaining > 0
+                  ? `${remaining} 秒后可重试`
+                  : busy
+                    ? '正在处理…'
+                    : configured
+                      ? '登录'
+                      : '设置密码并进入'}
+              </button>
+
+              <div className="ws-acct-security-note">
+                <span className="ws-access-native-subtitle" style={{ lineHeight: 1.5 }}>
+                  登录状态最长保留 7 天；本机和远程访问均需密码验证。
+                </span>
+              </div>
+            </form>
+          ) : (
+            <div className="ws-access-native-error" role="alert">
+              {error}
+            </div>
+          )}
         </div>
-      </Card>
+      </section>
     </main>
   );
 }
@@ -288,9 +256,7 @@ const root = document.getElementById('workspace-root');
 if (root) {
   createRoot(root).render(
     <StrictMode>
-      <WorkspaceProviders>
-        <AccessPage />
-      </WorkspaceProviders>
+      <AccessPage />
     </StrictMode>,
   );
 }

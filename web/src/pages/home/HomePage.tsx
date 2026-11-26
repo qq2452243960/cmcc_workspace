@@ -46,7 +46,7 @@ import type {
 import { ExecutionDrawer } from '../../components/ExecutionDrawer';
 import { AccountStatusTag, TaskStateTag } from '../../components/StatusBadge';
 import { useThemeContext } from '../../core/providers';
-import { WORKSPACE_EVENTS, buildAccountManagerUrl, subscribeWindowEvents } from '../../shell/events';
+import { WORKSPACE_EVENTS, buildAccountManagerUrl, subscribeWindowEvents } from '../../core/events';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { useVisibilityPoll } from '../../shell/hooks/useVisibilityPoll';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';

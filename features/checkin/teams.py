@@ -1,5 +1,6 @@
 """Plan and join official sign-in teams using accounts in the shared pool."""
 from collections import defaultdict
+from concurrent.futures import Future
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import timedelta
@@ -81,6 +82,8 @@ class CheckinTeams:
         self.scheduler = scheduler
         self.lock = Lock()
         self.plan = None
+        self._preview_future = None
+        self._applying = False
         self.award_checks = set()
 
     @contextmanager
@@ -188,74 +191,97 @@ class CheckinTeams:
 
     def preview(self):
         with self.lock:
+            existing = self._preview_future
+            if existing is None:
+                future = Future()
+                self._preview_future = future
+            else:
+                future = None
+        if existing is not None:
+            return deepcopy(existing.result())
+        try:
+            result = self._compute_preview()
+            future.set_result(result)
+            return deepcopy(result)
+        except BaseException as error:
+            future.set_exception(error)
+            raise
+        finally:
+            with self.lock:
+                if self._preview_future is future:
+                    self._preview_future = None
+
+    def _compute_preview(self):
+        with self.lock:
             self.plan = None
-            now = self.scheduler.now()
-            month = now.strftime('%Y%m')
-            with self.scheduler.lock:
-                if self.scheduler.load_error:
-                    raise CheckinTaskError(self.scheduler.load_error, 503)
-                observations = deepcopy(self.scheduler.data['observations'])
-                joins = self.scheduler.data.get('team_joins', {})
-            cohorts, join_only, open_teams = defaultdict(list), defaultdict(list), defaultdict(list)
-            accounts = []
-            for account in self.scheduler.accounts():
-                login_id = account['id']
-                observed = observations.get(login_id, {})
-                row = {'id': login_id, 'name': account.get('name') or account['phone_masked'],
-                       'phone_masked': account['phone_masked'],
-                       'month_count': observed.get('month_count') if observed.get('date', '')[:6] == month else None}
-                accounts.append(row)
-                if account['status'] != 'active':
-                    row['message'] = '共享账号需要恢复登录'
-                    continue
-                try:
-                    state, token = self._query(login_id, row['phone_masked'])
-                except CheckinError as error:
-                    row['message'] = str(error)
-                    continue
-                row.update(state)
-                if state['status'] not in (0, 1):
-                    continue
-                rules = state['minimum'], state['maximum'], state['goal']
-                if state['status'] == 1 and token:
-                    open_teams[rules].append(row)
-                if state['status'] != 0:
-                    continue
-                prior = joins.get(login_id, {})
-                if prior.get('month') == month and prior.get('state') in ('submitted', 'joined'):
-                    row['message'] = '已有入团提交，等待官方状态确认'
-                elif not token:
-                    row['message'] = '官方未返回可用的组团邀请'
-                    join_only[rules].append(row)
-                else:
-                    cohorts[rules].append(row)
-            groups = []
-            for rules in dict.fromkeys([*cohorts, *join_only]):
-                minimum, maximum, goal = rules
-                teams, leftover = _group_rows(cohorts[rules], minimum, maximum, goal)
-                groups.extend({'accounts': team, 'minimum': minimum, 'maximum': maximum, 'goal': goal}
-                              for team in teams)
-                leftover.extend(join_only[rules])
-                for leader in open_teams[rules]:
-                    members, signed = [], leader['signed']
-                    slots = maximum - leader['members']
-                    while leftover and len(members) < slots and signed < goal:
-                        member = leftover.pop(0)
-                        members.append(member)
-                        member['message'] = f'可加入 {leader["name"]} 的团队，等待确认'
-                        if member['month_count'] is None:
-                            break
-                        signed += member['month_count']
-                    if members:
-                        groups.append({'accounts': [leader, *members], 'minimum': minimum, 'maximum': maximum,
-                                       'goal': goal, 'existing': True})
-                for row in leftover:
-                    if row not in join_only[rules]:
-                        row['message'] = f'暂无可加入的团队，另组至少需要 {minimum} 个未组队账号'
-            plan_id = token_urlsafe(18) if groups else None
-            if plan_id:
+        now = self.scheduler.now()
+        month = now.strftime('%Y%m')
+        with self.scheduler.lock:
+            if self.scheduler.load_error:
+                raise CheckinTaskError(self.scheduler.load_error, 503)
+            observations = deepcopy(self.scheduler.data['observations'])
+            joins = deepcopy(self.scheduler.data.get('team_joins', {}))
+        cohorts, join_only, open_teams = defaultdict(list), defaultdict(list), defaultdict(list)
+        accounts = []
+        for account in self.scheduler.accounts():
+            login_id = account['id']
+            observed = observations.get(login_id, {})
+            row = {'id': login_id, 'name': account.get('name') or account['phone_masked'],
+                   'phone_masked': account['phone_masked'],
+                   'month_count': observed.get('month_count') if observed.get('date', '')[:6] == month else None}
+            accounts.append(row)
+            if account['status'] != 'active':
+                row['message'] = '共享账号需要恢复登录'
+                continue
+            try:
+                state, token = self._query(login_id, row['phone_masked'])
+            except CheckinError as error:
+                row['message'] = str(error)
+                continue
+            row.update(state)
+            if state['status'] not in (0, 1):
+                continue
+            rules = state['minimum'], state['maximum'], state['goal']
+            if state['status'] == 1 and token:
+                open_teams[rules].append(row)
+            if state['status'] != 0:
+                continue
+            prior = joins.get(login_id, {})
+            if prior.get('month') == month and prior.get('state') in ('submitted', 'joined'):
+                row['message'] = '已有入团提交，等待官方状态确认'
+            elif not token:
+                row['message'] = '官方未返回可用的组团邀请'
+                join_only[rules].append(row)
+            else:
+                cohorts[rules].append(row)
+        groups = []
+        for rules in dict.fromkeys([*cohorts, *join_only]):
+            minimum, maximum, goal = rules
+            teams, leftover = _group_rows(cohorts[rules], minimum, maximum, goal)
+            groups.extend({'accounts': team, 'minimum': minimum, 'maximum': maximum, 'goal': goal}
+                          for team in teams)
+            leftover.extend(join_only[rules])
+            for leader in open_teams[rules]:
+                members, signed = [], leader['signed']
+                slots = maximum - leader['members']
+                while leftover and len(members) < slots and signed < goal:
+                    member = leftover.pop(0)
+                    members.append(member)
+                    member['message'] = f'可加入 {leader["name"]} 的团队，等待确认'
+                    if member['month_count'] is None:
+                        break
+                    signed += member['month_count']
+                if members:
+                    groups.append({'accounts': [leader, *members], 'minimum': minimum, 'maximum': maximum,
+                                   'goal': goal, 'existing': True})
+            for row in leftover:
+                if row not in join_only[rules]:
+                    row['message'] = f'暂无可加入的团队，另组至少需要 {minimum} 个未组队账号'
+        plan_id = token_urlsafe(18) if groups else None
+        if plan_id:
+            with self.lock:
                 self.plan = (plan_id, month, self.scheduler.now() + timedelta(minutes=10), groups)
-            return {'plan_id': plan_id, 'groups': groups, 'accounts': accounts}
+        return {'plan_id': plan_id, 'groups': groups, 'accounts': accounts}
 
     def _record(self, login_id, month, state):
         with self.scheduler.lock:
@@ -266,12 +292,16 @@ class CheckinTeams:
 
     def apply(self, plan_id):
         with self.lock:
+            if self._applying:
+                raise CheckinTaskError('组队正在执行中，请稍候。', 409)
             now = self.scheduler.now()
             if (self.plan is None or self.plan[0] != plan_id or self.plan[1] != now.strftime('%Y%m')
                     or self.plan[2] <= now):
                 raise CheckinTaskError('组队预览已失效，请重新查询并预览。', 409)
             _, month, _, groups = self.plan
             self.plan = None
+            self._applying = True
+        try:
             reports = []
             ready = set()
             for group in groups:
@@ -325,3 +355,6 @@ class CheckinTeams:
             if ready:
                 self.queue_awards(ready, immediate=True)
             return {'groups': reports}
+        finally:
+            with self.lock:
+                self._applying = False

@@ -3,7 +3,7 @@ from copy import deepcopy
 import base64
 from html.parser import HTMLParser
 import re
-from threading import RLock
+from threading import Event, RLock
 import time
 
 from workspace.http_transport import requests, RequestException
@@ -39,17 +39,56 @@ class CouponNotices:
         self.snapshots,self.cache,self.storage=snapshots,cache,storage
         self.now,self.session_factory=now,session_factory or (lambda:requests.Session(impersonate='chrome'))
         self.lock=RLock()
+        self._inflight={}
         self.data=(storage.load_activity_data(SCOPE) if storage else None) or {}
 
+    def _fetch_province(self, province, selected, now):
+        client=self.session_factory()
+        client.headers.update({'User-Agent':APP_UA,'Referer':ENTRY,'Origin':ORIGIN})
+        try:
+            def unavailable():
+                raise CouponError('公告会话已失效，等待卡券会话恢复后同步。','NOTICE_SESSION_MISSING')
+            self.cache.connect(SCOPE,selected,client,unavailable)
+            def read(body):
+                # ownAjax GET encodes each business field, unlike the wallet POST envelope.
+                params={key:base64.b64encode(str(value).encode()).decode() for key,value in body.items()}
+                params['time']=str(int(self.now()*1000))
+                response=client.get(ORIGIN+'/i/v1/cust/noticeinfo/'+province,
+                    params=params,timeout=(10,20),allow_redirects=False)
+                return _unpack(CouponClient._json(response),allow_list=True)
+            rows=read({'channelCode':'0003','placeCode':''})
+            if not isinstance(rows,list):raise CouponError('官方公告列表格式异常。','NOTICE_FORMAT')
+            notices=[]
+            for row in rows:
+                end=_date(row.get('end_time'))
+                if end and self._timestamp(end)<=now:continue
+                detail=read({'provice':province,'id':row['id'],'channelCode':'0003'})
+                if not isinstance(detail,dict):raise CouponError('官方公告详情格式异常。','NOTICE_FORMAT')
+                notices.append({'id':str(row['id']),'title':notice_text(detail.get('title') or row.get('title')),
+                    'content':notice_text(detail.get('content')),'start_at':_date(row.get('start_time')),
+                    'end_at':end,'published_at':_date(row.get('operate_time'))})
+            return {'notices':notices,'checked_at':now,'error':'','next_check_at':self.now()+INTERVAL}
+        except (CouponError,RequestException,ValueError,KeyError,TypeError) as error:
+            if isinstance(error,CouponError) and error.code=='COUPON_LOGIN_REQUIRED' and getattr(client,'_credential_binding',None):
+                self.cache.invalidate(client)
+            return {'error':'官方公告暂未同步，保留上次读取的公告；请稍后刷新。','next_check_at':self.now()+INTERVAL}
+        finally:
+            client.close()
+
     def get(self):
+        materials=self.snapshots()
+        provinces=sorted({str(row.get('profile',{}).get('provinceCode')) for row in materials
+                          if re.fullmatch(r'\d{2,4}',str(row.get('profile',{}).get('provinceCode','')))})
+        now=self.now()
+        to_fetch,waiters=[],[]
         with self.lock:
-            now=self.now()
-            materials=self.snapshots()
-            provinces=sorted({str(row.get('profile',{}).get('provinceCode')) for row in materials
-                              if re.fullmatch(r'\d{2,4}',str(row.get('profile',{}).get('provinceCode','')))})
             for province in provinces:
                 saved=self.data.setdefault(province,{'notices':[],'checked_at':0,'next_check_at':0,'error':''})
                 if now<saved['next_check_at']:continue
+                inflight=self._inflight.get(province)
+                if inflight is not None:
+                    waiters.append(inflight)
+                    continue
                 selected=None
                 for snapshot in materials:
                     if str(snapshot.get('profile',{}).get('provinceCode'))!=province:continue
@@ -65,38 +104,24 @@ class CouponNotices:
                 if selected is None:
                     saved['error']='暂无可复用的卡券会话，公告暂未同步；不会为读取公告额外登录。'
                     continue
-                client=self.session_factory()
-                client.headers.update({'User-Agent':APP_UA,'Referer':ENTRY,'Origin':ORIGIN})
-                try:
-                    def unavailable():
-                        raise CouponError('公告会话已失效，等待卡券会话恢复后同步。','NOTICE_SESSION_MISSING')
-                    self.cache.connect(SCOPE,selected,client,unavailable)
-                    def read(body):
-                        # ownAjax GET encodes each business field, unlike the wallet POST envelope.
-                        params={key:base64.b64encode(str(value).encode()).decode() for key,value in body.items()}
-                        params['time']=str(int(self.now()*1000))
-                        response=client.get(ORIGIN+'/i/v1/cust/noticeinfo/'+province,
-                            params=params,timeout=(10,20),allow_redirects=False)
-                        return _unpack(CouponClient._json(response),allow_list=True)
-                    rows=read({'channelCode':'0003','placeCode':''})
-                    if not isinstance(rows,list):raise CouponError('官方公告列表格式异常。','NOTICE_FORMAT')
-                    notices=[]
-                    for row in rows:
-                        end=_date(row.get('end_time'))
-                        if end and self._timestamp(end)<=now:continue
-                        detail=read({'provice':province,'id':row['id'],'channelCode':'0003'})
-                        if not isinstance(detail,dict):raise CouponError('官方公告详情格式异常。','NOTICE_FORMAT')
-                        notices.append({'id':str(row['id']),'title':notice_text(detail.get('title') or row.get('title')),
-                            'content':notice_text(detail.get('content')),'start_at':_date(row.get('start_time')),
-                            'end_at':end,'published_at':_date(row.get('operate_time'))})
-                    saved.update(notices=notices,checked_at=now,error='')
-                except (CouponError,RequestException,ValueError,KeyError,TypeError) as error:
-                    if isinstance(error,CouponError) and error.code=='COUPON_LOGIN_REQUIRED' and getattr(client,'_credential_binding',None):
-                        self.cache.invalidate(client)
-                    saved['error']='官方公告暂未同步，保留上次读取的公告；请稍后刷新。'
-                finally:
-                    client.close();saved['next_check_at']=self.now()+INTERVAL
-                if self.storage:self.storage.save_activity_data(SCOPE,self.data)
+                done=Event()
+                self._inflight[province]=done
+                to_fetch.append((province,selected,done))
+        for province,selected,done in to_fetch:
+            try:
+                outcome=self._fetch_province(province,selected,now)
+                with self.lock:
+                    saved=self.data.setdefault(province,{'notices':[],'checked_at':0,'next_check_at':0,'error':''})
+                    saved.update(outcome)
+                    if self.storage:self.storage.save_activity_data(SCOPE,self.data)
+            finally:
+                with self.lock:
+                    self._inflight.pop(province,None)
+                done.set()
+        for done in waiters:
+            done.wait(30)
+        with self.lock:
+            now=self.now()
             notices={}
             checked=[];errors=[]
             for saved in self.data.values():

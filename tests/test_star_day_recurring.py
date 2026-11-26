@@ -269,12 +269,20 @@ class RecurringTests(unittest.TestCase):
 
     def test_configured_preparation_runs_even_without_a_rush_job_for_daily_signin(self):
         self.now=self.now.replace(hour=8,minute=46,second=0)
-        self.scheduler.settings({'signin_enabled':True,'signin_time':'00:01','session_prepare_time':'08:47'})
+        self.scheduler.settings({'signin_enabled':True,'signin_time':'09:00','session_prepare_time':'08:47'})
         self.cycle();self.assertFalse(self.preparations)
         self.now+=timedelta(minutes=1);self.cycle()
         self.assertCountEqual(self.preparations,['a','b'])
         self.now+=timedelta(minutes=10);self.scheduler=self.create();self.cycle()
         self.assertCountEqual(self.preparations,['a','b'])
+
+    def test_preparation_skips_accounts_already_signed_today_without_pending_rush(self):
+        self.now=self.now.replace(hour=8,minute=47,second=0)
+        self.scheduler.settings({'signin_enabled':True,'signin_time':'09:00','session_prepare_time':'08:47'})
+        self.scheduler.data['accounts']['a']={'observation':{'date':'20261101','today_state':'signed','month_claimed':True},'history':[]}
+        self.scheduler.data['accounts']['b']={'observation':{'date':'20261101','today_state':'signed','month_claimed':False},'history':[]}
+        self.cycle()
+        self.assertEqual(self.preparations,[])
 
 
     def test_late_start_never_catches_up_background_login_outside_configured_minute(self):

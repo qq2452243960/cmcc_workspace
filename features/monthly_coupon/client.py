@@ -156,7 +156,7 @@ class MonthlyCouponClient:
             raise MonthlyCouponError('官方未确认活动协议，本轮未继续领取', 'AGREEMENT_FAILED', 409)
         self._current(snapshot)
 
-    def _inspect(self, client, knowledge=None, *, snapshot=None, agreements=None):
+    def _inspect(self, client, knowledge=None, *, snapshot=None, agreements=None, check_prizes=True):
         raw, response = self._get(client, 'initInfo')
         if raw['code'] == 901 and agreements is not None:
             self._accept_agreement(client, raw, snapshot, 'initInfo', agreements)
@@ -178,9 +178,10 @@ class MonthlyCouponClient:
                  for key, name, field, _, _ in TASKS]
         punch_done = task_info.get('taskFour') == '1'
         progress = sum(t['done'] * 20 for t in tasks) + (40 if punch_done else 0)
-        prize_data, _ = self._get(client, 'prizeList')
-        if prize_data['code'] != 200 or not isinstance(prize_data.get('data'), list):
-            raise MonthlyCouponError('未能核对官方奖品记录，本次未提交', 'PRIZE_STATE_MISSING')
+        if check_prizes:
+            prize_data, _ = self._get(client, 'prizeList')
+            if prize_data['code'] != 200 or not isinstance(prize_data.get('data'), list):
+                raise MonthlyCouponError('未能核对官方奖品记录，本次未提交', 'PRIZE_STATE_MISSING')
         result = {'date': now.strftime('%Y%m%d'), 'month': now.strftime('%Y%m'), 'server_time': now.isoformat(),
                   'eligible': True, 'direct_state': 'unknown', 'direct_prize': '',
                   'direct_message': '本月领取结果待核实', 'bonus_state': 'pending' if progress < 100 else 'unknown', 'bonus_prize': '',
@@ -231,6 +232,7 @@ class MonthlyCouponClient:
     def execute(self, *, before_submit, knowledge=None):
         snapshot = self.credentials_provider()
         agreements = {}
+        self.cleared_actions = []
         with self.session_provider(self.credentials_provider, self.entry_url) as client:
             result, stocks = self._inspect(client, knowledge, snapshot=snapshot, agreements=agreements)
             self.observation = dict(result)
@@ -293,10 +295,11 @@ class MonthlyCouponClient:
                 elif path == 'saveExpTask' and value['code'] == 200:
                     self.visitor(url)
                 elif value['code'] == 902:
+                    self.cleared_actions.append((action, period))
                     messages.append('官方奖品已领完，本次未参与')
                 else:
                     raise MonthlyCouponError('官方尚未确认此项任务（' + str(value['code']) + '）', 'ACTION_UNCONFIRMED')
-                result, stocks = self._inspect(client, knowledge, snapshot=snapshot, agreements=agreements)
+                result, stocks = self._inspect(client, knowledge, snapshot=snapshot, agreements=agreements, check_prizes=False)
                 self.observation = dict(result)
             if agreements:
                 messages.insert(0, '活动协议已自动确认')

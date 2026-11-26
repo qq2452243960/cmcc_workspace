@@ -1,6 +1,7 @@
 """SQLite account storage with credentials encrypted by the local platform."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,13 @@ import sys
 from threading import RLock
 
 from workspace.accounts.credential_protection import FileCredentialCipher, LoginStorageError, _dpapi
+
+_ENCRYPTED_TEXT_PREFIX = 'enc:'
+
+
+def _tighten_permissions(path: Path, mode: int) -> None:
+    if os.name != 'nt' and path.exists():
+        path.chmod(mode)
 
 
 def _crypt_credentials(data: bytes, *, decrypt=False) -> bytes:
@@ -35,6 +43,7 @@ class DatabaseLoginStorage:
         self.lock = RLock()
         try:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _tighten_permissions(self.path.parent, 0o700)
             with self._connect() as connection:
                 connection.execute('PRAGMA journal_mode=WAL')
                 connection.execute('CREATE TABLE IF NOT EXISTS account_sessions '
@@ -74,17 +83,26 @@ class DatabaseLoginStorage:
                         and (protect is None or unprotect is None)):
                     encrypted_tables = ('account_sessions', 'lingxi_tasks', 'checkin_data', 'monthly_coupon_data',
                         'star_day_data', 'activity_state', 'credential_sessions', 'platform_registry', 'coupon_use_data')
-                    has_data = any(connection.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
-                                   for table in encrypted_tables)
+                    access_row = connection.execute('SELECT payload FROM access_security WHERE id=1').fetchone()
+                    has_encrypted_access = bool(access_row and isinstance(access_row[0], str)
+                                                and access_row[0].startswith(_ENCRYPTED_TEXT_PREFIX))
+                    has_data = has_encrypted_access or any(
+                        connection.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
+                        for table in encrypted_tables)
                     cipher = FileCredentialCipher(self.path.parent/'credentials.key', create=not has_data)
                     self.protect = protect or cipher.encrypt
                     self.unprotect = unprotect or cipher.decrypt
+            for suffix in ('', '-wal', '-shm'):
+                _tighten_permissions(self.path.with_name(self.path.name + suffix), 0o600)
         except (sqlite3.Error, OSError) as error:
             raise LoginStorageError('无法打开本机账号数据库，请检查目录权限或数据库是否损坏。') from error
 
     def _connect(self):
         from contextlib import closing
-        return closing(sqlite3.connect(self.path, timeout=5))
+        connection = sqlite3.connect(self.path, timeout=5)
+        for suffix in ('', '-wal', '-shm'):
+            _tighten_permissions(self.path.with_name(self.path.name + suffix), 0o600)
+        return closing(connection)
 
     def load_activity_data(self, platform_id):
         try:
@@ -95,34 +113,65 @@ class DatabaseLoginStorage:
             raise LoginStorageError('活动数据读取失败，已保留原数据库。') from error
 
     def load_access_security(self):
-        with self.lock, self._connect() as connection:
-            row = connection.execute('SELECT payload FROM access_security WHERE id=1').fetchone()
-        return json.loads(row[0]) if row else None
+        try:
+            with self.lock, self._connect() as connection:
+                row = connection.execute('SELECT payload FROM access_security WHERE id=1').fetchone()
+            if not row:
+                return None
+            raw = row[0]
+            if isinstance(raw, bytes):
+                return json.loads(self.unprotect(raw).decode('utf-8'))
+            if isinstance(raw, str) and raw.startswith(_ENCRYPTED_TEXT_PREFIX):
+                decrypted = self.unprotect(base64.b64decode(raw[len(_ENCRYPTED_TEXT_PREFIX):]))
+                return json.loads(decrypted.decode('utf-8'))
+            return json.loads(raw)
+        except LoginStorageError:
+            raise
+        except (sqlite3.Error, ValueError, TypeError, UnicodeError) as error:
+            raise LoginStorageError('访问安全配置读取失败，已保留原数据库。') from error
 
     def save_access_security(self, data):
-        with self.lock, self._connect() as connection, connection:
-            connection.execute('INSERT INTO access_security(id,payload) VALUES(1,?) '
-                'ON CONFLICT(id) DO UPDATE SET payload=excluded.payload', (json.dumps(data),))
+        encoded = _ENCRYPTED_TEXT_PREFIX + base64.b64encode(
+            self.protect(json.dumps(data, ensure_ascii=False).encode('utf-8'))
+        ).decode('ascii')
+        try:
+            with self.lock, self._connect() as connection, connection:
+                connection.execute('INSERT INTO access_security(id,payload) VALUES(1,?) '
+                    'ON CONFLICT(id) DO UPDATE SET payload=excluded.payload', (encoded,))
+        except sqlite3.Error as error:
+            raise LoginStorageError('访问安全配置保存失败，请检查数据库权限。') from error
 
     def load_update_check(self):
-        with self.lock, self._connect() as connection:
-            row = connection.execute('SELECT payload FROM update_check WHERE id=1').fetchone()
-        return json.loads(row[0]) if row else None
+        try:
+            with self.lock, self._connect() as connection:
+                row = connection.execute('SELECT payload FROM update_check WHERE id=1').fetchone()
+            return json.loads(row[0]) if row else None
+        except (sqlite3.Error, ValueError, UnicodeError) as error:
+            raise LoginStorageError('版本检查记录读取失败，已保留原数据库。') from error
 
     def load_network_settings(self):
-        with self.lock, self._connect() as connection:
-            row = connection.execute('SELECT payload FROM network_settings WHERE id=1').fetchone()
-        return json.loads(row[0]) if row else None
+        try:
+            with self.lock, self._connect() as connection:
+                row = connection.execute('SELECT payload FROM network_settings WHERE id=1').fetchone()
+            return json.loads(row[0]) if row else None
+        except (sqlite3.Error, ValueError, UnicodeError) as error:
+            raise LoginStorageError('网络监听配置读取失败，已保留原数据库。') from error
 
     def save_network_settings(self, data):
-        with self.lock, self._connect() as connection, connection:
-            connection.execute('INSERT INTO network_settings(id,payload) VALUES(1,?) '
-                'ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',(json.dumps(data),))
+        try:
+            with self.lock, self._connect() as connection, connection:
+                connection.execute('INSERT INTO network_settings(id,payload) VALUES(1,?) '
+                    'ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',(json.dumps(data),))
+        except sqlite3.Error as error:
+            raise LoginStorageError('网络监听配置保存失败，请稍后重试。') from error
 
     def save_update_check(self, data):
-        with self.lock, self._connect() as connection, connection:
-            connection.execute('INSERT INTO update_check(id,payload) VALUES(1,?) '
-                'ON CONFLICT(id) DO UPDATE SET payload=excluded.payload', (json.dumps(data, ensure_ascii=False),))
+        try:
+            with self.lock, self._connect() as connection, connection:
+                connection.execute('INSERT INTO update_check(id,payload) VALUES(1,?) '
+                    'ON CONFLICT(id) DO UPDATE SET payload=excluded.payload', (json.dumps(data, ensure_ascii=False),))
+        except sqlite3.Error as error:
+            raise LoginStorageError('版本检查记录保存失败，请稍后重试。') from error
 
     def credential_scopes(self, login_id):
         """List realm names only, so compatible legacy sessions can be reused."""

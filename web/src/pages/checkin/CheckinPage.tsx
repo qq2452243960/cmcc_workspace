@@ -46,7 +46,7 @@ import type {
 import type { FeatureItem } from '../../api/types';
 import { AccountRail } from '../../components/AccountRail';
 import { getPageContext } from '../../core/meta';
-import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../shell/events';
+import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../core/events';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { useVisibilityPoll } from '../../shell/hooks/useVisibilityPoll';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
@@ -176,10 +176,13 @@ export function CheckinPage() {
 
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
+  const modelRef = useRef(model);
+  modelRef.current = model;
 
   const refresh = useRefreshQueue<string>(async (officialLoginId = '') => {
     try {
       const data = await fetchCheckinStatus(officialLoginId);
+      modelRef.current = data;
       setModel(data);
       const prev = selectedIdRef.current;
       const next = data.accounts.some((a) => a.id === prev)
@@ -239,7 +242,7 @@ export function CheckinPage() {
   const openAutoModal = async () => {
     if (working) return;
     await refresh('');
-    const cfg = model?.automation;
+    const cfg = modelRef.current?.automation;
     if (cfg) {
       setSigninEnabled(cfg.signin_enabled);
       setSigninTime(cfg.signin_time || '08:00');

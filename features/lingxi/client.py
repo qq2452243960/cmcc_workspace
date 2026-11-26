@@ -203,7 +203,8 @@ def chat(account: Account, message: str, *, before_send=None) -> Iterator[dict]:
                 stream=True,
             )
             if response.status_code in (401, 403):
-                account.clear()
+                account.auth_code = ""
+                account.verified = False
                 raise LingxiError("登录信息已失效，请重新登录。", authentication=True)
             if response.status_code != 200:
                 raise LingxiError(f"聊天服务返回 HTTP {response.status_code}。")
@@ -221,7 +222,8 @@ def chat(account: Account, message: str, *, before_send=None) -> Iterator[dict]:
                     raise LingxiError("聊天回复格式不正确。")
                 code = item.get("code")
                 if str(code) in ("401", "403"):
-                    account.clear()
+                    account.auth_code = ""
+                    account.verified = False
                     raise LingxiError("灵犀鉴权失败，请更新登录凭据。", authentication=True)
                 if str(code) != "0":
                     raise LingxiError(f"灵犀返回错误（{str(code)[:60]}）。")

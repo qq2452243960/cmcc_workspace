@@ -5,6 +5,7 @@
 """
 
 import base64
+from functools import lru_cache
 import json
 from pathlib import Path
 import re
@@ -77,11 +78,12 @@ def _hex(data, name, size=None):
     return result
 
 
-def _load_config(path, api_path):
+@lru_cache(maxsize=32)
+def _load_config_cached(path_str, mtime_ns, size, api_path):
     try:
-        data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+        data = json.loads(Path(path_str).read_text(encoding='utf-8-sig'))
     except (OSError, UnicodeError, ValueError):
-        raise GatewayError(f'移动权益加密配置无法读取，请检查 {Path(path).name} 或更新客户端') from None
+        raise GatewayError(f'移动权益加密配置无法读取，请检查 {Path(path_str).name} 或更新客户端') from None
     fields = {'parameter_name', 'compression_flag', 'inner_key_hex',
               'config32_hex', 'outer_header_hex', 'record'}
     if not isinstance(data, dict) or type(data.get('schema_version')) is not int:
@@ -125,6 +127,15 @@ def _load_config(path, api_path):
     return key, config32, header, record, charset
 
 
+def _load_config(path, api_path):
+    target = Path(path)
+    try:
+        stat = target.stat()
+    except OSError:
+        raise GatewayError(f'移动权益加密配置无法读取，请检查 {target.name} 或更新客户端') from None
+    return _load_config_cached(str(target), stat.st_mtime_ns, stat.st_size, api_path)
+
+
 def request_params(api_path, params, *, config_path=None, query_prefix=''):
     """每次以当前业务参数重算 CRC 和 AES，只返回一个加密查询参数。"""
     if not isinstance(api_path, str) or api_path not in API_PATHS:
@@ -163,6 +174,7 @@ def initialization_params(params, *, config_path=None):
     return request_params(API_PATH, params, config_path=config_path)
 
 
+@lru_cache(maxsize=64)
 def page_signature(page_url):
     """对应原页面 strToken(href, href[0:8], href[1:9], href[3:11])。"""
     if not isinstance(page_url, str) or not page_url.startswith('https://wap.gz.10086.cn/waps/'):

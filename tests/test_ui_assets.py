@@ -64,21 +64,24 @@ class UiAssetsIntegrationTests(unittest.TestCase):
 
     def test_missing_manifest_returns_503_with_build_hint(self):
         self.authenticate()
-        for path in ('/', '/lingxi/tasks', '/_ui/p0-sandbox'):
-            response = self.client.get(path)
-            self.assertEqual(response.status_code, 503, path)
-            self.assertEqual(response.headers['Cache-Control'], 'no-store')
-            body = response.get_data(as_text=True)
-            self.assertIn('npm --prefix web run build', body)
-            self.assertIn('LINGXI_UI_LEGACY_ROUTES', body)
+        with patch.dict(os.environ, {'LINGXI_UI_SANDBOX': '1'}):
+            for path in ('/', '/lingxi/tasks', '/_ui/p0-sandbox'):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 503, path)
+                self.assertEqual(response.headers['Cache-Control'], 'no-store')
+                body = response.get_data(as_text=True)
+                self.assertIn('npm --prefix web run build', body)
+                self.assertIn('LINGXI_UI_LEGACY_ROUTES', body)
+        self.assertEqual(self.client.get('/_ui/p0-sandbox').status_code, 404)
 
     def test_manifest_resolves_recursive_assets_hot_reloads_and_emits_unique_csp_nonce(self):
         self.write_manifest(home_hash='aaa111')
         # Anonymous requests to new UI routes remain protected by AccessGate
-        for path in ('/', '/lingxi/tasks', '/_ui/p0-sandbox'):
-            anon = self.client.get(path)
-            self.assertEqual(anon.status_code, 303, path)
-            self.assertEqual(anon.headers['Cache-Control'], 'no-store')
+        with patch.dict(os.environ, {'LINGXI_UI_SANDBOX': '1'}):
+            for path in ('/', '/lingxi/tasks', '/_ui/p0-sandbox'):
+                anon = self.client.get(path)
+                self.assertEqual(anon.status_code, 303, path)
+                self.assertEqual(anon.headers['Cache-Control'], 'no-store')
 
         self.authenticate()
         first = self.client.get('/')

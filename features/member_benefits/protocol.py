@@ -78,7 +78,7 @@ class CampusRiskProtocol:
         self.dfp_runtime = dfp_runtime
         self.wheel_runtime = wheel_runtime
 
-    def prepare(self, _cookies, token, _user_agent, entry, *, order=None, before_submit=None):
+    def prepare(self, _cookies, token, _user_agent, entry, *, order=None, before_submit=None, account_id=None):
         if not isinstance(token, str) or len(token) != 36:
             raise CampusProtocolError('会员权益登录令牌格式无效。')
         page_url = PAGE_URL
@@ -95,7 +95,8 @@ class CampusRiskProtocol:
             if parsed.path != allowed[0]:
                 page_url = entry
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        account_key = sha256(token.encode()).hexdigest()[:24]
+        identity = str(account_id) if isinstance(account_id, str) and account_id.strip() else token
+        account_key = sha256(identity.encode()).hexdigest()[:24]
         saved_states = (self.storage.load_activity_data(DFP_STATE_SCOPE) or {}) if self.storage else {}
         legacy = self.state_dir / f'dfp-{account_key}.json'
         if self.storage and account_key not in saved_states and legacy.is_file():
@@ -162,7 +163,7 @@ class CampusRiskProtocol:
                     not (str(call.get('transport') or '').startswith('curl_cffi:') or
                          call.get('transport') == 'android-native') or
                     assets.get('glue_sha256') != GLUE_SHA256 or assets.get('wasm_sha256') != WASM_SHA256 or
-                    wheel.get('module_url_kind') != 'embedded-v8' or
+                    wheel.get('module_url_kind') not in ('embedded-v8', 'python-pure') or
                     config.get('user_agent') != EDGE_UA or config.get('page_url') != page_url or
                     int(config.get('wheel_min_lifetime_ms') or 0) < WHEEL_MIN_LIFETIME_MS or
                     int(context.get('local_storage_keys') or 0) < 15 or

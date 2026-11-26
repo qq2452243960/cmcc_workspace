@@ -23,6 +23,7 @@ class RightsContext:
     login_id: str
     phone: str = field(repr=False)
     session: object = field(repr=False)
+    extra_sessions: list = field(default_factory=list, repr=False)
     rights: object = None
     youth: object = None
     points: object = None
@@ -30,6 +31,25 @@ class RightsContext:
     active: int = 0
     writing: int = 0
     retired: bool = False
+
+    def close(self):
+        self.session.close()
+        for item in self.extra_sessions:
+            item.close()
+
+
+def _clone_session(session):
+    from copy import copy
+    from workspace.http_transport import requests as _requests
+    if type(session) is not _requests.Session or any(attr in session.__dict__ for attr in ('get', 'post', 'request')):
+        return session
+    cloned = _requests.Session(impersonate='chrome')
+    cloned.headers.update(session.headers)
+    for cookie in session.cookies.jar:
+        cloned.cookies.jar.set_cookie(copy(cookie))
+    if hasattr(session, '_credential_binding'):
+        cloned._credential_binding = session._credential_binding
+    return cloned
 
 
 class MobileRightsManager:
@@ -80,21 +100,26 @@ class MobileRightsManager:
                 if latest['phone']!=snapshot['phone']:raise MobileRightsError('账号身份已变化，请重新选择。','ACCOUNT_MISMATCH',409)
                 return latest
             session=self.connector(snapshot,self.cache,recover=recover,accept_credentials=self.accept_credentials)
-            context=RightsContext(login_id,snapshot['phone'],session)
+            youth_session=_clone_session(session)
+            points_session=_clone_session(session)
+            extra=[s for s in (youth_session,points_session) if s is not session]
+            context=RightsContext(login_id,snapshot['phone'],session,extra_sessions=extra)
             context.rights=RightsClient(session,context.phone,
                 before_claim=lambda order:self._before_claim(login_id,order),
                 finish_claim=lambda order,result:self._finish_claim(login_id,order,result),
                 claimed=lambda order:self._claimed(login_id,order))
-            context.youth=NewYouthClient(session)
-            context.points=PointClaim(session,is_current=lambda:self._current(context))
+            context.youth=NewYouthClient(youth_session)
+            context.points=PointClaim(points_session,is_current=lambda:self._current(context))
             latest=self._snapshot(login_id)
             if latest['phone']!=context.phone:
-                session.close();raise MobileRightsError('账号身份已变化，未继续使用原会话。','ACCOUNT_MISMATCH',409)
+                context.close();raise MobileRightsError('账号身份已变化，未继续使用原会话。','ACCOUNT_MISMATCH',409)
             with self.lock:self.contexts[login_id]=context
             future.set_result(context)
             return context
         except Exception as error:
-            if session is not None:session.close()
+            if session is not None:
+                if 'context' in locals():context.close()
+                else:session.close()
             future.set_exception(error);raise
         finally:
             with self.lock:self.pending.pop(login_id,None)
@@ -119,14 +144,14 @@ class MobileRightsManager:
     def busy_login(self,login_id):
         with self.lock:
             context=self.contexts.get(login_id)
-            return login_id in self.pending or bool(context and context.writing)
+            return login_id in self.pending or bool(context and (context.writing or context.youth._selected is not None))
 
     def forget(self,login_id):
         with self.lock:
             context=self.contexts.pop(login_id,None)
             if context:context.retired=True
             self.data['tracked'].pop(login_id,None);self.data['attempts'].pop(login_id,None);self._save()
-        if context and not context.active:context.session.close()
+        if context and not context.active:context.close()
         self.cache.forget(login_id,scope=SCOPE)
 
     def _retire(self,context):
@@ -136,7 +161,7 @@ class MobileRightsManager:
                 raise MobileRightsError('该账号有正在进行的领取或活动验证码，本次未替换权益会话。','WAP_SESSION_BUSY',409)
             self.cache.invalidate(context.session)
             self.contexts.pop(context.login_id,None);context.retired=True
-        if not context.active:context.session.close()
+        if not context.active:context.close()
 
     def perform(self,login_id,kind,operation,*,write=False):
         for attempt in range(2):
@@ -148,7 +173,8 @@ class MobileRightsManager:
             try:
                 result=operation(context)
                 if not self._current(context):raise MobileRightsError('账号已退出或权益会话已更新，本次结果未应用。','WAP_CONTEXT_CHANGED',409)
-                self.cache.sync(context.session)
+                active_session=(context.youth.ss if kind=='youth' else context.points.ss if kind=='points' else context.session)
+                self.cache.sync(active_session)
                 return result
             except (XQNError,PointClaimError) as source:
                 status=source.code if source.code in (400,401,409,429,502,503) else 502
@@ -162,7 +188,7 @@ class MobileRightsManager:
                     context.active-=1
                     if write:context.writing-=1
                     close=context.retired and context.active==0
-                if close:context.session.close()
+                if close:context.close()
             if not write and not attempt and error.authentication:
                 self._retire(context);continue
             raise error
@@ -177,8 +203,14 @@ class MobileRightsManager:
     def youth_query(self,login_id):
         def operation(context):
             values=context.youth.getInfo_xqn()
-            coupons={secrets.token_urlsafe(18):value for value in values}
-            with self.lock:context.coupons=coupons
+            with self.lock:
+                existing_keys={(v['v_id'],v['coupon_id']):k for k,v in context.coupons.items()}
+                coupons={}
+                for value in values:
+                    pair=(value['v_id'],value['coupon_id'])
+                    key=existing_keys.get(pair) or secrets.token_urlsafe(18)
+                    coupons[key]=value
+                context.coupons=coupons
             return {'coupons':[{'id':key,'name':value['product_name']} for key,value in coupons.items()]}
         return self.perform(login_id,'youth',operation)
 

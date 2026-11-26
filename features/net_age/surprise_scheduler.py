@@ -177,8 +177,7 @@ class SurpriseScheduler:
         finally:
             with self.lock:
                 self.running.discard(login_id)
-                restored = (login_id in self.data['restored']
-                            and self.data['records'][login_id][day]['state'] != 'deferred')
+                restored = login_id in self.data['restored']
             if restored:
                 self._enqueue(login_id)
 
@@ -218,6 +217,21 @@ class SurpriseScheduler:
             updated['restored'][login_id] = self.now().astimezone(SHANGHAI).date().isoformat()
             self._commit(updated)
         return self._enqueue(login_id)
+
+    def busy_login(self, login_id):
+        with self.lock:
+            return login_id in self.running
+
+    def forget(self, login_id):
+        with self.lock:
+            if login_id in self.running:
+                raise CocError('该账号正在执行惊喜盲盒自动任务，请完成后退出。', 'ACCOUNT_BUSY', 409)
+            updated = deepcopy(self.data)
+            updated['records'].pop(login_id, None)
+            updated['restored'].pop(login_id, None)
+            updated['readiness'].pop(login_id, None)
+            if updated != self.data and not self.load_error:
+                self._commit(updated)
 
     def status(self):
         """Return local records; this never queues or queries an official API."""

@@ -237,16 +237,17 @@ class CheckinClient:
         client = self.session_factory()
         client.headers.update({'User-Agent':APP_UA,'Origin':'https://wx.10086.cn','Referer':ENTRY})
         try:
-            if self.credential_cache is None:
-                self._authenticate(client,snapshot)
-            else:
-                self.credential_cache.connect('qwhdmark:1021122301',snapshot,client,
-                    lambda:self._authenticate(client,snapshot))
+            try:
+                if self.credential_cache is None:
+                    self._authenticate(client,snapshot)
+                else:
+                    self.credential_cache.connect('qwhdmark:1021122301',snapshot,client,
+                        lambda:self._authenticate(client,snapshot))
+            except requests.RequestsError as error:
+                raise CheckinError('连接 APP 活动认证服务失败，请稍后重试','UPSTREAM_NETWORK') from error
+            except (ValueError,TypeError,KeyError) as error:
+                raise CheckinError('签到活动响应格式无效，请稍后重试','UPSTREAM_FORMAT') from error
             yield client,snapshot
-        except requests.RequestsError as error:
-            raise CheckinError('连接 APP 活动认证服务失败，请稍后重试','UPSTREAM_NETWORK') from error
-        except (ValueError,TypeError,KeyError) as error:
-            raise CheckinError('签到活动响应格式无效，请稍后重试','UPSTREAM_FORMAT') from error
         finally:
             client.close()
 

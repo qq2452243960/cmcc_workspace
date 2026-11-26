@@ -63,7 +63,10 @@ class CheckinTaobao:
                 'TAOBAO_LOGIN_REQUIRED' if auth else 'VERIFICATION_REQUIRED' if verification else 'TAOBAO_REJECTED',401 if auth else 409)
             error.definitive_rejection = writing
             raise error
-        return value['data']
+        data = value.get('data')
+        if not isinstance(data, dict):
+            raise CheckinError('淘宝接口响应格式异常。', 'UPSTREAM_FORMAT', uncertain=writing)
+        return data
 
     @contextmanager
     def _session(self):
@@ -87,7 +90,10 @@ class CheckinTaobao:
             profile = self._call(client,PROFILE,{'subSource':'yidong','fromHym':'true'})
             if profile.get('code')!='0000':
                 raise CheckinError('淘宝未确认本人会员资料，未提交任务。','TAOBAO_LOGIN_REQUIRED',401)
-            page = client.get(target,timeout=(10,20),allow_redirects=False)
+            try:
+                page = client.get(target,timeout=(10,20),allow_redirects=False)
+            except requests.RequestsError as error:
+                raise CheckinError('淘宝任务页面连接失败，请稍后重试。','UPSTREAM_NETWORK') from error
             if page.status_code!=200:
                 raise CheckinError('淘宝任务页面未成功返回。','TASK_PAGE_FAILED')
             time.sleep(max(0,float(info['scanTime'])-(time.monotonic()-began)))

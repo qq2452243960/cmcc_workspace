@@ -19,11 +19,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from workspace.http_transport import requests
 
 from workspace.accounts.login import AppLoginError, AppLoginSession
+from workspace.accounts.tokens import APP_TOKEN_PATH, fetch_big_net_token
 from recharge.cmcc import APP_UA, SHANGHAI
 
 ORIGIN = 'https://touch.10086.cn'
 ENTRY = ORIGIN + '/i/mobile/mycoupons.html'
-APP_TOKEN_PATH = '/leadeon-abilityopen-biz/BN/obtainToken/getBigNetToken'
 SORTS = {'default': '2', 'recent': '0', 'oldest': '5', 'expiring': '1'}
 CBC_KEY = b'043AOQGK6ykklyZA'
 GCM_KEY = base64.b64decode('AXtET69BvHtbi8vItAcmPQ==')
@@ -165,9 +165,8 @@ class CouponClient:
         return value
 
     def _authenticate(self,client,snapshot,current):
-        _, value, _ = self.app_factory(snapshot).call(APP_TOKEN_PATH,
-            {'sourceId': '019020', 'url': self.entry, 'cellNum': snapshot['phone']})
-        code = str(value.get('retCode'))
+        code, token, _ = fetch_big_net_token(self.app_factory(snapshot),
+            source_id='019020', url=self.entry, phone=snapshot['phone'])
         if code == '410000':
             error = CouponError('APP 会话已超时（410000），请重新验证账号。', 'APP_SESSION_EXPIRED', 401)
             error.credential_revision = snapshot.get('credential_revision')
@@ -176,16 +175,11 @@ class CouponClient:
             raise CouponError('APP 登录已过期，请在账号管理重新登录。', 'APP_LOGIN_REQUIRED', 401)
         if code in ('000001','999996','999997'):
             raise CouponError('官方卡券认证服务暂不可用（'+code+'），请查看官方公告后稍后重试。','UPSTREAM_UNAVAILABLE',503)
-        if code != '000000':
-            raise CouponError('APP 未返回卡券认证令牌，请校验共享账号后重试。', 'APP_TOKEN_FAILED')
-        body = value.get('rspBody')
-        if isinstance(body, str):
-            body = json.loads(body)
-        if not isinstance(body, dict) or not body.get('token'):
+        if code != '000000' or not token:
             raise CouponError('APP 未返回卡券认证令牌，请校验共享账号后重试。', 'APP_TOKEN_FAILED')
         current()
         response = client.get(ORIGIN+'/i/v1/auth/getArtifact2', params={
-            'channelID': '12014', 'backUrl': self.entry, 'token': body['token'],
+            'channelID': '12014', 'backUrl': self.entry, 'token': token,
         }, timeout=(10, 25), allow_redirects=False)
         for _ in range(8):
             if response.status_code not in (301, 302, 303, 307, 308):

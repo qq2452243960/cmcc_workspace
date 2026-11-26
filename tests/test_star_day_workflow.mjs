@@ -229,8 +229,10 @@ test('campaign authentication failure offers one SMS recovery instead of repeati
   assert.equal(walk(row,'不符合资格'),undefined);
   assert.equal(calls.some(c=>c.url==='/api/star-day/login/sms'),false);
   walk(row,'短信登录').click();await flush();
-  assert.deepEqual(calls.find(c=>c.url==='/api/star-day/login/sms').body,{login_id:'a'});
   assert.equal(get('star-sms').open,true);
+  assert.equal(calls.some(c=>c.url==='/api/star-day/login/sms'),false);
+  get('star-sms-send').click();await flush();
+  assert.deepEqual(calls.find(c=>c.url==='/api/star-day/login/sms').body,{login_id:'a'});
   assert.equal(calls.some(c=>c.url==='/api/star-day/recheck'),false);
   assert.equal(calls.some(c=>c.url==='/api/star-day/claim'),false);
 });
@@ -334,6 +336,8 @@ test('SMS recovery submits entered code to the selected account without a primar
   accounts[0].state='auth_failed';
   get('star-refresh').click();await flush();
   walk(get('star-accounts').children[0],'短信登录').click();await flush();
+  assert.equal(get('star-sms-send').disabled,false);
+  get('star-sms-send').click();await flush();
   assert.equal(get('star-sms-send').disabled,true);
   get('star-sms-code').value='012345';
   get('star-sms-form').handlers.submit({preventDefault(){}});await flush();

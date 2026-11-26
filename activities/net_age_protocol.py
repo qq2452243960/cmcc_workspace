@@ -22,6 +22,23 @@ BIRTHDAY_PROFILE = deepcopy(MEMBER_PROFILE)
 BIRTHDAY_PROFILE['last_call_stack']['claim'] = [frame.replace('s.PrizeDrawRight', 's.closeShareBirthdayNote2')
     .replace('.e54386e0.js:1:279599)', '.e54386e0.js:1:324789)')
     for frame in MEMBER_PROFILE['last_call_stack']['claim']]
+MOBILE_APP_UA = (
+    'Mozilla/5.0 (Linux; Android 16; 2210132C; wv) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/143.0.7499.192 '
+    'Mobile Safari/537.36 leadeon/12.5.6/CMCCIT'
+)
+MOBILE_APP_HEADERS = {
+    'User-Agent': MOBILE_APP_UA,
+    'Accept': 'application/json, text/plain, */*',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+    'Sec-CH-UA': '"Chromium";v="143", "Not A(Brand";v="24", "Android WebView";v="143"',
+    'Sec-CH-UA-Mobile': '?1',
+    'Sec-CH-UA-Platform': '"Android"',
+    'Sec-Fetch-Dest': 'empty',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Site': 'same-origin',
+    'X-Requested-With': 'com.greenpoint.android.mc10086.activity',
+}
 MOBILE_H5_UA = ('Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 '
                 '(KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36')
 MOBILE_H5_HEADERS = {

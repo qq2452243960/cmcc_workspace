@@ -21,13 +21,13 @@ from flask import jsonify, request
 from workspace.accounts.login import APP_IT_HOST, AppLoginError, AppLoginSession
 from workspace.http_transport import requests
 from recharge.cmcc import SHANGHAI
+from ._gateway import AUTH_CODES, call_native_gateway
 
 SERVICES_PATH = '/biz-orange/BN/queryBuinessService/getNewQueryBusiness'
 CANCEL_GATEWAY_HOST = APP_IT_HOST
 BINDINGS_PATH = '/biz-orange/BH/unifyQueryService/getUnifyQuery'
 CANCEL_SMS_PATH = '/biz-orange/BH/sms/getSmsCode'
 CANCEL_PATH = '/biz-orange/BH/unifyCancelService/getUnifyCancel'
-AUTH_CODES = {'400007', '400009', '410000', '420000'}
 CATEGORIES = {'01': '我的套餐', '02': '增值业务', '03': '基础功能', '04': '活动'}
 PLAN_TYPES = {'0': '手机', '1': '固话', '2': '宽带'}
 
@@ -280,6 +280,44 @@ class ServiceCancellations:
                        session['result'] is None and session['sms_at'] is not None and now-session['sms_at'] < timedelta(minutes=5))
                        for session in self.sessions.values())
 
+    def forget(self, login_id):
+        if self.busy_login(login_id):
+            raise ServicesError('该账号正在业务退订验证中，请完成后退出。', 'SERVICES_BUSY', 409)
+        closed = []
+        with self.lock:
+            for cid, sess in list(self.sessions.items()):
+                if sess.get('login_id') == login_id:
+                    closed.append(self.sessions.pop(cid))
+            for key in [k for k in self.prepared if isinstance(k, tuple) and k[0] == login_id]:
+                self.prepared.pop(key, None)
+            self.actions.pop(login_id, None)
+            for key in [k for k in self.outcomes if isinstance(k, tuple) and k[0] == login_id]:
+                self.outcomes.pop(key, None)
+            for key in [k for k in self.operation_locks if isinstance(k, tuple) and k[0] == login_id]:
+                self.operation_locks.pop(key, None)
+        for sess in closed:
+            if sess.get('flow') is not None:
+                sess['flow'].transport.close()
+
+    def forget(self, login_id):
+        if self.busy_login(login_id):
+            raise ServicesError('该账号正在业务退订验证中，请完成后退出。', 'SERVICES_BUSY', 409)
+        closed = []
+        with self.lock:
+            for cid, sess in list(self.sessions.items()):
+                if sess.get('login_id') == login_id:
+                    closed.append(self.sessions.pop(cid))
+            for key in [k for k in self.prepared if k[0] == login_id]:
+                self.prepared.pop(key, None)
+            self.actions.pop(login_id, None)
+            for key in [k for k in self.outcomes if isinstance(k, tuple) and k[0] == login_id]:
+                self.outcomes.pop(key, None)
+            for key in [k for k in self.operation_locks if isinstance(k, tuple) and k[0] == login_id]:
+                self.operation_locks.pop(key, None)
+        for sess in closed:
+            if sess.get('flow') is not None:
+                sess['flow'].transport.close()
+
     @staticmethod
     def _public(session):
         return {key: deepcopy(session[key]) for key in ('cancel_id', 'name', 'phone_masked', 'effective_options',
@@ -366,9 +404,17 @@ class ServiceCancellations:
                        'description': _text(row.get('busiInfomsg'), description=True)}
             if self.accept_credentials is not None and flow.cookie != snapshot['cookie']:
                 self.accept_credentials(snapshot, flow)
+            old_session = None
             with self.lock:
+                old_id = self.prepared.get(key)
+                if old_id is not None and old_id != cancel_id:
+                    candidate = self.sessions.get(old_id)
+                    if candidate is not None and not candidate.get('working'):
+                        old_session = self.sessions.pop(old_id, None)
                 self.sessions[cancel_id] = session
                 self.prepared[key] = cancel_id
+            if old_session is not None and old_session.get('flow') is not None:
+                old_session['flow'].transport.close()
             result = self._public(session)
             future.set_result(result)
             return deepcopy(result)
@@ -501,27 +547,10 @@ class ServicesQueries:
 
     @staticmethod
     def _call(flow, path, payload):
-        try:
-            _, value, _ = flow.call(path, payload)
-        except AppLoginError as error:
-            raise ServicesError('连接官方已订业务服务失败，请稍后手动刷新。', 'SERVICES_NETWORK') from error
-        code = str(value.get('retCode', 'unknown'))
-        if code != '000000':
-            if code in AUTH_CODES:
-                raise ServicesError('APP 会话需要恢复，请重新登录对应共享账号。', 'SERVICES_LOGIN_REQUIRED', 401)
-            if code in ('-800', '8053') or '频繁' in str(value.get('retDesc', '')):
-                raise ServicesError('官方提示请求频繁，请稍后再试；尝试更换服务ip再试。', 'RATE_LIMITED', 429)
-            code = code if re.fullmatch(r'[A-Za-z0-9_-]{1,32}', code) else 'unknown'
-            raise ServicesError('官方已订业务查询未完成（'+code+'）：'+_text(value.get('retDesc') or '请稍后再试。')[:200], code)
-        body = value.get('rspBody')
-        if isinstance(body, str):
-            try:
-                body = json.loads(body)
-            except ValueError as error:
-                raise ServicesError('官方已订业务响应无法解析。', 'SERVICES_FORMAT') from error
-        if not isinstance(body, dict):
-            raise ServicesError('官方已订业务响应格式异常。', 'SERVICES_FORMAT')
-        return body
+        return call_native_gateway(
+            flow, path, payload, error_cls=ServicesError, service_label='已订业务',
+            prefix='SERVICES', text_fn=_text,
+        )
 
     def query(self, login_id):
         with self.lock:

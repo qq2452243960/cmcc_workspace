@@ -50,7 +50,7 @@ import type {
 import type { AccountPublic } from '../../api/types';
 import { AccountRail } from '../../components/AccountRail';
 import { copyToClipboard } from '../../core/http';
-import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../shell/events';
+import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../core/events';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { useVisibilityPoll } from '../../shell/hooks/useVisibilityPoll';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';

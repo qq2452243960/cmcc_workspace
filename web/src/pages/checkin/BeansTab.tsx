@@ -88,11 +88,13 @@ export function BeansTab({
   const accountId = account?.id ?? '';
   const accountIdRef = useRef(accountId);
   accountIdRef.current = accountId;
+  const requestSeqRef = useRef(0);
   const progressDateRef = useRef<string | null | undefined>(undefined);
 
   const loadBeans = useCallback(
-    async (operation?: { kind: 'claim' | 'redeem'; item_id: string; cost?: number }) => {
+    async (operation?: { kind: 'claim' | 'redeem'; item_id: string; cost?: string | number }) => {
       const targetId = accountIdRef.current;
+      const seq = ++requestSeqRef.current;
       if (!targetId) {
         setState(null);
         setStatusMessage('暂无有效账号，请先通过账号管理登录。');
@@ -104,10 +106,17 @@ export function BeansTab({
         operation ? '正在提交并核对官方结果…' : '正在查询官方 AI 豆状态…',
       );
       try {
-        const result = operation
-          ? await submitCheckinBeansOp(targetId, operation)
+        const payload = operation
+          ? {
+              kind: operation.kind,
+              item_id: operation.item_id,
+              ...(operation.cost !== undefined ? { cost: String(operation.cost) } : {}),
+            }
+          : undefined;
+        const result = payload
+          ? await submitCheckinBeansOp(targetId, payload)
           : await fetchCheckinBeans(targetId);
-        if (accountIdRef.current !== targetId) return;
+        if (requestSeqRef.current !== seq || accountIdRef.current !== targetId) return;
         setState(result);
         setStale(false);
         setStatusMessage(
@@ -116,11 +125,11 @@ export function BeansTab({
             || (result.pending ? '上次操作结果待核实，请刷新查询。' : '已同步官方 AI 豆状态。'),
         );
       } catch (error) {
-        if (accountIdRef.current !== targetId) return;
+        if (requestSeqRef.current !== seq || accountIdRef.current !== targetId) return;
         setStale(true);
         setStatusMessage(error instanceof Error ? error.message : 'AI 豆状态读取失败。');
       } finally {
-        if (accountIdRef.current === targetId) setBusy(false);
+        if (requestSeqRef.current === seq && accountIdRef.current === targetId) setBusy(false);
       }
     },
     [],

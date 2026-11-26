@@ -114,7 +114,14 @@ class ManifestResolver:
         with self._lock:
             if self._signature == signature and self._manifest is not None:
                 return self._manifest
-        data = json.loads(path.read_text('utf-8'))
+        try:
+            data = json.loads(path.read_text('utf-8'))
+        except (OSError, ValueError):
+            with self._lock:
+                return self._manifest
+        if not isinstance(data, dict):
+            with self._lock:
+                return self._manifest
         with self._lock:
             self._signature = signature
             self._manifest = data
@@ -311,6 +318,8 @@ def install_ui_assets(app) -> None:
 
     @app.get('/_ui/p0-sandbox')
     def ui_p0_sandbox():
+        if not (current_app.debug or os.environ.get('LINGXI_UI_SANDBOX') == '1'):
+            abort(404)
         return render_ui_page(
             'p0-sandbox',
             'ui_missing.html',
@@ -327,5 +336,5 @@ def apply_ui_response_headers(response) -> None:
         response.headers['Content-Security-Policy'] = (
             "default-src 'self'; script-src 'self'; "
             f"style-src 'self' 'nonce-{nonce}'; "
-            "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
+            "connect-src 'self'; img-src 'self' data: https:; frame-ancestors 'none'"
         )

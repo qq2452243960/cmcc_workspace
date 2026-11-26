@@ -39,7 +39,7 @@ class DailyGoldScheduler:
         self.client_factory, self.config_loader = client_factory, config_loader
         self.now = now or (lambda: datetime.now(SHANGHAI))
         self.lock, self.quit, self.thread = RLock(), Event(), None
-        self.executor = executor or ThreadPoolExecutor(max_workers=16, thread_name_prefix=SCOPE)
+        self.executor = executor or ThreadPoolExecutor(max_workers=8, thread_name_prefix=SCOPE)
         self.wait = wait or self.quit.wait
         self.running, self.restored, self.readiness = set(), set(), {}
         self.warning = self.load_error = ''
@@ -362,7 +362,12 @@ class DailyGoldScheduler:
             return
         for account in accounts:
             login_id = account['id']
-            if account['status'] != 'active' or self.busy_login(login_id):
+            if account['status'] != 'active':
+                continue
+            if self.busy_login(login_id):
+                if previous.get(login_id) not in (None, 'active'):
+                    with self.lock:
+                        self.restored.add(login_id)
                 continue
             with self.lock:
                 restored = login_id in self.restored or previous.get(login_id) not in (None, 'active')

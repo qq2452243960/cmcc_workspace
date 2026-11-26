@@ -27,7 +27,20 @@ def main():
     from runtime_paths import ROOT,DATA_DIR,VERSION,prepare_runtime_data
     if not options.quit:prepare_runtime_data()
     DATA_DIR.mkdir(parents=True,exist_ok=True)
+    if os.name!='nt':os.chmod(DATA_DIR,0o700)
     control_file=DATA_DIR/'desktop-instance.json'
+
+    def write_control(payload):
+        temporary=control_file.with_name(f'{control_file.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp')
+        raw=json.dumps(payload).encode('utf-8')
+        fd=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        try:
+            os.write(fd,raw)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if os.name!='nt':os.chmod(temporary,0o600)
+        os.replace(temporary,control_file)
 
     def running_command(command):
         info=json.loads(control_file.read_text('utf-8'))
@@ -42,16 +55,18 @@ def main():
     try:msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
     except OSError:
         lock.close()
-        if json.loads(control_file.read_text('utf-8')).get('version')!=VERSION:
-            ctypes.windll.user32.MessageBoxW(None,'请先从托盘退出旧版本客户端，再运行新版本。账号和任务会保留。','本地工具台',0x40)
-            return
-        if options.open_browser:running_command('open')
+        try:
+            info=json.loads(control_file.read_text('utf-8'))
+            if not isinstance(info,dict) or info.get('version')!=VERSION:
+                if isinstance(info,dict) and info.get('version'):
+                    ctypes.windll.user32.MessageBoxW(None,'请先从托盘退出旧版本客户端，再运行新版本。账号和任务会保留。','本地工具台',0x40)
+                return
+            if options.open_browser:running_command('open')
+        except (OSError,ValueError):
+            pass
         return
     handler=RotatingFileHandler(DATA_DIR/'desktop.log',maxBytes=2*1024*1024,backupCount=2,encoding='utf-8')
     logging.basicConfig(handlers=[handler],level=logging.WARNING)
-    os.environ['CMCC_NODE_PATH']=str(ROOT/'runtime/node/node.exe')
-    if not Path(os.environ['CMCC_NODE_PATH']).is_file():
-        raise RuntimeError('客户端运行组件缺失，请完整解压 ZIP 后启动，不要单独移动 EXE。')
     from app import app
     app.config['SESSION_COOKIE_NAME']='lingxi_desktop_session'
     app.extensions['recharge_app'].config['SESSION_COOKIE_NAME']='lingxi_desktop_recharge_session'
@@ -61,9 +76,7 @@ def main():
     quit_event=threading.Event();token=secrets.token_urlsafe(32);icon=None
     def update_port(port):
         updated={**instance,'port':port}
-        temporary=control_file.with_suffix('.tmp')
-        temporary.write_text(json.dumps(updated),'utf-8')
-        temporary.replace(control_file)
+        write_control(updated)
         with window.condition:
             window.url=f'http://127.0.0.1:{port}/?desktop=1'
             window.pending_until=0
@@ -115,7 +128,7 @@ def main():
                                       browser='system-default',window_clients=len(window.clients),opens=window.opens)
 
     instance={'pid':os.getpid(),'port':port,'token':token,'version':VERSION}
-    control_file.write_text(json.dumps(instance),'utf-8')
+    write_control(instance)
     threading.Thread(target=server.run,daemon=True,name='desktop-http').start()
     wait_for_page(url)
     app.extensions['update_checker'].start()

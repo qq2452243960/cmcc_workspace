@@ -142,13 +142,14 @@ class PendingOrderOwnershipTests(unittest.TestCase):
                 self.manager.payment('original-account', 'fixture-order', refresh=True, captcha_token='human-token')
             self.assertEqual(used.exception.code, 'PAYMENT_CAPTCHA_EXPIRED')
 
-    def test_relogin_discards_old_challenge_and_queries_same_order_with_fresh_credentials(self):
+    def test_phone_change_discards_old_challenge_and_queries_same_order_with_fresh_credentials(self):
         import time
+        self.manager.payment_credentials = lambda _: {'phone': '13900000001', 'credential_revision': 2}
         self.manager.bind_pending('original-account', [self.coupon])
         self.manager.data[self.key]['charge_amount'] = '30'
         self.manager.payment_challenges[('original-account', 'fixture-order')] = {
             'config': {'app_id': 'old-app', 'risk_id': 'old-risk'},
-            'quote': {'credential_revision': 0}, 'expires': time.monotonic()+600}
+            'quote': {'phone': '13800000000', 'credential_revision': 0}, 'expires': time.monotonic()+600}
         with patch('features.coupons.use.CouponAlipay') as gateway, patch('features.coupons.use.socket.socket') as route:
             route.return_value.__enter__.return_value.getsockname.return_value = ('192.168.1.2', 50000)
             gateway.return_value.get_payment.return_value = {'payment_type': 'alipay_web',
@@ -273,11 +274,12 @@ class PendingOrderOwnershipTests(unittest.TestCase):
             self.assertEqual(gateway.return_value.get_payment.call_count, 2)
         self.manager.recharge_captcha.solve_payment.assert_called_once()
 
-    def test_token_from_before_relogin_is_rejected_without_reaching_gateway(self):
+    def test_token_from_other_phone_is_rejected_without_reaching_gateway(self):
         import time
+        self.manager.payment_credentials = lambda _: {'phone': '13900000001', 'credential_revision': 2}
         self.manager.bind_pending('original-account', [self.coupon])
         self.manager.payment_challenges[('original-account', 'fixture-order')] = {
-            'config': {}, 'quote': {'credential_revision': 0}, 'expires': time.monotonic()+600}
+            'config': {}, 'quote': {'phone': '13800000000', 'credential_revision': 0}, 'expires': time.monotonic()+600}
         with patch('features.coupons.use.CouponAlipay') as gateway:
             with self.assertRaises(CouponUseError) as caught:
                 self.manager.payment('original-account', 'fixture-order', captcha_token='old-token')
@@ -300,7 +302,7 @@ class PendingOrderOwnershipTests(unittest.TestCase):
                 'payable': False, 'closed': True, 'already_closed': False,
             }
             result = self.manager.cancel_order('original-account', 'fixture-order')
-            cashier.return_value.cancel_order.assert_called_once_with('fixture-order')
+            cashier.return_value.cancel_order.assert_called_once_with('fixture-order', expected_amount='30.00')
         self.assertEqual((result['state'], result['cancelled']), ('closed', True))
         self.assertEqual(self.manager.pending('original-account'), [])
         row = self.manager.data[self.key]

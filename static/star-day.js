@@ -2,7 +2,7 @@
   'use strict';
   const $=id=>document.getElementById(id), node=(tag,cls='',text='')=>{const e=document.createElement(tag);e.className=cls;e.textContent=text;return e;};
   let model={accounts:[],jobs:[],products:[],settings:{signin_enabled:true,signin_time:'00:01'}},loading=false,working=false,product=null,claimNow=false,giftOptions=null,giftLoading=false,smsAccount=null,smsReadyAt=0;
-  let claimCatalogRequest=null,claimProducts=[];
+  let claimCatalogRequest=null,claimProducts=[],pendingRefresh=false,pendingOpen=false;
   const labels={signed:'今日已签到',pending:'待签到',unknown:'待查询',ineligible:'不符合资格',ready:'已更新',running:'执行中',preparing:'准备中',waiting:'待执行',monthly_completed:'本月已完成',auth_failed:'活动认证待恢复',rate_limited:'请求受限',completed:'已完成',finished:'已结束',success:'领取成功',already_claimed:'本月已领取',failed:'未完成',skipped:'已跳过',stopped:'已停止',missed:'已错过',interrupted:'已中断',login_required:'需重新登录'};
   const time=value=>value?new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'—';
   const badge=(state,text)=>node('span','star-badge '+({signed:'green',monthly_completed:'green',auth_failed:'orange',rate_limited:'orange',completed:'green',success:'green',already_claimed:'green',pending:'blue',waiting:'blue',running:'blue',preparing:'blue',failed:'red',login_required:'orange',ineligible:'orange',unknown:'orange'}[state]||''),text||labels[state]||state);
@@ -42,7 +42,7 @@
     const jobs=[...model.jobs].reverse().map(j=>{const row=node('tr'),result=Object.values(j.results),actions=node('td'),wrap=node('div','star-row-actions');wrap.append(button('记录',()=>showRecords(j.product_name+' · 抢购记录',result)));wrap.append(button(j.enabled?'停止并移除':'删除',()=>stopJob(j.id)));actions.append(wrap);const state=node('td');state.append(badge(j.state));row.append(node('td','',j.product_name+' · '+(j.login_ids?.length??model.accounts.length)+' 个账号'+(j.is_gift?' · 赠予 '+j.recipient_label:'')),node('td','',(j.immediate?'立即 · ':'下次 · ')+time(j.at)+(j.immediate?'':' · 每日 10:00，当月成功即停')),node('td','',j.immediate?(j.is_gift?'赠送权益 · 单账号一次':'手动领取 · 每账号一次'):`${j.burst_count} 轮 · 偏移 ${(j.offsets_ms||[]).join("、")} 毫秒`),state,node('td','',result.length?`${result.filter(r=>!['preparing','running'].includes(r.state)).length}/${j.login_ids.length} 个账号已返回 · 成功 ${result.filter(r=>['success','already_claimed'].includes(r.state)).length} 个`:'等待预约时间'),actions);return row;});if(jobs.length)$('star-jobs').replaceChildren(...jobs);else empty('star-jobs',6,'暂无领取任务，可选择权益立即领取或预约抢购。');
     $('star-run').disabled=working||!model.accounts.some(a=>a.status==='active');updateSms();
   }
-  async function refresh(openPage=false){if(loading)return;loading=true;try{if(openPage)await api('open',{});model=await api('status');render();$('star-warning').textContent=model.warning;$('star-warning').hidden=!model.warning;$('star-sync').textContent='北京时间 · 最近同步 '+time(model.server_time);}catch(error){feedback(error.message,true);}finally{loading=false;}}
+  async function refresh(openPage=false){const open=openPage===true;if(loading){pendingRefresh=true;if(open)pendingOpen=true;return;}loading=true;try{if(open)await api('open',{});model=await api('status');render();$('star-warning').textContent=model.warning;$('star-warning').hidden=!model.warning;$('star-sync').textContent='北京时间 · 最近同步 '+time(model.server_time);}catch(error){feedback(error.message,true);}finally{loading=false;if(pendingRefresh){const nextOpen=pendingOpen;pendingRefresh=false;pendingOpen=false;void refresh(nextOpen);}}}
   async function mutate(action,refreshStatus=true){
     if(working)return;
     working=true;
@@ -145,7 +145,7 @@
   });});
   function updateSms(){const seconds=Math.max(0,Math.ceil((smsReadyAt-Date.now())/1000));$('star-sms-send').disabled=working||seconds>0;$('star-sms-send').textContent=seconds?`${seconds} 秒后重新获取`:'获取验证码';$('star-sms-submit').disabled=working;}
   async function sendSms(){const v=await api('login/sms',{login_id:smsAccount.id});smsReadyAt=Date.now()+v.retry_after*1000;$('star-sms-message').textContent=v.message;updateSms();}
-  function openSms(account){if(!smsAccount||smsAccount.id!==account.id)smsReadyAt=0;smsAccount=account;resetErrors();$('star-sms-form').reset();$('star-sms-account').textContent=(account.name||'')+' · '+account.phone_masked;$('star-sms-message').textContent='';$('star-sms').showModal();updateSms();mutate(sendSms);}
+  function openSms(account){if(!smsAccount||smsAccount.id!==account.id)smsReadyAt=0;smsAccount=account;resetErrors();$('star-sms-form').reset();$('star-sms-account').textContent=(account.name||'')+' · '+account.phone_masked;$('star-sms-message').textContent='请点击“获取验证码”发送活动登录短信。';$('star-sms').showModal();updateSms();}
   $('star-sms-send').addEventListener('click',()=>mutate(sendSms));
   $('star-sms-form').addEventListener('submit',e=>{e.preventDefault();mutate(async()=>{const v=await api('login/submit',{login_id:smsAccount.id,code:$('star-sms-code').value.trim()});$('star-sms').close();feedback(v.message);});});
   $('star-select-all').addEventListener('change',()=>{document.querySelectorAll('#star-account-options input:not(:disabled)').forEach(b=>b.checked=$('star-select-all').checked);updateAccountSelection();});

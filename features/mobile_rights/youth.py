@@ -11,6 +11,7 @@ import time
 from urllib.parse import quote, urlencode
 
 from workspace.http_transport import requests, RequestException
+from recharge.cmcc import SHANGHAI
 from .gateway import GatewayError, page_signature, request_params
 from .auth import cookie_header, login_required
 
@@ -83,9 +84,9 @@ class NewYouthClient:
         return coordinates
 
     def _new_confirmation_id(self):
-        now = datetime.now()
-        # 与活动页面 getSecCfmId 一致：当前时间、毫秒及六位随机数。
-        return now.strftime('%Y%m%d%H%M%S') + str(now.microsecond // 1000).ljust(3, '0') + str(random.randint(100000, 999999))
+        now = datetime.now(SHANGHAI)
+        # 与活动页面 getSecCfmId 一致：当前北京时间、毫秒补零及六位随机数。
+        return now.strftime('%Y%m%d%H%M%S') + str(now.microsecond // 1000).zfill(3) + str(random.randint(100000, 999999))
 
     def _response_data(self, endpoint, params, referer, nonce):
         target=BASE_URL+endpoint
@@ -155,8 +156,6 @@ class NewYouthClient:
     def getInfo_xqn(self):
         """只查询兑换券；查询不会发送短信，也不会领取。"""
         with self._operation():
-            self._clear_selection()
-            self._coupons = {}
             data = self._request('apRight/initVerticalClassVip', {}, member=True)
             members = data.get('verticalClassVips')
             if not isinstance(members, list):
@@ -178,6 +177,8 @@ class NewYouthClient:
                         'product_name': member.get('productName') or '新青年兑换券',
                     }
             self._coupons = coupons
+            if self._selected is not None and self._selected not in coupons:
+                self._clear_selection()
             return list(coupons.values())
 
     def send_sms(self, v_id, coupon_id):

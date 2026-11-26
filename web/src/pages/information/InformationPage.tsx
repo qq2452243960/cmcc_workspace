@@ -11,7 +11,7 @@ import type { BillResponse, ServicesResponse, UsageResponse } from '../../api/in
 import type { AccountPublic } from '../../api/types';
 import { AccountRail } from '../../components/AccountRail';
 import { ApiError } from '../../core/http';
-import { WORKSPACE_EVENTS, subscribeWindowEvents } from '../../shell/events';
+import { WORKSPACE_EVENTS, subscribeWindowEvents } from '../../core/events';
 import { useAccountEpoch } from '../../shell/hooks/useAccountEpoch';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';

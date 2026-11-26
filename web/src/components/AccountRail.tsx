@@ -6,7 +6,7 @@ import {
 } from '@ant-design/icons';
 import { Badge, Button, Card, Empty, Flex, Grid, Input, Select, Tag, Typography, theme as antdTheme } from 'antd';
 import { useMemo, useState } from 'react';
-import { buildAccountManagerUrl } from '../shell/events';
+import { buildAccountManagerUrl } from '../core/events';
 import { AccountStatusTag } from './StatusBadge';
 
 const { Text } = Typography;

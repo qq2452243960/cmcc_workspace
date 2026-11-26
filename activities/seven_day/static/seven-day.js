@@ -150,8 +150,9 @@
       expiryTimer = setTimeout(expire, Math.min(remaining, 2147483647));
     }
   }
+  let pendingRefresh = false;
   async function refresh() {
-    if (loading) return;
+    if (loading) { pendingRefresh = true; return; }
     loading = true;
     try {
       model = await api('/api/seven-day/status');
@@ -165,7 +166,10 @@
         const row = node('tr'), cell = node('td', 'seven-empty', '暂时无法读取，稍后点击“刷新”重试。');
         cell.colSpan = 7; row.append(cell); $('seven-accounts').replaceChildren(row);
       }
-    } finally { loading = false; }
+    } finally {
+      loading = false;
+      if (pendingRefresh) { pendingRefresh = false; void refresh(); }
+    }
   }
   async function run(account, kind) {
     if (busy.has(account.id)) return;
@@ -213,10 +217,10 @@
     $('seven-claim-form').reset(); $('seven-claim-error').hidden = true;
     $('seven-claim-account').textContent = `${account.name || ''} · ${account.phone_masked}`;
     $('seven-claim-submit').disabled = false; $('seven-code').disabled = false;
-    $('seven-sms-status').textContent = '正在自动获取验证码…';
+    $('seven-sms-status').textContent = (smsExpires.get(account.id) || 0) > Date.now()
+      ? '验证码已发送，请填写刚收到的验证码。'
+      : '请点击“获取验证码”发送 6 位短信验证码。';
     $('seven-claim').showModal(); updateCodeButton();
-    if ((smsExpires.get(account.id) || 0) > Date.now()) $('seven-sms-status').textContent = '验证码已发送，请填写刚收到的验证码。';
-    else sendCode();
     $('seven-code').focus();
   }
   async function sendCode() {

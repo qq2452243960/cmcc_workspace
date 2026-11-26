@@ -212,16 +212,19 @@ class CouponAlipayTests(unittest.TestCase):
         self.assertNotIn('fkToken', fields)
         self.assertNotIn('verifyCode', fields)
 
-    def test_payment_captcha_from_old_credentials_cannot_resume_begin(self):
+    def test_payment_captcha_survives_same_account_credential_revision_and_rejects_other_phone(self):
         self.session.begin.update(returnCode='CV4', riskAppId='official-payment-app', riskId='official-risk-id')
         with self.assertRaises(CouponAlipayError) as caught:
             self.payment()
         quote = caught.exception.quote
         self.snapshot['credential_revision'] = 2
+        self.session.begin['returnCode'] = '0'
+        result = self.payment(verify_key='human-token', verified_quote=quote)
+        self.assertEqual(result['payment_type'], 'alipay_web')
+        self.snapshot['phone'] = '13900000001'
         with self.assertRaises(CouponAlipayError) as changed:
             self.payment(verify_key='human-token', verified_quote=quote)
         self.assertEqual(changed.exception.code, 'APP_CREDENTIALS_CHANGED')
-        self.assertEqual(len(self.session.calls), 2)
 
     def test_gateway_not_offered_does_not_begin_payment(self):
         self.session.gateway = 'WXPAY'

@@ -276,6 +276,22 @@ class PartnerLogins:
         with self.lock:expired=[(id,f['owner']) for id,f in self.flows.items() if f['deadline']<self.now()]
         for id,owner in expired:self.cancel(owner,id)
 
+    def forget(self, login_id):
+        with self.lock:
+            matching=[(id,f['owner']) for id,f in self.flows.items() if f.get('id')==login_id]
+        for id,owner in matching:
+            self.cancel(owner,id)
+        for scope in ('partner:taobao','partner:baidu-map','checkin:migu-video','checkin:cmlive','checkin:cloud'):
+            self.cache.forget(login_id,scope=scope)
+
+    def forget(self, login_id):
+        with self.lock:
+            matching = [(fid, f['owner']) for fid, f in self.flows.items() if f.get('id') == login_id]
+        for fid, owner in matching:
+            self.cancel(owner, fid)
+        for service in SERVICES.values():
+            self.cache.forget(login_id, scope=service['scope'])
+
 
 def register_partner_logins(app,accounts,credentials,cache,beans):
     manager=PartnerLogins(accounts,credentials,cache,beans)

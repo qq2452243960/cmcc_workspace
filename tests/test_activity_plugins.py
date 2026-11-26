@@ -77,7 +77,9 @@ class InstalledActivityTests(unittest.TestCase):
         self.addCleanup(self.manager.shutdown)
 
     def upload(self, data, **kwargs):
-        return self.client.post(PACKAGE_PATH, data=data, content_type='application/zip', **kwargs)
+        headers = dict(kwargs.pop('headers', None) or {})
+        headers.setdefault('Origin', kwargs.get('base_url', 'http://localhost').rstrip('/'))
+        return self.client.post(PACKAGE_PATH, data=data, content_type='application/zip', headers=headers, **kwargs)
 
     def row(self, activity=ACTIVITY):
         return next(row for row in self.client.get('/api/platforms').json['platforms'] if row['id'] == activity)

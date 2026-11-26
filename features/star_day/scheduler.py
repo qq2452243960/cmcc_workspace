@@ -1,5 +1,4 @@
 """Daily sign-in and monthly benefit goals with daily 10:00 attempts."""
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta
 import re
@@ -8,7 +7,7 @@ import time
 from threading import Event, RLock, Thread
 
 from workspace.accounts.storage import LoginStorageError
-from workspace.feature_runtime import feature_running
+from workspace.feature_runtime import ThreadPoolExecutor, feature_running
 from recharge.cmcc import SHANGHAI
 from features.star_day.client import StarDayClient, StarDayError
 from features.star_day.auth import StarDaySessionCache, explain_rate_limit
@@ -23,7 +22,7 @@ class StarDayScheduler:
         self.sessions = StarDaySessionCache(storage, now=lambda:self.now().timestamp())
         self.sms = StarDaySmsLogin(self.sessions, now=lambda:self.now().timestamp())
         self.client_factory = client_factory or (lambda provider:StarDayClient(provider, session_cache=self.sessions, allow_login=False))
-        self.executor = executor or ThreadPoolExecutor(max_workers=32, thread_name_prefix='star-day')
+        self.executor = executor or ThreadPoolExecutor(max_workers=12, thread_name_prefix='star-day')
         self.lock, self.quit, self.thread = RLock(), Event(), None
         self.running, self.checked, self.readiness = set(), {}, {}
         self.catalog = []
@@ -41,9 +40,12 @@ class StarDayScheduler:
                         raise LoginStorageError('星动日数据格式无效，已保留原数据库。')
                     self.data = saved
                 known = {a['id'] for a in self.activity_accounts()}
+                accounts_error = bool(getattr(getattr(self.accounts, '__self__', None), 'load_error', ''))
+                skip_prune = accounts_error or (not known and bool(self.data['accounts'] or self.data['actions'] or self.data['jobs']))
                 changed = deepcopy(self.data)
                 changed['settings'].setdefault('session_prepare_time', '09:30')
-                changed['accounts'] = {k: v for k, v in changed['accounts'].items() if k in known}
+                if not skip_prune:
+                    changed['accounts'] = {k: v for k, v in changed['accounts'].items() if k in known}
                 for record in changed['accounts'].values():
                     if record.get('query_state') == 'auth_failed' and record.get('error_code') in ('-800', 'UPSTREAM_RATE_LIMITED'):
                         record['query_state'] = 'rate_limited'
@@ -53,12 +55,14 @@ class StarDayScheduler:
                     elif reason:
                         hour, minute = map(int, changed['settings']['session_prepare_time'].split(':'))
                         record['retry_at'] = datetime.fromisoformat(record['retry_at']).replace(hour=hour,minute=minute,second=0,microsecond=0).isoformat()
-                changed['actions'] = {k: v for k, v in changed['actions'].items() if k.split(':', 1)[0] in known}
+                if not skip_prune:
+                    changed['actions'] = {k: v for k, v in changed['actions'].items() if k.split(':', 1)[0] in known}
                 changed['jobs'] = {k:v for k,v in changed['jobs'].items() if v['state'] != 'stopped'}
                 for job in changed['jobs'].values():
-                    job['results'] = {k: v for k, v in job['results'].items() if k in known}
-                    if 'login_ids' in job:
-                        job['login_ids'] = [i for i in job['login_ids'] if i in known]
+                    if not skip_prune:
+                        job['results'] = {k: v for k, v in job['results'].items() if k in known}
+                        if 'login_ids' in job:
+                            job['login_ids'] = [i for i in job['login_ids'] if i in known]
                     for result in job['results'].values():
                         if result['state'] in ('preparing', 'running'):
                             result.update(state='unknown', message='上次执行中断，请先核对官方领取记录。')
@@ -127,6 +131,23 @@ class StarDayScheduler:
         return (self.data['actions'].get(f'{login_id}:benefit:{month}', {}).get('confirmed', False)
                 or observation.get('date', '')[:6] == month and observation.get('month_claimed') is True)
 
+    def _signed_today(self, login_id, today=None):
+        today = today or self.now().strftime('%Y%m%d')
+        observation = self.data['accounts'].get(login_id, {}).get('observation', {})
+        return observation.get('date') == today and observation.get('today_state') == 'signed'
+
+    def _today_complete(self, login_id, now=None):
+        now = now or self.now()
+        return self._signed_today(login_id, now.strftime('%Y%m%d')) and self._claimed(login_id, now.strftime('%Y%m'))
+
+    def _has_cached_session(self, login_id):
+        try:
+            snapshot = self.credentials(login_id)
+        except StarDayError:
+            return False
+        phone = snapshot.get('phone') if isinstance(snapshot, dict) else None
+        return bool(phone and self.sessions.load(login_id, phone) is not None)
+
     def settings(self, payload):
         enabled, clock = payload.get('signin_enabled'), payload.get('signin_time')
         prepare = payload.get('session_prepare_time', self.data['settings']['session_prepare_time'])
@@ -142,8 +163,9 @@ class StarDayScheduler:
 
     def open_page(self):
         """A foreground page entry may establish a missing campaign login."""
+        now = self.now()
         for account in self.activity_accounts():
-            if account['status'] != 'active' or self._deferred(account['id']):
+            if account['status'] != 'active' or self._deferred(account['id']) or self._today_complete(account['id'], now):
                 continue
             snapshot = self.credentials(account['id'])
             if self.sessions.load(account['id'], snapshot['phone']) is None:
@@ -171,12 +193,19 @@ class StarDayScheduler:
 
     def products(self, login_id=None):
         active = [account['id'] for account in self.activity_accounts() if account['status'] == 'active']
-        account_id = next(iter(active), None) if login_id is None else login_id
+        if login_id is None:
+            eligible = [i for i in active if not self._deferred(i)]
+            account_id = next((i for i in eligible if self._has_cached_session(i)), next(iter(eligible), next(iter(active), None)))
+        else:
+            account_id = login_id
         if account_id not in active:
             if login_id is not None:
                 raise StarDayError('请选择已登录的星动日账号，再读取官方权益列表。', 'APP_LOGIN_REQUIRED', 401)
             raise StarDayError('请先登录一个有效账号，再读取官方权益列表。', 'APP_LOGIN_REQUIRED', 401)
-        products = self.client_factory(lambda: self.credentials(account_id)).products()
+        client = self.client_factory(lambda: self.credentials(account_id))
+        if login_id is not None or not self._has_cached_session(account_id):
+            client.allow_login = True
+        products = client.products()
         with self.lock:
             if login_id is None:
                 self.catalog = products
@@ -191,9 +220,10 @@ class StarDayScheduler:
             if self.calibrating and not queued:
                 return {'state':'running'}
             self.calibrating = True
+        account = None
         try:
-            account = next((a for a in self.activity_accounts() if a['status'] == 'active'
-                and not self.data['accounts'].get(a['id'], {}).get('retry_at')), None)
+            candidates = [a for a in self.activity_accounts() if a['status'] == 'active' and not self._deferred(a['id'])]
+            account = next((a for a in candidates if self._has_cached_session(a['id'])), next(iter(candidates), None))
             if account is None:
                 raise StarDayError('暂无可校准账号；资格或认证检查已暂停至次日，未重复请求。', 'DAILY_CHECK_DEFERRED', 409)
             result = self.client_factory(lambda:self.credentials(account['id'])).calibrate()
@@ -204,6 +234,16 @@ class StarDayScheduler:
         except StarDayError as error:
             self.warning = '时间校准未完成：'+str(error)
             with self.lock:
+                if account is not None and error.code in ('-800', 'UPSTREAM_RATE_LIMITED'):
+                    changed = deepcopy(self.data)
+                    record = self._record(changed, account['id'])
+                    record.update(
+                        query_state='rate_limited', error_code=error.code,
+                        message=explain_rate_limit(str(error), error.code),
+                        retry_at=self._tomorrow(changed['settings']['session_prepare_time']),
+                        retry_reason='rate_limited',
+                    )
+                    self._commit(changed)
                 self.calibration = {'state':'failed', 'at':self.now().isoformat(), 'message':str(error)}
             return deepcopy(self.calibration)
         finally:
@@ -326,15 +366,19 @@ class StarDayScheduler:
         account = next((a for a in self.activity_accounts() if a['id'] == login_id), None)
         if account is None or account['status'] != 'active':
             raise StarDayError('请选择已登录的来源账号。', 'APP_LOGIN_REQUIRED', 401)
-        return self.client_factory(lambda:self.credentials(login_id)).gift_options()
+        client = self.client_factory(lambda:self.credentials(login_id))
+        client.allow_login = True
+        return client.gift_options()
 
     def _queue(self, login_id, kind, job_id=None, *, manual=False):
         with self.lock:
             if self.load_error or login_id in self.running or not manual and self._deferred(login_id):
                 return False
+            account = next((a for a in self.activity_accounts() if a['id'] == login_id), None)
+            if account is None:
+                return False
             changed = deepcopy(self.data)
             record = self._record(changed, login_id)
-            account = next(a for a in self.activity_accounts() if a['id'] == login_id)
             if kind == 'prepare':
                 record['prepared_date'] = self.now().date().isoformat()
             if kind in ('signin','prepare'):
@@ -383,11 +427,18 @@ class StarDayScheduler:
                 client.allow_login = manual
                 client.prepare_time = self.data['settings']['session_prepare_time']
                 if kind == 'prepare':
-                    client.prepare()
+                    prepared = client.prepare()
                     client.allow_login = False
                     hour, minute = map(int, self.data['settings']['signin_time'].split(':'))
-                    can_sign = self.data['settings']['signin_enabled'] and self.now() >= self.now().replace(hour=hour,minute=minute,second=0,microsecond=0)
-                    result = client.signin(before_submit=before_submit) if can_sign else client.inspect()
+                    already_signed = self._signed_today(login_id)
+                    can_sign = (not already_signed and self.data['settings']['signin_enabled']
+                                and self.now() >= self.now().replace(hour=hour,minute=minute,second=0,microsecond=0))
+                    if can_sign:
+                        result = client.signin(before_submit=before_submit)
+                    elif already_signed:
+                        result = prepared if isinstance(prepared, dict) else {'state': 'ready', 'message': '抢购凭据已准备'}
+                    else:
+                        result = client.inspect()
                 elif kind == 'inspect':
                     result = client.inspect()
                 elif kind == 'signin':
@@ -397,9 +448,11 @@ class StarDayScheduler:
                         if job['cancel'].is_set() or self.quit.is_set():
                             result = {'state':'stopped', 'message':'已停止立即领取，本次未提交。'}
                         else:
-                            gift = {'recipient':job['recipient']} if 'recipient' in job else {}
+                            extra = {'recipient':job['recipient']} if 'recipient' in job else {}
+                            if job.get('is_random'):
+                                extra['is_random'] = True
                             result = client.claim(job['product_id'], job['phase'], before_submit=before_submit,
-                                                  product_name=job['product_name'], **gift)
+                                                  product_name=job['product_name'], **extra)
                     else:
                         month = datetime.fromisoformat(job['at']).strftime('%Y%m')
                         if self._claimed(login_id, month):
@@ -419,12 +472,14 @@ class StarDayScheduler:
                                 else:
                                     result = {**observed, 'state':'unknown', 'uncertain':True, 'message':'未取得本月领取状态，本轮未重复提交。'}
                             if not pending:
-                                gift = {'recipient':job['recipient'], 'is_random':job.get('is_random', False)} if 'recipient' in job else {}
+                                extra = {'recipient':job['recipient']} if 'recipient' in job else {}
+                                if job.get('is_random') or 'recipient' in job:
+                                    extra['is_random'] = job.get('is_random', False)
                                 result = client.rush(job['product_id'], job['phase'], target_at=datetime.fromisoformat(job['at']),
                                     burst={key: job[key] for key in ('burst_count', 'burst_interval', 'burst_workers', 'offsets_ms')},
                                     before_submit=before_submit, start_monotonic=job['start_monotonic'],
                                     product_name=job['product_name'],
-                                    cancelled=lambda: self.quit.is_set() or job['cancel'].is_set(), **gift)
+                                    cancelled=lambda: self.quit.is_set() or job['cancel'].is_set(), **extra)
                 break
             except (StarDayError, LoginStorageError) as error:
                 code = getattr(error, 'code', '')
@@ -469,6 +524,15 @@ class StarDayScheduler:
             if result.get('month_claimed') is True or result.get('state') in ('success', 'already_claimed'):
                 date = result.get('date') or (datetime.fromisoformat(job['at']).strftime('%Y%m%d') if job is not None else self.now().strftime('%Y%m%d'))
                 changed['actions'][f'{login_id}:benefit:{date[:6]}'] = {'submitted':True, 'confirmed':True, 'time':self.now().isoformat()}
+            elif not submitted and result.get('date'):
+                if result.get('today_state') == 'pending':
+                    sign_key = f'{login_id}:signin:{result["date"]}'
+                    if not changed['actions'].get(sign_key, {}).get('confirmed'):
+                        changed['actions'].pop(sign_key, None)
+                if result.get('month_claimed') is False:
+                    benefit_key = f'{login_id}:benefit:{result["date"][:6]}'
+                    if not changed['actions'].get(benefit_key, {}).get('confirmed'):
+                        changed['actions'].pop(benefit_key, None)
             if kind != 'inspect':
                 event = {'time': self.now().isoformat(), 'kind': kind, 'state': result.get('state', 'unknown'),
                          'message': record['message'], 'attempt_count': result.get('attempt_count', 0),
@@ -559,15 +623,19 @@ class StarDayScheduler:
         prepare_hour, prepare_minute = map(int, settings['session_prepare_time'].split(':'))
         prepare_at = now.replace(hour=prepare_hour, minute=prepare_minute, second=0, microsecond=0)
         if prepare_at <= now < prepare_at+timedelta(minutes=1):
-            preparation = set(active) if settings['signin_enabled'] else set()
+            today_str, month_str = now.strftime('%Y%m%d'), now.strftime('%Y%m')
+            preparation = ({i for i in active if not self._signed_today(i, today_str)}
+                           if settings['signin_enabled'] else set())
             for job in jobs:
                 if job['enabled'] and not job.get('immediate') and datetime.fromisoformat(job['at']).date() == now.date():
-                    preparation.update(set(job.get('login_ids', active)) & active)
+                    for login_id in set(job.get('login_ids', active)) & active:
+                        if not self._claimed(login_id, month_str):
+                            preparation.add(login_id)
             for login_id in preparation:
                 record = self.data['accounts'].get(login_id, {})
                 if (record.get('prepared_date') != now.date().isoformat()
                         and not self._deferred(login_id)
-                        and (settings['signin_enabled'] or not self._claimed(login_id, now.strftime('%Y%m')))):
+                        and not self._today_complete(login_id, now)):
                     self._queue(login_id, 'prepare')
         for snapshot in jobs:
             with self.lock:

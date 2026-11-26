@@ -19,6 +19,8 @@ from threading import Lock
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
+from runtime_paths import DATA_DIR
+
 ANDROID = os.environ.get("LINGXI_ANDROID") == "1"
 if not ANDROID:
     from py_mini_racer import MiniRacer
@@ -278,6 +280,171 @@ async def _run_wheel_async(config: dict[str, Any], http_bridge: HttpBridge | Non
         context.close()
 
 
+def _run_wheel_python(
+    token: str,
+    user_agent: str,
+    page_url: str,
+    *,
+    nav_platform: str,
+    gr_risk_p3: str,
+    dfp_cache: str,
+    phone: str,
+    refresh_token: str,
+    login_timestamp_ms: int,
+    document_cookie: str,
+    mock_gettoken: bool,
+    emit_values: bool,
+    wheel_min_lifetime_ms: int,
+    http_bridge: HttpBridge | None,
+) -> dict[str, Any]:
+    """Pure Python Wheel 0.0.8 envelope implementation (avoids a second 256 MB V8 isolate)."""
+    from copy import deepcopy
+    from activities.net_age_surprise_protocol import GETTOKEN_URL, GDT_ACTIVITY, _profile, encrypt_frame
+
+    started = time.monotonic()
+    started_ms = int(time.time() * 1000)
+    parsed = urlparse(page_url)
+    phone_mask = f"{phone[:3]}****{phone[-4:]}" if len(phone) >= 7 else ""
+    auth_obj = {
+        "goodsid_key": "goodsId",
+        "isVipPurchase": "isVipPurchase",
+        "user_info": {
+            "iswhite": 0, "medalType": None, "phone": token, "formPhone": token,
+            "phoneMask": phone_mask, "provinceCode": "", "numberNet": "", "loginType": 7,
+            "cityCode": "", "refreshToken": refresh_token,
+        },
+        "vip_info": None, "page_max_vip_level": None, "hltoken": None, "nesstoken": None,
+        "login_flag": {
+            "isLogin": 1, "expires": login_timestamp_ms + 30 * 24 * 60 * 60 * 1000,
+            "loginTimestamp": login_timestamp_ms, "currentRenewTimes": 0,
+        },
+    }
+    local_store = {
+        "gsmVipLevel": "0", "cacheTimeStamp": str(started_ms), "isGsmVip": "false",
+        "ruleByStrategyList": "[]", "jumpInfo": "", "iswebp": "1", "lsPageInfo": "{}",
+        "FirstVisit": str(started_ms), "bgcolor": "", "appLoginTimeout": "true",
+        "application_h5": "", "_zw_kvani5r": dfp_cache, "gioTimerPerformance": "",
+        "canvasworkbenchweb_auth": json.dumps(auth_obj, ensure_ascii=False, separators=(",", ":")),
+        "gioPerformanceInfo": "",
+    }
+    session_store = {
+        "timeDiff": "null", "offlineTimeDiff": "", "miniproBarShowed": "true",
+        "_zw_kvani5r": dfp_cache,
+        "canvasworkbenchweb_auth": json.dumps({"phone": token, "phoneMask": phone_mask}, ensure_ascii=False, separators=(",", ":")),
+        "isGrey": "0", "risk-device-token": gr_risk_p3,
+    }
+    cookie_dict = {}
+    for part in document_cookie.split("; "):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            cookie_dict[k] = v
+
+    mobile = any(marker in user_agent.lower() for marker in ("iphone", "ipad", "android"))
+    environment = deepcopy(_profile)
+    if mobile:
+        environment.update(
+            canvas_fingerprint="", webgl={}, plugins=[], plugins_count=0,
+            mime_types=[], max_touch_points=1, device_pixel_ratio=2,
+            memory_js_heap_size_limit=0, memory_total_js_heap_size=0, memory_used_js_heap_size=0,
+            screen_width=390, screen_height=844, window_width=390, window_height=844,
+            screen_orientation_type="portrait-primary",
+        )
+    else:
+        environment["canvas_fingerprint"] = CANVAS_DATA_URL
+    environment.update(
+        collection_time=started_ms, cookie=cookie_dict, device_token=[],
+        hardware_concurrency=os.cpu_count() or 4, hostname=parsed.hostname or "",
+        init_stack=[], init_time=started_ms, last_call_stack=[],
+        local_storage=local_store, page_url=page_url,
+        platform=nav_platform, platform_touch=f"{nav_platform}:{environment.get('max_touch_points', 0)}",
+        port=str(parsed.port or ""), protocol=f"{parsed.scheme}:",
+        time_elapsed=0,
+        timezone_offset=int((time.altzone if time.localtime(started_ms / 1000).tm_isdst > 0 else time.timezone) / 60),
+        tls_fingerprint={"has_subtle_crypto": False, "is_secure_context": True,
+                         "protocol": f"{parsed.scheme}:", "user_agent_contains_ssl": "ssl" in user_agent.lower()},
+        user_agent=user_agent,
+    )
+    gdt_pair = encrypt_frame({"activityId": GDT_ACTIVITY, "deviceToken": ""}, environment, started_ms)
+    req_body = json.dumps(
+        {"benefit_phone": token, "encryptedText": gdt_pair[1], "timestamp": started_ms},
+        ensure_ascii=False, separators=(",", ":"),
+    )
+    req_headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/plain, */*",
+        "Referer": page_url,
+        "Origin": f"{parsed.scheme}://{parsed.netloc}",
+        "User-Agent": user_agent,
+        "coc-aurora": gdt_pair[0],
+    }
+    if mock_gettoken:
+        resp = {
+            "status": 200,
+            "headers": {"content-type": "application/json"},
+            "body": '{"code":"0","data":"00000000000000000000000000000000","success":true}',
+            "transport": "mock",
+        }
+    elif http_bridge is not None:
+        resp = http_bridge({"url": GETTOKEN_URL, "method": "POST", "headers": req_headers, "body": req_body})
+        if asyncio.iscoroutine(resp):
+            resp = asyncio.run(resp)
+    else:
+        raise RuntimeError("未配置 Python HTTP 传输")
+
+    resp_status = int(resp.get("status") or 0)
+    resp_body = json.loads(resp.get("body") or "{}") if resp_status == 200 else {}
+    resp_code = str(resp_body.get("code", ""))
+    resp_success = bool(resp_body.get("success"))
+    device_token = str(resp_body.get("data") or "")
+    call_record = {
+        "url": GETTOKEN_URL, "method": "POST", "bodyLen": len(req_body),
+        "status": resp_status, "responseCode": resp_code,
+        "responseSuccess": resp_success, "responseDataLength": len(device_token),
+        "transport": str(resp.get("transport") or "python-native"),
+    }
+    if resp_status != 200 or resp_code != "0" or not resp_success or not device_token:
+        raise RuntimeError(f"wheel gettoken 失败: status={resp_status} code={resp_code}")
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    if wheel_min_lifetime_ms > elapsed_ms:
+        time.sleep((wheel_min_lifetime_ms - elapsed_ms) / 1000)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+
+    roto_stamp = int(time.time() * 1000)
+    roto_env = {
+        "deviceToken": device_token, "platform": nav_platform,
+        "time_elapsed": max(elapsed_ms, wheel_min_lifetime_ms),
+        "url": page_url, "user_agent": user_agent,
+    }
+    roto_values = encrypt_frame({}, roto_env, roto_stamp)
+    return {
+        "schema_version": 1,
+        "config": {
+            "page_url": page_url, "user_agent": user_agent, "platform": nav_platform,
+            "wheel_min_lifetime_ms": wheel_min_lifetime_ms,
+        },
+        "assets": {
+            "version": "0.0.8", "glue_sha256": WHEEL_GLUE_SHA256,
+            "wasm_sha256": WHEEL_WASM_SHA256, "source": "pure-python",
+        },
+        "context": {
+            "cookie_length": len(document_cookie),
+            "local_storage_keys": len(local_store),
+            "session_storage_keys": len(session_store),
+            "source": "emulated",
+        },
+        "module_url_kind": "python-pure",
+        "mock_gettoken": mock_gettoken,
+        "g_dt": {"len": len(device_token)},
+        "roto_simple": {
+            "count": len(roto_values),
+            "lens": [len(x) for x in roto_values],
+            **({"value": roto_values} if emit_values else {}),
+        },
+        "calls": [call_record],
+    }
+
+
 def run_wheel(
     token: str,
     user_agent: str = DEFAULT_UA,
@@ -313,6 +480,15 @@ def run_wheel(
     host_platform = "win32" if (nav_platform == "Win32" or os.name == "nt") else "linux"
     cache = dfp_cache if len(dfp_cache) in (45, 72) else ""
     cookie = document_cookie or _default_document_cookie(cache)
+    login_ts = login_timestamp_ms or (time.time_ns() // 1_000_000)
+    if not ANDROID and not trace_env and edge_context is None:
+        return _run_wheel_python(
+            token, user_agent, page_url,
+            nav_platform=nav_platform, gr_risk_p3=gr_risk_p3, dfp_cache=cache,
+            phone=phone, refresh_token=refresh_token, login_timestamp_ms=login_ts,
+            document_cookie=cookie, mock_gettoken=mock_gettoken, emit_values=emit_values,
+            wheel_min_lifetime_ms=wheel_min_lifetime_ms, http_bridge=http_bridge,
+        )
     env = {
         "COC_USER_AGENT": user_agent,
         "COC_PAGE_URL": page_url,
@@ -324,7 +500,7 @@ def run_wheel(
         "PHONE_TOKEN": token,
         "COC_PHONE": phone,
         "COC_REFRESH_TOKEN": refresh_token,
-        "COC_LOGIN_TIMESTAMP_MS": str(login_timestamp_ms or __import__("time").time_ns() // 1_000_000),
+        "COC_LOGIN_TIMESTAMP_MS": str(login_ts),
         "COC_GR_RISK_P3": gr_risk_p3,
     }
     config = {
@@ -446,14 +622,21 @@ async def _run_dfp_async(
             try:
                 from curl_cffi import requests as curl_requests
 
+                req_url = str(payload.get("url") or "")
+                req_method = str(payload.get("method") or "GET").upper()
+                allowed_urls = {DFP_DEFAULT_SERVER, DFP_DEFAULT_SERVER + "?",
+                                config["server"], config["server"] + "?"}
+                if req_url not in allowed_urls or req_method not in ("GET", "POST"):
+                    raise ValueError("DFP HTTP 桥拒绝了非官方设备接口地址")
                 response = await asyncio.to_thread(
                     curl_requests.request,
-                    payload.get("method") or "GET",
-                    payload["url"],
+                    req_method,
+                    req_url,
                     headers=payload.get("headers") or {},
                     data=payload.get("body"),
                     timeout=config["timeout_ms"] / 1000,
                     impersonate="edge",
+                    allow_redirects=False,
                 )
                 result = {
                     "status": response.status_code,
@@ -539,7 +722,7 @@ def run_dfp(
     if not 100 <= timeout_ms <= 60_000:
         raise ValueError("timeout_ms 必须在 100..60000 范围")
     platform = platform or ("Win32" if ("windows" in user_agent.lower() or os.name == "nt") else "Linux x86_64")
-    state_path = state_path or (HERE / ".cache" / ("dfp-state.mock.json" if mock_server else "dfp-state.json"))
+    state_path = state_path or (DATA_DIR / "member-benefits-cache" / ("dfp-state.mock.json" if mock_server else "dfp-state.json"))
     fingerprint = _dfp_fingerprint(user_agent, page_url, platform)
     cache, reusable, reason = _load_dfp_state(state_path, fingerprint)
     config = {

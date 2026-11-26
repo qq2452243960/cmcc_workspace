@@ -281,7 +281,13 @@ class DramaClient:
         body = {'componentId': self.campaign['invite_component'], 'activityId': invite['session']['activityId']}
         command = self._call('/diyTeam/getKeyword', body, method='POST')
         poster = self._call('/diyTeam/invite/qrcode', body, method='POST')
-        return {'command': command, 'url': invitation_link(command), 'poster_url': poster['posterUrl'],
+        url = invitation_link(command)
+        if not isinstance(url, str) or not url.startswith('https://'):
+            url = ''
+        poster_url = poster.get('posterUrl') if isinstance(poster, dict) else ''
+        if not isinstance(poster_url, str) or not poster_url.startswith('https://'):
+            poster_url = ''
+        return {'command': command, 'url': url, 'poster_url': poster_url,
                 'session_id': invite['session']['id']}
 
     def invite_claim(self, invite, prize, *, before_submit):

@@ -118,7 +118,8 @@ class CouponAlipay:
                     error = CouponAlipayError('支付网关要求完成安全验证后继续获取支付链接。',
                                               'ALIPAY_VERIFICATION_REQUIRED', 409)
                     error.challenge = {'app_id': app_id, 'risk_id': risk_id}
-                    error.quote = {**verification_quote, 'credential_revision': snapshot.get('credential_revision')}
+                    error.quote = {**verification_quote, 'phone': snapshot['phone'],
+                                   'credential_revision': snapshot.get('credential_revision')}
                     raise error
             safe_code = code if re.fullmatch(r'[A-Za-z0-9_-]{1,32}', code) else 'unknown'
             description = re.sub(r'1[3-9]\d{9}', lambda m: m[0][:3]+'****'+m[0][-4:],
@@ -175,8 +176,8 @@ class CouponAlipay:
             if verify_key:
                 if not isinstance(verified_quote, dict) or verified_quote.get('order_id') != order_id:
                     raise CouponAlipayError('请重新获取此订单的支付验证。', 'PAYMENT_CAPTCHA_EXPIRED', 409)
-                if verified_quote.get('credential_revision') != snapshot.get('credential_revision'):
-                    raise CouponAlipayError('账号凭据已更新，请重新获取支付验证。', 'APP_CREDENTIALS_CHANGED', 409)
+                if verified_quote.get('phone') and verified_quote['phone'] != snapshot['phone']:
+                    raise CouponAlipayError('当前账号已变更，请重新获取支付验证。', 'APP_CREDENTIALS_CHANGED', 409)
                 query = verified_quote
             else:
                 query = self._query(client, snapshot, order_id)

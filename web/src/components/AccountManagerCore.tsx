@@ -58,7 +58,7 @@ import {
   ensureAccountsBroadcast,
   publishAccountsChanged,
   subscribeWindowEvents,
-} from '../shell/events';
+} from '../core/events';
 import { useRefreshQueue } from '../shell/hooks/useRefreshQueue';
 import { useVisibilityPoll } from '../shell/hooks/useVisibilityPoll';
 import { LoginCaptchaFrame } from './LoginCaptchaFrame';
@@ -202,9 +202,23 @@ export function AccountManagerCore({
     }
   });
 
+  const pendingReloadRef = useRef(false);
+
   const reloadWhenIdle = useCallback(() => {
-    if (!visibleRef.current || workingRef.current || editingRemarkRef.current) return;
+    if (!visibleRef.current) return;
+    if (workingRef.current || editingRemarkRef.current) {
+      pendingReloadRef.current = true;
+      return;
+    }
+    pendingReloadRef.current = false;
     void refreshPool();
+  }, [refreshPool]);
+
+  const flushPendingReload = useCallback(() => {
+    if (pendingReloadRef.current && visibleRef.current && !workingRef.current && !editingRemarkRef.current) {
+      pendingReloadRef.current = false;
+      void refreshPool();
+    }
   }, [refreshPool]);
 
   useEffect(() => {
@@ -304,15 +318,18 @@ export function AccountManagerCore({
 
   const runAction = useCallback(async (action: () => Promise<void>) => {
     if (workingRef.current) return;
+    workingRef.current = true;
     setWorking(true);
     try {
       await action();
     } catch (error) {
       setFeedback({ type: 'error', text: extractAccountError(error).message });
     } finally {
+      workingRef.current = false;
       setWorking(false);
+      flushPendingReload();
     }
-  }, []);
+  }, [flushPendingReload]);
 
   const handleSendSms = useCallback(async () => {
     if (!reloginTarget && !PHONE_RE.test(phone.trim())) {
@@ -480,12 +497,11 @@ export function AccountManagerCore({
                 return copy;
               });
             }
-          }
-          if (detail.appLoginComplete) {
+          } else if (detail.appLoginComplete) {
             setAttempts((map) => ({
               ...map,
               [key]: {
-                ...attempt,
+                ...(map[key] ?? attempt),
                 sliderRequired: false,
                 challenge: null,
                 loginComplete: true,
@@ -495,7 +511,7 @@ export function AccountManagerCore({
             setAttempts((map) => ({
               ...map,
               [key]: {
-                ...attempt,
+                ...(map[key] ?? attempt),
                 sliderRequired: false,
                 challenge: null,
                 captchaConsumed: false,
@@ -505,7 +521,7 @@ export function AccountManagerCore({
             setAttempts((map) => ({
               ...map,
               [key]: {
-                ...attempt,
+                ...(map[key] ?? attempt),
                 sliderRequired: true,
                 challenge: null,
                 sliderMessage: detail.message,
@@ -793,7 +809,7 @@ export function AccountManagerCore({
             <button
               type="button"
               className="ws-acct-stat-card"
-              data-active={false}
+              data-active={poolFilter === 'all'}
               aria-pressed={poolFilter === 'all'}
               onClick={() => setPoolFilter('all')}
             >

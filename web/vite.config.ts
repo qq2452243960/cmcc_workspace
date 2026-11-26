@@ -44,13 +44,26 @@ export default defineConfig({
           ) {
             return 'vendor-react';
           }
+          if (id.includes('/node_modules/@ant-design/icons-svg')) {
+            return 'vendor-icons-svg';
+          }
           if (
             id.includes('/node_modules/antd/')
             || id.includes('/node_modules/@ant-design/')
             || id.includes('/node_modules/@rc-component/')
+            || id.includes('/node_modules/rc-')
             || id.includes('/node_modules/dayjs/')
           ) {
             return 'vendor-antd';
+          }
+          if (id.includes('/src/core/events')) {
+            return 'workspace-events';
+          }
+          if (
+            id.includes('/src/core/providers')
+            || id.includes('/src/core/theme.ts')
+          ) {
+            return 'workspace-providers';
           }
           if (id.includes('/src/core/')) {
             return 'workspace-core';

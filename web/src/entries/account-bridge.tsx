@@ -3,8 +3,8 @@ import {
   WORKSPACE_EVENTS,
   buildAccountManagerUrl,
   ensureAccountsBroadcast,
-} from '../shell/events';
-import type { OpenAccountManagerDetail } from '../shell/events';
+} from '../core/events';
+import type { OpenAccountManagerDetail } from '../core/events';
 
 let mounted = false;
 

@@ -9,6 +9,7 @@ from urllib.parse import quote
 from urllib.request import Request as CookieRequest
 
 from workspace.accounts.login import AppLoginError, AppLoginSession
+from workspace.accounts.tokens import APP_AUTH_FAILURE_CODES, fetch_big_net_token
 from workspace.http_transport import requests, RequestException
 from features.monthly_coupon.auth import APP_TOKEN_PATH, GUIZHOU_PROVINCE_CODES
 from .gateway import page_signature
@@ -82,28 +83,25 @@ def wap_session(snapshot, cache, *, app_factory=AppLoginSession.from_credentials
 
     def initialize():
         nonlocal snapshot
+        token = ''
         for attempt in range(2):
             if not snapshot.get('cookie'):
                 failure = None
             else:
                 flow = app_factory(snapshot)
                 try:
-                    _, result, _ = flow.call(APP_TOKEN_PATH, {'sourceId':'030011','url':ENTRY,'cellNum':snapshot['phone']})
+                    code, token, _ = fetch_big_net_token(flow, source_id='030011', url=ENTRY, phone=snapshot['phone'])
                 except AppLoginError as error:
                     raise MobileRightsError('APP 免登凭证暂未获取成功：'+str(error),'APP_TOKEN_FAILED') from error
-                if str(result.get('retCode')) == '000000':
-                    body = result.get('rspBody')
-                    if isinstance(body,str):
-                        try: body=json.loads(body)
-                        except ValueError as error: raise MobileRightsError('APP 免登返回格式异常。','APP_TOKEN_FORMAT') from error
-                    if not isinstance(body,dict) or not isinstance(body.get('token'),str) or not body['token']:
+                if code == '000000':
+                    if not token:
                         raise MobileRightsError('APP 未返回移动权益免登凭证。','APP_TOKEN_FORMAT')
                     if accept_credentials and flow.cookie != snapshot['cookie']:
                         accept_credentials(snapshot,flow)
                     break
-                failure = str(result.get('retCode','unknown'))
-            if attempt or failure not in (None,'400007','400009','410000','420000') or recover is None:
-                if failure in (None,'400007','400009','410000','420000'):
+                failure = code
+            if attempt or (failure is not None and failure not in APP_AUTH_FAILURE_CODES) or recover is None:
+                if failure is None or failure in APP_AUTH_FAILURE_CODES:
                     raise MobileRightsError('APP 未通过权益免登认证，请在账号管理恢复登录。','APP_LOGIN_REQUIRED',401,authentication=True)
                 safe=failure if re.fullmatch(r'[A-Za-z0-9_-]{1,32}',failure) else 'unknown'
                 raise MobileRightsError('APP 未允许权益免登（'+safe+'），请稍后重试。','APP_TOKEN_REJECTED')
@@ -113,7 +111,7 @@ def wap_session(snapshot, cache, *, app_factory=AppLoginSession.from_credentials
                 raise MobileRightsError('共享 APP 身份暂未恢复，请完成当前验证或重新登录后重试。',
                     'APP_LOGIN_REQUIRED' if required else 'APP_IDENTITY_BUSY',401 if required else 409,authentication=required) from error
         try:
-            value = response_json(client.post(SCOPE+'/login/leadeonLoginByToken', data={'token':body['token']},
+            value = response_json(client.post(SCOPE+'/login/leadeonLoginByToken', data={'token':token},
                 timeout=(10,25),allow_redirects=False))
         except RequestException as error:
             raise MobileRightsError('连接移动权益免登服务失败，请稍后重试。','WAP_NETWORK') from error

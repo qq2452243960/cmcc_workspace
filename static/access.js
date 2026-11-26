@@ -5,8 +5,14 @@
   const settings=form.dataset.view==='settings', submit=$('access-submit');
   let configured=false, local=false, busy=false, deadline=0, timer;
   function destination(){
-    const target=new URL(new URLSearchParams(location.search).get('next')||'/',location.origin);
-    return target.origin===location.origin&&target.pathname!=='/access'?target.pathname+target.search+target.hash:'/';
+    const raw=new URLSearchParams(location.search).get('next')||'/';
+    if(!raw.startsWith('/')||raw.startsWith('//')||raw.startsWith('/\\'))return '/';
+    try{
+      const target=new URL(raw,location.origin);
+      return target.origin===location.origin&&target.pathname!=='/access'&&!target.pathname.startsWith('//')?target.pathname+target.search+target.hash:'/';
+    }catch{
+      return '/';
+    }
   }
   function feedback(message,error=true){const node=$('access-feedback');node.textContent=message;node.hidden=!message;node.classList.toggle('success',!error);}
   function countdown(seconds=0){

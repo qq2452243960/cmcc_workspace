@@ -63,6 +63,9 @@ class StarDaySessionCache:
             saved = self.entries[login_id]
             if saved and saved['phone'] == phone and saved['expires_at'] > self.now():
                 return saved
+            previous = self.clients.pop(login_id, None)
+            if previous is not None:
+                previous[1].close()
             return None
 
     def save(self, login_id, phone, client, *, source='app', created_at=None):
@@ -111,22 +114,19 @@ class StarDaySessionCache:
 def star_day_session(credentials_provider, *, session_factory=None, cache=None, force=False, allow_login=True):
     """Yield a campaign session and the exact shared APP credential snapshot."""
     snapshot = credentials_provider()
-    cookie = snapshot.get('cookie', '') if isinstance(snapshot, dict) else ''
-    uid_match = re.search(r'(?:^|;)\s*UID=([^;]+)', cookie, re.I)
-    if (not uid_match or not re.search(r'(?:^|;)\s*JSESSIONID=', cookie, re.I)
-            or not re.fullmatch(r'1[3-9]\d{9}', str(snapshot.get('phone', '')))):
+    phone = str(snapshot.get('phone', '')) if isinstance(snapshot, dict) else ''
+    if not isinstance(snapshot, dict) or not re.fullmatch(r'1[3-9]\d{9}', phone):
         raise StarDayAuthError('共享 APP 登录不可用，请重新登录账号', 'APP_LOGIN_REQUIRED', 401)
-    uid = uid_match.group(1)
-    login_id = snapshot.get('id') or snapshot['phone']
+    login_id = snapshot.get('id') or phone
 
-    def current():
+    def current(*, check_cookie=True):
         latest = credentials_provider()
-        if (latest is None or latest.get('cookie') != snapshot['cookie']
-                or latest.get('phone') != snapshot['phone']):
+        if (latest is None or latest.get('phone') != phone
+                or check_cookie and latest.get('cookie') != snapshot.get('cookie')):
             raise StarDayAuthError('共享账号登录已变更，请使用最新登录态重试', 'APP_CREDENTIALS_CHANGED', 409)
 
     with cache.account_lock(login_id) if cache is not None else nullcontext():
-        saved = cache.load(login_id, snapshot['phone']) if cache is not None and not force else None
+        saved = cache.load(login_id, phone) if cache is not None and not force else None
         retained = cache.clients.get(login_id) if cache is not None else None
         client = retained[1] if saved is not None and retained and retained[0] is saved else None
         # curl's browser defaults describe a desktop document navigation;
@@ -143,12 +143,17 @@ def star_day_session(credentials_provider, *, session_factory=None, cache=None, 
         if saved:
             client.headers.update(saved.get('headers', {}))
         try:
-            current()
             if saved:
+                current(check_cookie=False)
                 yield client, snapshot
                 return
-            if snapshot.get('status', 'active') != 'active':
+            cookie = snapshot.get('cookie', '')
+            uid_match = re.search(r'(?:^|;)\s*UID=([^;]+)', cookie, re.I)
+            if (not uid_match or not re.search(r'(?:^|;)\s*JSESSIONID=', cookie, re.I)
+                    or snapshot.get('status', 'active') != 'active'):
                 raise StarDayAuthError('共享 APP 登录不可用，请重新登录账号', 'APP_LOGIN_REQUIRED', 401)
+            uid = uid_match.group(1)
+            current()
             if not allow_login:
                 raise StarDayAuthError('等待每日凭据准备时间，或打开星动日页面后获取活动凭据。', 'CAMPAIGN_LOGIN_PENDING', 409)
             flow = AppLoginSession.from_credentials(snapshot)

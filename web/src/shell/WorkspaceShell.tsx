@@ -51,7 +51,7 @@ import {
   buildAccountManagerUrl,
   ensureAccountsBroadcast,
   subscribeWindowEvents,
-} from './events';
+} from '../core/events';
 import { useRefreshQueue } from './hooks/useRefreshQueue';
 import { useVisibilityPoll } from './hooks/useVisibilityPoll';
 import { NavigationMenu } from './NavigationMenu';
@@ -134,6 +134,7 @@ const SIDEBAR_DARK_THEME: ThemeConfig = {
 
 export interface PersistentWorkspaceShellProps {
   currentPath: string;
+  currentLocationKey?: string;
   currentWorkspace: string;
   currentFeature: string;
   defaultTitle: string;
@@ -144,6 +145,7 @@ export interface PersistentWorkspaceShellProps {
 
 export function PersistentWorkspaceShell({
   currentPath,
+  currentLocationKey,
   currentWorkspace,
   currentFeature,
   defaultTitle,
@@ -208,6 +210,7 @@ export function PersistentWorkspaceShell({
         title={headerMeta.title}
         parentTitle={headerMeta.parentTitle}
         currentPath={currentPath}
+        currentLocationKey={currentLocationKey}
         currentWorkspace={currentWorkspace}
         currentFeature={currentFeature}
         onIssuesChange={handleIssuesChange}
@@ -221,6 +224,7 @@ export function PersistentWorkspaceShell({
 
 interface WorkspaceShellFrameProps extends WorkspaceShellProps {
   currentPath: string;
+  currentLocationKey?: string;
   currentWorkspace: string;
   currentFeature: string;
 }
@@ -229,12 +233,14 @@ function WorkspaceShellFrame({
   title,
   parentTitle,
   currentPath,
+  currentLocationKey,
   currentWorkspace,
   currentFeature,
   children,
   onIssuesChange,
   onFeaturesChange,
 }: WorkspaceShellFrameProps) {
+  void currentLocationKey;
   const { message } = App.useApp();
   const { preference: themePreference } = useThemeContext();
   const screens = useBreakpoint();
@@ -305,6 +311,11 @@ function WorkspaceShellFrame({
       setIssues(data);
       writeCachedIssues(data);
       onIssuesRef.current?.(data);
+      if (data.member_benefit_counts) {
+        window.dispatchEvent(
+          new CustomEvent('member-benefit-counts-updated', { detail: data.member_benefit_counts }),
+        );
+      }
     } catch {
       // Retain last confirmed issue counts.
     }

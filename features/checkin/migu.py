@@ -99,13 +99,18 @@ class CheckinMigu:
         return result
 
     def _attach_identity(self, client, identity, snapshot):
-        if identity.get('resultCode') != 'LOGIN_SUCCESS':
+        if not isinstance(identity, dict) or identity.get('resultCode') != 'LOGIN_SUCCESS':
             raise CheckinError('咪咕登录未成功，未提交任务完成记录。', 'MIGU_LOGIN_REQUIRED', 401)
-        user = identity['userInfo']
-        if decode_mobile(user['mobile']) != snapshot['phone']:
+        user = identity.get('userInfo')
+        if not isinstance(user, dict) or not user.get('mobile') or not user.get('userId') or not user.get('userToken') or not identity.get('sign'):
+            raise CheckinError('咪咕登录响应格式异常。', 'UPSTREAM_FORMAT')
+        if decode_mobile(str(user['mobile'])) != snapshot['phone']:
             raise CheckinError('咪咕活动账号与所选号码不一致。', 'ACCOUNT_MISMATCH', 409)
         # resetMGU checks expiredOn against Date.now(); this is an official ms expiry.
-        expiry = int(user['expiredOn']) / 1000
+        try:
+            expiry = int(user['expiredOn']) / 1000
+        except (KeyError, TypeError, ValueError) as error:
+            raise CheckinError('咪咕登录有效期格式异常。', 'UPSTREAM_FORMAT') from error
         if expiry <= time.time():
             raise CheckinError('官方返回的咪咕会话已到期。', 'MIGU_LOGIN_REQUIRED', 401)
         client.headers.update({'userId': user['userId'], 'userToken': user['userToken'],
@@ -113,8 +118,8 @@ class CheckinMigu:
             'userInfo': json.dumps(user, ensure_ascii=False, separators=(',', ':'))})
         cookie = {'userId': user['userId'], 'userToken': user['userToken'], 'clientId': CLIENT_ID,
                   'mobile': user['mobile'], 'sign': identity['sign'],
-                  'userInfo': client.headers['userInfo'], 'clientProvinceCode': user['areaId'],
-                  'clientCityId': user['cityId'], 'carrierCode': user['carrierCode']}
+                  'userInfo': client.headers['userInfo'], 'clientProvinceCode': user.get('areaId'),
+                  'clientCityId': user.get('cityId'), 'carrierCode': user.get('carrierCode')}
         client.cookies.jar.set_cookie(Cookie(0, 'userInfo', quote(json.dumps(cookie, separators=(',', ':')), safe=''),
             None, False, '.miguvideo.com', True, True, '/', True, True, int(expiry), False, None, None, {}))
         return {'phone': snapshot['phone'], 'user_id': user['userId'], 'expires_at': expiry}
@@ -131,19 +136,30 @@ class CheckinMigu:
                 latest = self.credentials()
                 if latest['phone'] != snapshot['phone']:
                     raise CheckinError('账号已变更，请重新查询。', 'ACCOUNT_MISMATCH', 409)
+                value = None
                 for attempt in range(2):
-                    response = parent_session.get('https://wx.10086.cn/qwhdhub/user/getYDRZToken',
-                        params={'targetSourceId': '012012'},
-                        headers={'login-check': '1', 'x-requested-with': 'XMLHttpRequest'},
-                        timeout=(8, 20), allow_redirects=False)
+                    try:
+                        response = parent_session.get('https://wx.10086.cn/qwhdhub/user/getYDRZToken',
+                            params={'targetSourceId': '012012'},
+                            headers={'login-check': '1', 'x-requested-with': 'XMLHttpRequest'},
+                            timeout=(8, 20), allow_redirects=False)
+                    except requests.RequestsError as error:
+                        raise CheckinError('咪咕换票连接中断，请稍后重试。', 'UPSTREAM_NETWORK') from error
                     if response.status_code != 200:
                         raise CheckinError('咪咕登录换票未完成。', 'MIGU_LOGIN_REQUIRED', 401)
-                    value = response.json()
+                    try:
+                        value = response.json()
+                    except ValueError as error:
+                        raise CheckinError('咪咕换票响应格式异常。', 'UPSTREAM_FORMAT') from error
+                    if not isinstance(value, dict):
+                        raise CheckinError('咪咕换票响应格式异常。', 'UPSTREAM_FORMAT')
                     if value.get('code') != 'GOTO_LOGIN':
                         break
                     if attempt or parent.credential_cache is None or not parent.credential_cache.recover(parent_session):
                         raise CheckinError('签到活动会话需要恢复，请重新查询。', 'ACTIVITY_LOGIN_REQUIRED', 401)
-                ticket = _data(value, stage='咪咕换票')
+                ticket = _data(value or {}, stage='咪咕换票')
+                if not isinstance(ticket, str) or not ticket:
+                    raise CheckinError('咪咕换票未返回有效令牌。', 'UPSTREAM_FORMAT')
                 storage = self.cache.storage
                 key = 'checkin-migu-device:' + self.cache.account(snapshot)
                 device = storage.load_activity_data(key) if storage else None
@@ -151,16 +167,23 @@ class CheckinMigu:
                     device = {'device_id': str(uuid.uuid4())}
                     if storage:
                         storage.save_activity_data(key, device)
-                response = client.post(API + '/userCenterLogin/login/migutokenforencrypt',
-                    params={'sign': 'abcde', 'signType': 'AES', 'clientId': CLIENT_ID},
-                    json={'miguToken': 'ANDT' + ticket, 'deviceId': device['device_id'],
-                          'timestamp': int(time.time() * 1000), 'loginType': 'SSO_AUTO'},
-                    headers={'sourceId': '203021', 'appType': '2', 'version': '2.0',
-                             'Content-Type': 'application/json;charset=UTF-8'},
-                    timeout=(8, 20), allow_redirects=False)
+                try:
+                    response = client.post(API + '/userCenterLogin/login/migutokenforencrypt',
+                        params={'sign': 'abcde', 'signType': 'AES', 'clientId': CLIENT_ID},
+                        json={'miguToken': 'ANDT' + ticket, 'deviceId': device['device_id'],
+                              'timestamp': int(time.time() * 1000), 'loginType': 'SSO_AUTO'},
+                        headers={'sourceId': '203021', 'appType': '2', 'version': '2.0',
+                                 'Content-Type': 'application/json;charset=UTF-8'},
+                        timeout=(8, 20), allow_redirects=False)
+                except requests.RequestsError as error:
+                    raise CheckinError('咪咕登录服务连接失败，请稍后重试。', 'UPSTREAM_NETWORK') from error
                 if response.status_code != 200:
                     raise CheckinError('咪咕登录服务暂不可用。', 'MIGU_LOGIN_REQUIRED', 401)
-                return self._attach_identity(client, response.json(), snapshot)
+                try:
+                    identity = response.json()
+                except ValueError as error:
+                    raise CheckinError('咪咕登录响应格式异常。', 'UPSTREAM_FORMAT') from error
+                return self._attach_identity(client, identity, snapshot)
             self.cache.connect(SCOPE, snapshot, client, initialize, headers=AUTH_HEADERS, expiry_cookies=('userInfo',))
             if client._credential_data['phone'] != snapshot['phone']:
                 raise CheckinError('咪咕活动账号与所选号码不一致。', 'ACCOUNT_MISMATCH', 409)
@@ -169,11 +192,17 @@ class CheckinMigu:
     def complete(self, task, info, parent, parent_session, *, before_submit):
         with self._session(parent, parent_session) as client:
             result = self._call(client, 'GET', '/gateway/user/videox/v1/user-info/')
-            user = result['body']['data']
+            body = result.get('body') if isinstance(result, dict) else None
+            user = body.get('data') if isinstance(body, dict) else None
+            if not isinstance(user, dict) or 'userId' not in user:
+                raise CheckinError('咪咕账号信息格式异常，未提交任务。', 'UPSTREAM_FORMAT')
             if str(user['userId']) != client._credential_data['user_id']:
                 raise CheckinError('咪咕查询账号不一致，未提交任务。', 'ACCOUNT_MISMATCH', 409)
-            with requests.Session(impersonate='chrome', headers={'User-Agent': APP_UA}) as page_client:
-                page = page_client.get(ENTRY, timeout=(8, 20), allow_redirects=False)
+            try:
+                with requests.Session(impersonate='chrome', headers={'User-Agent': APP_UA}) as page_client:
+                    page = page_client.get(ENTRY, timeout=(8, 20), allow_redirects=False)
+            except requests.RequestsError as error:
+                raise CheckinError('咪咕活动页面连接失败，未提交任务。', 'UPSTREAM_NETWORK') from error
             if page.status_code != 200:
                 raise CheckinError('咪咕活动页面访问失败，未提交任务。', 'TASK_PAGE_FAILED')
             before_submit()

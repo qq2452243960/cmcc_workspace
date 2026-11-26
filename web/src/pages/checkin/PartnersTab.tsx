@@ -92,8 +92,12 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
     }
   }, []);
 
+  const mountedRef = useRef(true);
+  const loadGenRef = useRef(0);
+
   const loadPartners = useCallback(async () => {
     const targetId = accountIdRef.current;
+    const gen = ++loadGenRef.current;
     if (!targetId) {
       setModel(null);
       setFeedback({ type: 'error', text: '请先选择共享账号。' });
@@ -101,10 +105,10 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
     }
     try {
       const data = await fetchPartnerLogins(targetId);
-      if (accountIdRef.current !== targetId) return;
+      if (!mountedRef.current || loadGenRef.current !== gen || accountIdRef.current !== targetId) return;
       setModel(data);
     } catch (error) {
-      if (accountIdRef.current === targetId) {
+      if (mountedRef.current && loadGenRef.current === gen && accountIdRef.current === targetId) {
         setFeedback({
           type: 'error',
           text: error instanceof Error ? error.message : '合作方登录态读取失败。',
@@ -114,6 +118,8 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
+    loadGenRef.current += 1;
     void stopQr();
     setModel(null);
     setImportText('');
@@ -122,6 +128,8 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
       void loadPartners();
     }
     return () => {
+      mountedRef.current = false;
+      loadGenRef.current += 1;
       void stopQr();
     };
   }, [active, accountId, loadPartners, stopQr]);
@@ -157,10 +165,10 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
 
   const pollQrLoop = useCallback(
     async (expected: PartnerQrStartResponse) => {
-      if (flowRef.current?.flow_id !== expected.flow_id) return;
+      if (!mountedRef.current || flowRef.current?.flow_id !== expected.flow_id) return;
       try {
         const res = await pollPartnerQr(expected.flow_id);
-        if (flowRef.current?.flow_id !== expected.flow_id || res.login_id !== accountIdRef.current) {
+        if (!mountedRef.current || flowRef.current?.flow_id !== expected.flow_id || res.login_id !== accountIdRef.current) {
           return;
         }
         setQrStatus(res.message || '等待官方确认…');

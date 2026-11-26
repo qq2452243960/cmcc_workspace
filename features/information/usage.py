@@ -18,12 +18,12 @@ from flask import jsonify, request
 from workspace.accounts.login import AppLoginError, AppLoginSession
 from workspace.http_transport import requests
 from recharge.cmcc import SHANGHAI
+from ._gateway import AUTH_CODES, call_native_gateway, mask_phone_text as _text
 
 REMAIN_PATH = '/biz-orange/BH/newPlanRemainQry/getNewPlanRemainQry'
 PLAN_PATH = '/biz-orange/BN/userPlanQry/getUserPlanQryNew'
 COUNTRY_PATH = '/biz-orange/BH/countryFlowQuery/getFlowInfoQry'
 SHARE_PATH = '/biz-orange/BH/userShareInfoQry/getUserShareInfo'
-AUTH_CODES = {'400007', '400009', '410000', '420000'}
 UNITS = {'01': '分钟', '02': '条', '03': 'MB', '04': 'GB', '05': '次', '06': '天', '1': 'MB'}
 FLOW_SCOPES = {'0': '国内通用流量', '1': '定向流量', '2': '国内其他流量', '3': 'WLAN流量'}
 VOICE_SCOPES = {'0': '国内通用通话', '1': '国内其他通话', '2': '国际及港澳台通话'}
@@ -33,10 +33,6 @@ class UsageError(Exception):
     def __init__(self, message, code='USAGE_ERROR', status=502):
         super().__init__(message)
         self.code, self.status = code, status
-
-
-def _text(value):
-    return re.sub(r'(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)', r'\1****\2', str(value if value is not None else ''))
 
 
 def _number(value):
@@ -361,27 +357,10 @@ class UsageQueries:
 
     @staticmethod
     def _call(flow, path, payload):
-        try:
-            _, value, _ = flow.call(path, payload)
-        except AppLoginError as error:
-            raise UsageError('连接官方余量服务失败，请稍后手动刷新。', 'USAGE_NETWORK') from error
-        code = str(value.get('retCode', 'unknown'))
-        if code != '000000':
-            if code in AUTH_CODES:
-                raise UsageError('APP 会话需要恢复，请重新登录对应共享账号。', 'USAGE_LOGIN_REQUIRED', 401)
-            if code in ('-800', '8053') or '频繁' in str(value.get('retDesc', '')):
-                raise UsageError('官方提示请求频繁，请稍后再试；尝试更换服务ip再试。', 'RATE_LIMITED', 429)
-            code = code if re.fullmatch(r'[A-Za-z0-9_-]{1,32}', code) else 'unknown'
-            raise UsageError('官方余量查询未完成（'+code+'）：'+_text(value.get('retDesc') or '请稍后再试。')[:200], code)
-        body = value.get('rspBody')
-        if isinstance(body, str):
-            try:
-                body = json.loads(body)
-            except ValueError as error:
-                raise UsageError('官方余量响应无法解析。', 'USAGE_FORMAT') from error
-        if not isinstance(body, dict):
-            raise UsageError('官方余量响应格式异常。', 'USAGE_FORMAT')
-        return body
+        return call_native_gateway(
+            flow, path, payload, error_cls=UsageError, service_label='余量',
+            prefix='USAGE', text_fn=_text,
+        )
 
     def query(self, login_id):
         with self.lock:

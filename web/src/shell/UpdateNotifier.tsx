@@ -51,8 +51,20 @@ export function UpdateNotifier() {
   const modalOpenRef = useRef(false);
   modalOpenRef.current = modalOpen;
 
+  const mountedRef = useRef(true);
+
+  const scheduleNext = useCallback(
+    (delay: number, runner: () => void) => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+      timerRef.current = window.setTimeout(runner, delay);
+    },
+    [],
+  );
+
   const load = useCallback(async (force = false) => {
-    if (loadingRef.current) return;
+    if (loadingRef.current || !mountedRef.current) return;
     loadingRef.current = true;
     setLoading(true);
     if (timerRef.current !== null) {
@@ -62,29 +74,48 @@ export function UpdateNotifier() {
     let nextChecking = false;
     try {
       const result = await fetchUpdates(force);
+      if (!mountedRef.current) return;
       setStatus(result);
       writeCachedStatus(result);
       setErrorText(result.error);
       setCooldown(result.retry_after);
       nextChecking = result.checking;
     } catch (error) {
-      setErrorText(error instanceof Error ? error.message : '无法读取更新信息');
+      if (mountedRef.current) {
+        setErrorText(error instanceof Error ? error.message : '无法读取更新信息');
+      }
     } finally {
       loadingRef.current = false;
-      setLoading(false);
-      timerRef.current = window.setTimeout(() => {
-        if (!document.hidden || modalOpenRef.current) {
-          void load(false);
-        }
-      }, nextChecking ? 1000 : 60000);
+      if (mountedRef.current) {
+        setLoading(false);
+        const tick = () => {
+          if (!mountedRef.current) return;
+          if (!document.hidden || modalOpenRef.current) {
+            void load(false);
+          } else {
+            scheduleNext(60000, tick);
+          }
+        };
+        scheduleNext(nextChecking ? 1000 : 60000, tick);
+      }
     }
-  }, []);
+  }, [scheduleNext]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void load(false);
+    const onVisible = () => {
+      if (!document.hidden && !loadingRef.current) {
+        void load(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
+      mountedRef.current = false;
+      document.removeEventListener('visibilitychange', onVisible);
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
+        timerRef.current = null;
       }
     };
   }, [load]);

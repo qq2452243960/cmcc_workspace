@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef } from 'react';
 /**
  * Coalesces concurrent refreshes and guarantees notifications arriving mid-flight
  * (e.g. `accounts-changed`) trigger one follow-up refresh instead of being dropped.
+ * High-priority explicit arguments (e.g. non-empty loginId or `true`) are never
+ * overwritten by low-priority background poll arguments (`''`, `false`, `undefined`).
  */
 export function useRefreshQueue<TArg = void>(
   task: (arg: TArg) => Promise<void>,
@@ -26,19 +28,28 @@ export function useRefreshQueue<TArg = void>(
   return useCallback(async (arg: TArg) => {
     if (!mountedRef.current) return;
     if (inFlightRef.current) {
-      queuedRef.current = { hasPending: true, arg };
+      if (!queuedRef.current.hasPending || Boolean(arg)) {
+        queuedRef.current = { hasPending: true, arg };
+      }
       return;
     }
     inFlightRef.current = true;
+    let currentArg = arg;
     try {
-      await taskRef.current(arg);
+      while (mountedRef.current) {
+        try {
+          await taskRef.current(currentArg);
+        } catch {
+          // Swallow task errors here so subsequent queued refreshes are never wedged.
+        }
+        if (!mountedRef.current || !queuedRef.current.hasPending) {
+          break;
+        }
+        currentArg = queuedRef.current.arg as TArg;
+        queuedRef.current = { hasPending: false, arg: undefined };
+      }
     } finally {
       inFlightRef.current = false;
-      if (mountedRef.current && queuedRef.current.hasPending) {
-        const nextArg = queuedRef.current.arg as TArg;
-        queuedRef.current = { hasPending: false, arg: undefined };
-        void taskRef.current(nextArg);
-      }
     }
   }, []);
 }

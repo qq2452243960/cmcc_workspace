@@ -47,7 +47,7 @@ class CheckinScheduler:
         self.clock_calibrator = clock_calibrator
         self.now = now or (lambda: datetime.now(SHANGHAI))
         self.lock, self.quit = RLock(), Event()
-        self.executor = executor or ThreadPoolExecutor(max_workers=32, thread_name_prefix='checkin')
+        self.executor = executor or ThreadPoolExecutor(max_workers=12, thread_name_prefix='checkin')
         self.thread = None
         self.account_locks, self.refreshing, self.checked = {}, set(), {}
         self.refresh_again = set()
@@ -75,9 +75,11 @@ class CheckinScheduler:
                 # Keep its submitted marker and query later; never send again.
                 recovered = deepcopy(self.data)
                 known = {account['id'] for account in self.accounts()}
-                recovered['tasks'] = {key: task for key, task in recovered['tasks'].items() if task['login_id'] in known}
-                recovered['observations'] = {key: value for key, value in recovered['observations'].items() if key in known}
-                recovered['daily'] = {key: value for key, value in recovered['daily'].items() if key.split(':', 1)[0] in known}
+                has_persisted = bool(recovered['tasks'] or recovered['observations'] or recovered['daily'])
+                if not getattr(self.accounts, 'load_error', '') and (known or not has_persisted):
+                    recovered['tasks'] = {key: task for key, task in recovered['tasks'].items() if task['login_id'] in known}
+                    recovered['observations'] = {key: value for key, value in recovered['observations'].items() if key in known}
+                    recovered['daily'] = {key: value for key, value in recovered['daily'].items() if key.split(':', 1)[0] in known}
                 flash_tasks = {task['login_id']: task for task in recovered['tasks'].values() if task['kind'] == 'flash'}
                 for key, record in list(recovered['daily'].items()):
                     login_id, kind, stamp = key.split(':', 2)
@@ -179,6 +181,7 @@ class CheckinScheduler:
                             if key not in ('state', 'message', 'submitted', 'attempt_count', 'attempts')})
         if 'today_state' in result:
             observation.pop('query_message', None)
+            observation.pop('ineligible_date', None)
         now = self.now()
         if 'flash_kind' in result:
             kind, period = result['flash_kind'], result['flash_period']
@@ -400,19 +403,23 @@ class CheckinScheduler:
                                               cancelled=cancelled, target_at=scheduled_at, claimed_periods=claims,
                                               start_monotonic=start_monotonic)
             except (CheckinError, LoginStorageError) as error:
+                error_code = getattr(error, 'code', '')
                 result = {'state': 'login_required' if getattr(error, 'status', None) == 401 else 'failed',
-                    'message': str(error), 'uncertain': getattr(error, 'uncertain', False)}
+                    'message': str(error), 'uncertain': getattr(error, 'uncertain', False), 'code': error_code}
                 if submitted:
                     result['message'] += ('；将继续核对官方状态，未确认的请求不会重复提交' if result['uncertain']
                         else '；恢复登录后或稍后重新核对' if kind == 'signin' else '；本场不会自动重发，请查看官方结果')
-                elif kind == 'flash' and getattr(error, 'code', None) in FLASH_LIMIT_CODES:
+                elif kind == 'flash' and error_code in FLASH_LIMIT_CODES:
                     result.update(state='skipped', message=f'{error}。本场未发送领取请求')
             with self.lock:
                 updated = deepcopy(self.data)
                 task = updated['tasks'][task_id]
+                now_done = self.now()
                 state, message = result['state'], result['message']
-                record = {'time': self.now().isoformat(), 'state': state, 'message': message, 'submitted': submitted,
+                error_code = result.get('code', '')
+                record = {'time': now_done.isoformat(), 'state': state, 'message': message, 'submitted': submitted,
                     'uncertain': result.get('uncertain', submitted and state == 'failed'),
+                    'code': error_code,
                     'credential_revision': updated['daily'][key].get('credential_revision', 0)}
                 if kind == 'flash':
                     record.update(attempt_count=result.get('attempt_count', 0), attempts=result.get('attempts', []),
@@ -422,13 +429,19 @@ class CheckinScheduler:
                 updated['daily'][key] = record
                 task.update(state=state, message=message)
                 if kind == 'signin' and task['enabled'] and state in ('failed', 'login_required', 'interrupted'):
-                    task['next_run_at'] = self._retry_at(task['clock'])
+                    if error_code == 'ACTIVITY_UNAVAILABLE':
+                        end_of_day = now_done.replace(hour=23, minute=59, second=59, microsecond=0)
+                        task['next_run_at'] = self._next(task['clock'], end_of_day)
+                    else:
+                        task['next_run_at'] = self._retry_at(task['clock'])
                 task['history'] = [*task['history'], record][-120:]
                 observation = self._observe(updated, login_id, result)
+                if error_code == 'ACTIVITY_UNAVAILABLE':
+                    observation['ineligible_date'] = now_done.strftime('%Y%m%d')
                 if kind == 'signin':
                     observation.update(last_signin_at=record['time'], signin_message=message)
                 self._commit(updated)
-                self.checked[login_id] = self.now()
+                self.checked[login_id] = now_done
 
     def _shared_flash_start(self, due_time):
         key = due_time.isoformat()
@@ -484,7 +497,10 @@ class CheckinScheduler:
             with self.lock:
                 old = deepcopy(self.data['daily'].get(f'{login_id}:signin:{now:%Y%m%d}'))
                 observed = self.data['observations'].get(login_id, {})
-                if observed.get('date') == now.strftime('%Y%m%d') and observed.get('today_state') == 'signed':
+                today_str = now.strftime('%Y%m%d')
+                if observed.get('date') == today_str and observed.get('today_state') == 'signed':
+                    continue
+                if observed.get('ineligible_date') == today_str or (old and old.get('code') == 'ACTIVITY_UNAVAILABLE'):
                     continue
             recovered = previous.get(login_id) != self.readiness[login_id]
             revision = active[login_id].get('credential_revision', 0)
@@ -561,12 +577,18 @@ class CheckinScheduler:
                         return
                     updated = deepcopy(self.data)
                     self._observe(updated, login_id, result)
+                    today = self.now().strftime('%Y%m%d')
+                    if result.get('date') == today and result.get('today_state') == 'unsigned':
+                        day_record = updated['daily'].get(f'{login_id}:signin:{today}')
+                        if isinstance(day_record, dict) and day_record.get('state') not in ('preparing', 'running'):
+                            day_record['uncertain'] = False
+                            day_record['submitted'] = False
                     for task in updated['tasks'].values():
                         if task['login_id'] != login_id or task['kind'] != 'signin' or not task['enabled']:
                             continue
                         if task['state'] in ('preparing', 'running', 'stopping'):
                             continue
-                        if result.get('date') == self.now().strftime('%Y%m%d') and result.get('today_state') == 'signed':
+                        if result.get('date') == today and result.get('today_state') == 'signed':
                             task.update(state='already_signed', message='今日已签到，已核对官方记录', next_run_at=self._next(task['clock']))
                         elif task['state'] in ('failed', 'login_required', 'interrupted'):
                             task['next_run_at'] = self._retry_at(task['clock'])
@@ -578,6 +600,8 @@ class CheckinScheduler:
                 updated = deepcopy(self.data)
                 observation = updated['observations'].setdefault(login_id, {})
                 observation['query_message'] = str(error)
+                if getattr(error, 'code', None) == 'ACTIVITY_UNAVAILABLE':
+                    observation['ineligible_date'] = self.now().strftime('%Y%m%d')
                 self._commit(updated)
         finally:
             with self.lock:
@@ -623,7 +647,9 @@ class CheckinScheduler:
                 for product in observed.get('products', []):
                     products[product['id']] = product
                 checked = self.checked.get(login_id)
+                ineligible_today = observed.get('ineligible_date') == now.strftime('%Y%m%d')
                 if (account['status'] == 'active' and login_id not in self.refreshing and not self.load_error
+                        and not ineligible_today
                         and (checked is None or (now - checked).total_seconds() >= 300)):
                     self.refreshing.add(login_id)
                     self.executor.submit(self._refresh, login_id, self.account_locks.setdefault(login_id, RLock()))
@@ -669,16 +695,21 @@ class CheckinScheduler:
             self.refreshing.discard(login_id)
             self.refresh_again.discard(login_id)
             self.account_locks.pop(login_id, None)
+        if self.beans is not None:
+            self.beans.forget(login_id)
 
     def start(self):
         if self.thread is not None:
             return
         def loop():
-            self.check_startup()
+            try:
+                self.check_startup()
+            except Exception as error:
+                self.warning = str(error)
             while not self.quit.wait(0.5):
                 try:
                     self.tick()
-                except (LoginStorageError, CheckinTaskError) as error:
+                except Exception as error:
                     self.warning = str(error)
         self.thread = Thread(target=loop, daemon=True, name='checkin-daily')
         self.thread.start()
@@ -690,8 +721,10 @@ class CheckinScheduler:
             if self.load_error:
                 return
             active = {a['id'] for a in self.accounts() if a['status'] == 'active'}
+            today_str = self.now().strftime('%Y%m%d')
             tasks = [deepcopy(t) for t in self.data['tasks'].values() if t['enabled'] and t['kind'] == 'signin'
-                     and t['login_id'] in active and t['state'] not in ('preparing', 'running', 'stopping')]
+                     and t['login_id'] in active and t['state'] not in ('preparing', 'running', 'stopping')
+                     and self.data['observations'].get(t['login_id'], {}).get('ineligible_date') != today_str]
         for task in tasks:
             now = self.now()
             hour, minute = map(int, task['clock'].split(':'))

@@ -11,12 +11,12 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from workspace.http_transport import requests
 
 from workspace.accounts.login import AppLoginError, AppLoginSession
+from workspace.accounts.tokens import APP_TOKEN_PATH, fetch_big_net_token
 from recharge.cmcc import APP_UA
 
 
 ORIGIN = 'https://wap.gz.10086.cn'
 PLATFORM = ORIGIN + '/activityWeb'
-APP_TOKEN_PATH = '/leadeon-abilityopen-biz/BN/obtainToken/getBigNetToken'
 DEFAULT_ENTRY_URL = PLATFORM + '/static/activity/grc/index.html'
 GUIZHOU_PROVINCE_CODES = {'851', '0851'}
 
@@ -57,31 +57,24 @@ def _guizhou_login(client,snapshot,credentials_provider,entry_url):
                 or latest.get('phone') != snapshot['phone']):
             raise MonthlyCouponAuthError('共享账号凭据已变更，请使用最新登录态重试', 'APP_CREDENTIALS_CHANGED', 409)
 
+    if snapshot.get('primary_status') == 'login_required':
+        raise MonthlyCouponAuthError('共享账号需要重新登录，请在账号管理填写验证码。', 'APP_LOGIN_REQUIRED', 401)
     current()
     flow = AppLoginSession.from_credentials(snapshot)
     try:
-        _, response, _ = flow.call(APP_TOKEN_PATH, {
-            'sourceId': '030011', 'url': entry_url, 'cellNum': snapshot['phone'],
-        })
+        code, big_net_token, _ = fetch_big_net_token(flow, source_id='030011', url=entry_url, phone=snapshot['phone'])
     except AppLoginError as error:
         raise MonthlyCouponAuthError('APP 活动认证暂未完成，请校验并重连后重试', 'APP_TOKEN_FAILED') from error
-    if str(response.get('retCode')) != '000000':
-        code = str(response.get('retCode', 'unknown'))
+    if code != '000000':
         safe_code = code if re.fullmatch(r'[A-Za-z0-9_-]{1,32}', code) else 'unknown'
         raise MonthlyCouponAuthError('APP 活动认证未通过（'+safe_code+'），请校验账号登录后再试', 'APP_TOKEN_FAILED')
-    body = response.get('rspBody')
-    if isinstance(body, str):
-        try:
-            body = json.loads(body)
-        except ValueError as error:
-            raise MonthlyCouponAuthError('APP 活动认证响应格式异常', 'APP_TOKEN_FORMAT') from error
-    if not isinstance(body, dict) or not isinstance(body.get('token'), str) or not body['token']:
+    if not big_net_token:
         raise MonthlyCouponAuthError('APP 活动认证缺少令牌', 'APP_TOKEN_FORMAT')
     current()
     ref = referral_params(entry_url)
     try:
         login = client.post(PLATFORM + '/login', json={
-            'type': 4, 'key': body['token'], 'refParamRecord': ref,
+            'type': 4, 'key': big_net_token, 'refParamRecord': ref,
             'mpToken': '', 'assistantUserInfo': '', 'longitude': '', 'latitude': '',
         }, timeout=(10, 25), allow_redirects=False)
     except requests.RequestsError as error:

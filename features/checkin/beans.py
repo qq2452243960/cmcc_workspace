@@ -254,11 +254,49 @@ class CheckinBeans:
         self.cainiao_factory = cainiao_factory
         self.pending = {}
         self.locks, self.lock = {}, RLock()
-        self.data = (storage.load_activity_data('checkin-bean-tasks') if storage else None) or {}
+        self.load_error = ''
+        try:
+            loaded = storage.load_activity_data('checkin-bean-tasks') if storage else None
+        except LoginStorageError as error:
+            self.load_error = str(error)
+            loaded = None
+        self.data = loaded if isinstance(loaded, dict) else {}
+        reset = False
+        for record in self.data.values():
+            if isinstance(record, dict) and record.get('state') == 'running':
+                record.update(state='interrupted', message='上次自动任务中断，等待重新核对')
+                reset = True
+        if reset and storage and not self.load_error:
+            try:
+                storage.save_activity_data('checkin-bean-tasks', self.data)
+            except LoginStorageError as error:
+                self.load_error = str(error)
         self.running = set()
         self.updating_logins = set()
         self.login_maintenance = None
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='checkin-beans')
+
+    def forget(self, login_id):
+        with self.lock:
+            if login_id in self.running:
+                raise CheckinError('该账号正在执行 AI 豆任务，请完成后退出。', 'TASK_BUSY', 409)
+            self.pending.pop(login_id, None)
+            self.updating_logins.discard(login_id)
+            self.locks.pop(login_id, None)
+            if login_id in self.data:
+                updated = deepcopy(self.data)
+                updated.pop(login_id, None)
+                if self.storage and not self.load_error:
+                    self.storage.save_activity_data('checkin-bean-tasks', updated)
+                self.data = updated
+            if self.storage and not self.load_error:
+                if hasattr(self.storage, 'delete_activity_data'):
+                    self.storage.delete_activity_data(f'checkin-ai-beans:{login_id}')
+                else:
+                    self.storage.save_activity_data(f'checkin-ai-beans:{login_id}', {})
+
+    def shutdown(self):
+        self.executor.shutdown(wait=False, cancel_futures=True)
 
     def _account_lock(self, login_id):
         with self.lock:
@@ -402,7 +440,7 @@ class CheckinBeans:
         with self.lock:
             updated = deepcopy(self.data)
             updated.setdefault(login_id, {}).update(values)
-            if self.storage:
+            if self.storage and not self.load_error:
                 self.storage.save_activity_data('checkin-bean-tasks', updated)
             self.data = updated
 
@@ -432,6 +470,8 @@ class CheckinBeans:
 
     def tick(self, *, restored=()):
         if self.login_maintenance:self.login_maintenance()
+        if self.load_error or not self.scheduler.data['automation'].get('signin_enabled', True):
+            return
         now = self.scheduler.now()
         clock = self.scheduler.data['automation']['signin_time']
         hour, minute = map(int, clock.split(':'))
@@ -566,27 +606,44 @@ class CheckinBeans:
                 self._record(login_id, before=initial_balance, balance=initial_balance)
                 tasks = _data(client._post(session, TASK_LIST))['tasks']
                 deferred = {}
+                claimed_ids = []
+                month_stamp, day_stamp = state['server_time'][:7], state['server_time'][:10]
                 for item in tasks:
                     if str(item['awardType']) not in {'1', '2'} or str(item['status']) == '2':
                         continue
+                    task_id = str(item['taskId'])
                     try:
                         if str(item['status']) == '0':
                             if not _task_support(item)[0]:
                                 continue
                             self._record(login_id, message='正在执行 ' + item['taskName'])
-                            current = self._browse(login_id, client, session, snapshot, item, state['server_time'][:7])
+                            current = self._browse(login_id, client, session, snapshot, item, month_stamp)
                             if current == 'claimed':
                                 continue
                         if str(item['status']) not in {'0', '1'}:
                             continue
-                        result = self.run(login_id, kind='claim', item_id=str(item['taskId']))
-                        self._record(login_id, balance=result['balance'])
-                        if result['pending']:
-                            raise CheckinError('领豆结果待官方确认，请刷新核对。', 'RESULT_UNCERTAIN', 409, uncertain=True)
+                        if login_id in self.updating_logins:
+                            raise CheckinError('当前账号正在更新合作方登录，请完成后再提交。','PARTNER_LOGIN_UPDATING',409)
+                        claim_pending = {'kind': 'claim', 'id': task_id, 'month': month_stamp, 'date': day_stamp}
+                        try:
+                            response = client._post(session, AWARD, {'taskId': task_id}, snapshot=snapshot,
+                                                    before_submit=lambda p=claim_pending: self._save(login_id, p))
+                        except CheckinError as error:
+                            if not error.uncertain and self.pending.get(login_id):
+                                self._save(login_id, {})
+                            raise
+                        if response.get('code') != 'SUCCESS':
+                            code = str(response.get('status') or response.get('code') or 'RESULT_UNCERTAIN')
+                            raise CheckinError('官方未确认领豆结果，请刷新查询。', code, 409, uncertain=True)
+                        self._save(login_id, {})
+                        claimed_ids.append(task_id)
+                        if task_id in self.data.get(login_id, {}).get('awaiting_awards', {}):
+                            remaining = {key: value for key, value in self.data[login_id]['awaiting_awards'].items() if key != task_id}
+                            self._record(login_id, awaiting_awards=remaining)
                     except CheckinError as error:
                         if getattr(error,'definitive_rejection',False):
                             pending = self.pending.get(login_id,{})
-                            if pending.get('kind')=='finish' and pending.get('id')==str(item['taskId']):
+                            if pending.get('kind')=='finish' and pending.get('id')==task_id:
                                 self._save(login_id,{})
                         if (error.code not in {'VIDEO_CONTENT_UNAVAILABLE', 'PLAYBACK_UNAVAILABLE', 'VIDEO_LOGIN_REQUIRED',
                                                'CLOUD_AUTH_REQUIRED', 'CLOUD_LOGIN_REQUIRED',
@@ -596,11 +653,16 @@ class CheckinBeans:
                                                'APP_LOGIN_REQUIRED', 'BILLS_LOGIN_REQUIRED', 'USAGE_LOGIN_REQUIRED',
                                                'SERVICES_LOGIN_REQUIRED',
                                                'TASK_CHANGED', 'TASK_PAGE_CHANGED'}
-                                or error.uncertain or self.pending[login_id]):
+                                or error.uncertain or self.pending.get(login_id)):
                             raise
-                        deferred[str(item['taskId'])] = {'code':error.code, 'message':str(error)}
+                        deferred[task_id] = {'code':error.code, 'message':str(error)}
                 self._record(login_id, deferred_tasks=deferred)
                 state = self._state(login_id, client, session)
+                for cid in claimed_ids:
+                    row = next((r for r in state['tasks'] if r['id'] == cid), None)
+                    if row is None or row['state'] != 'claimed':
+                        self._save(login_id, {'kind': 'claim', 'id': cid, 'month': month_stamp, 'date': day_stamp})
+                        raise CheckinError('领豆结果待官方确认，请刷新核对。', 'RESULT_UNCERTAIN', 409, uncertain=True)
                 self._record(login_id, state='partial' if deferred else 'completed',
                              message=f'本次已执行可做任务，{len(deferred)} 项仍待处理' if deferred else '本次可执行任务已核对完成',
                              before=initial_balance, balance=state['balance'], tasks=state['tasks'],

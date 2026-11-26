@@ -24,10 +24,16 @@ class CheckinCainiao(CheckinTaobao):
         target=ENTRY+'?disableNav=YES&__webview_options__=fullScreen%3DYES%26fullscreen%3DYES%26showStateBar%3DYES#/?source=cnMobile&token='+quote(info['cToken'],safe="~()*!.'-")
         with self._session() as client:
             began=time.monotonic()
-            user=self._call(client,PROFILE,{'bizType':'1'})['result']
+            profile = self._call(client,PROFILE,{'bizType':'1'})
+            user = profile.get('result') if isinstance(profile, dict) else None
+            if not isinstance(user, dict):
+                raise CheckinError('菜鸟接口响应格式异常。','UPSTREAM_FORMAT')
             if user.get('accountType') not in {'taobao','cainiao'}:
                 raise CheckinError('菜鸟未确认本人关联身份，未提交任务。','TAOBAO_LOGIN_REQUIRED',401)
-            page=client.get(target,timeout=(10,20),allow_redirects=False)
+            try:
+                page=client.get(target,timeout=(10,20),allow_redirects=False)
+            except Exception as error:
+                raise CheckinError('菜鸟任务页面连接失败，请稍后重试。','UPSTREAM_NETWORK') from error
             if page.status_code!=200:
                 raise CheckinError('菜鸟任务页面未成功返回。','TASK_PAGE_FAILED')
             time.sleep(max(0,float(info['scanTime'])-(time.monotonic()-began)))

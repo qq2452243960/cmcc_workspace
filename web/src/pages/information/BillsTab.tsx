@@ -22,7 +22,7 @@ import type { TableColumnsType } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
 import type { BillLineItem, BillResponse, BillSection } from '../../api/information';
 import type { AccountPublic } from '../../api/types';
-import { openAccountManager } from '../../shell/events';
+import { openAccountManager } from '../../core/events';
 
 const { Text } = Typography;
 

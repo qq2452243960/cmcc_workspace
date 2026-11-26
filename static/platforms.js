@@ -109,6 +109,7 @@
     packageButton.addEventListener('click',()=>{if(!working)packageFile.click();});
     packageFile.addEventListener('change',async()=>{
       const file=packageFile.files[0];packageFile.value='';if(!file||working)return;
+      if(!window.confirm(`确定导入活动包「${file.name}」？活动包包含将在本机执行的 Python 插件代码，请仅导入来自受信任官方渠道的文件。`))return;
       const status=$('platforms-package-feedback');
       status.classList.toggle('error',false);status.textContent='正在校验并导入活动包…';status.hidden=false;
       packageButton.disabled=true;working=true;render(rowsData);

@@ -6,7 +6,7 @@
   const busy = new Set();
   const expandedRewards = new Set();
   let model = {accounts:[],settings:{enabled:true,start_time:'00:00:01',repeat_count:5,interval_seconds:1},campaign:{active:false,ended:false}};
-  let loading = false, pendingQuery = false, loaded = false, saving = false, expiryTimer;
+  let loading = false, pendingQuery = false, pendingRefresh = false, loaded = false, saving = false, expiryTimer;
 
   function node(tag, className = '', text) {
     const element = document.createElement(tag); element.className = className;
@@ -141,7 +141,7 @@
     }
   }
   async function refresh(query = false) {
-    if (loading) { if (query) pendingQuery = true; return; }
+    if (loading) { pendingRefresh = true; if (query) pendingQuery = true; return; }
     loading = true; render();
     try {
       model = await api('/api/daily-gold/status'); loaded = true;
@@ -154,7 +154,11 @@
     } catch (error) { feedback(error.message); }
     finally {
       loading = false; render();
-      if (pendingQuery) { pendingQuery = false; await refresh(true); }
+      if (pendingRefresh || pendingQuery) {
+        const runQuery = pendingQuery;
+        pendingRefresh = false; pendingQuery = false;
+        await refresh(runQuery);
+      }
     }
   }
   async function run(account, kind) {

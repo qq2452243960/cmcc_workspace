@@ -60,10 +60,12 @@ test('WeChat page uses its own endpoints and never starts SMS or phone sync on o
   assert.equal(calls.some(call=>/sms|login$|authorize$/.test(call.url)),false);
 });
 
-test('WeChat SMS login sends once for the selected account and submits the entered code',async()=>{
+test('WeChat SMS login does not auto-send on modal open and sends once when clicked',async()=>{
   const {calls,get}=await fixture({wechat:true});
   await walk(get('web-checkin-accounts'),'短信登录').click();await flush();
   assert.equal(get('web-checkin-login').open,true);
+  assert.equal(calls.some(call=>call.url.endsWith('/sms')),false);
+  get('web-checkin-sms').click();await flush();
   assert.deepEqual(calls.find(call=>call.url.endsWith('/sms')).body,{id:'b'});
   get('web-checkin-code').value='123456';
   await get('web-checkin-login-form').handlers.submit({preventDefault(){}});
@@ -111,6 +113,8 @@ test('explicit SMS login sends once, preserves account binding and enforces the 
   await walk(get('web-checkin-accounts').children[1],'短信登录').click();await flush();
   assert.equal(get('web-checkin-login').open,true);
   assert.equal(get('web-checkin-login-account').textContent,'待渠道登录 · 138****0002');
+  assert.equal(calls.some(call=>call.url==='/api/checkin-web/sms'),false);
+  get('web-checkin-sms').click();await flush();
   assert.deepEqual(calls.find(call=>call.url==='/api/checkin-web/sms').body,{id:'b'});
   assert.equal(get('web-checkin-sms').disabled,true);
   get('web-checkin-sms').click();await flush();

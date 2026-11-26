@@ -274,7 +274,7 @@ class StarDayClient:
             return {**observed, 'today_state':'signed', 'state':'signed', 'uncertain':False,
                     'consecutive_days':observed['consecutive_days']+1, 'message':'签到成功'}
 
-    def claim(self, product_id, phase, *, before_submit, product_name='', recipient=None):
+    def claim(self, product_id, phase, *, before_submit, product_name='', recipient=None, is_random=False):
         """One immediate claim, checking monthly ownership without a stock gate."""
         with self._session() as (client, snapshot):
             observed = self._inspect(client)
@@ -283,7 +283,7 @@ class StarDayClient:
                         'message':'官方确认本月已领取权益，本次没有重复提交。', 'attempt_count':0}
             if not observed['eligible']:
                 return {**observed, 'state':'skipped', 'uncertain':False, 'attempt_count':0}
-            receive_phone, recipient_label, random = '', '', '0'
+            receive_phone, recipient_label, random = '', '', '1' if is_random else '0'
             if recipient is not None:
                 product = next((p for p in self._products(client, (phase,), include_hidden=True) if p['id'] == product_id), None)
                 if product is None or not product['transferable']:
@@ -388,6 +388,8 @@ class StarDayClient:
                                         planned_offsets=[offset/1000 for offset in offsets])
                 if result['state'] == 'success':
                     result.update(month_claimed=True, benefit_name=product_name, benefit_id=product_id, benefit_recipient=recipient_label, benefit_mode='gift' if recipient is not None else 'self')
+                elif any(str(a.get('code', '')) in ('-800', 'UPSTREAM_RATE_LIMITED') for a in result.get('attempts', [])):
+                    result.update(state='rate_limited', code='-800', message=explain_rate_limit(result.get('message', ''), '-800'))
                 return result
             finally:
                 for worker in clients:

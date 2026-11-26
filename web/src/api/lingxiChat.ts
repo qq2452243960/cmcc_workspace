@@ -1,4 +1,4 @@
-import { ApiError, apiRequest } from '../core/http';
+import { ApiError, apiRequest, checkWorkspaceResponseHeaders } from '../core/http';
 
 export interface ChatAccountState {
   has_credentials: boolean;
@@ -44,17 +44,17 @@ export async function streamChatMessage(
     signal,
   });
 
-  if (response.headers.get('X-Workspace-Access')) {
-    const next = encodeURIComponent(window.location.pathname + window.location.search);
-    window.location.replace(`/access?next=${next}`);
-    throw new ApiError('需要验证工作台访问密码。', response.status, 'WORKSPACE_ACCESS_REQUIRED');
-  }
+  checkWorkspaceResponseHeaders(response);
 
   if (!response.ok) {
     let message = '发送失败，请重试。';
     if ((response.headers.get('Content-Type') ?? '').includes('application/json')) {
-      const data = (await response.json()) as { error?: string };
-      if (data.error) message = data.error;
+      try {
+        const data = (await response.json()) as { error?: string };
+        if (data.error) message = data.error;
+      } catch {
+        // Non-JSON error body
+      }
     }
     throw new ApiError(message, response.status);
   }

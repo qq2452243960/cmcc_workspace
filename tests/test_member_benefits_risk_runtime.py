@@ -102,7 +102,7 @@ print('concurrent-runtime-ok')
         self.assertLessEqual(decoded[1], 532)
         self.assertGreaterEqual(result["calls"][0]["bodyLen"], 8000)
         self.assertEqual(result["calls"][0]["responseCode"], "0")
-        self.assertEqual(result["module_url_kind"], "embedded-v8")
+        self.assertEqual(result["module_url_kind"], "python-pure")
         self.assertEqual(result["assets"]["glue_sha256"], WHEEL_GLUE_SHA256)
         self.assertEqual(result["assets"]["wasm_sha256"], WHEEL_WASM_SHA256)
 

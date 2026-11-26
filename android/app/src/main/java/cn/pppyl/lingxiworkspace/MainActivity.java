@@ -73,9 +73,17 @@ public final class MainActivity extends Activity {
             }
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
-                if ("127.0.0.1".equals(uri.getHost())) return false;
-                if ("https".equals(uri.getScheme()) || "http".equals(uri.getScheme())) {
-                    startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                Uri local = Uri.parse(WorkspaceService.url);
+                if ("http".equals(uri.getScheme()) && "127.0.0.1".equals(uri.getHost())
+                        && local.getPort() > 0 && uri.getPort() == local.getPort()) {
+                    return false;
+                }
+                if ("https".equals(uri.getScheme())) {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                    } catch (ActivityNotFoundException ignored) {
+                        Toast.makeText(MainActivity.this, "未找到可打开外部链接的应用", Toast.LENGTH_SHORT).show();
+                    }
                 }
                 return true;
             }

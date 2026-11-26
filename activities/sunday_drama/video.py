@@ -6,7 +6,7 @@ import time
 from urllib.parse import urlsplit, parse_qs
 
 from features.checkin.client import CheckinError
-from features.checkin.video import CheckinVideo
+from features.checkin.video import CheckinVideo, play_media
 from recharge.cmcc import SHANGHAI
 
 AUTHOR_TASK = '关注优质作者'
@@ -14,57 +14,7 @@ AUTHOR_ID = 10  # 官方 gzzz 推荐池中的“中国移动”，不取消或�
 
 
 def play_video(url, seconds, stopped):
-    if os.environ.get('LINGXI_ANDROID') == '1':
-        from java import jclass
-        player = jclass('android.media.MediaPlayer')()
-        try:
-            player.setVolume(0, 0)
-            player.setDataSource(url)
-            player.setLooping(True)
-            player.prepare()
-            player.start()
-            previous = played = 0
-            deadline = time.monotonic() + seconds + 30
-            while played < seconds * 1000 and time.monotonic() < deadline:
-                if stopped():
-                    raise CheckinError('视频任务已停止，未提交完成记录。', 'STOPPED', 409)
-                position = player.getCurrentPosition()
-                played += position - previous if position >= previous else player.getDuration() - previous + position
-                previous = position
-                time.sleep(.2)
-            if played < seconds * 1000:
-                raise CheckinError('视频未实际播放到要求时长。', 'PLAYBACK_INCOMPLETE')
-            return {'played_seconds': played / 1000, 'player': 'MediaPlayer'}
-        finally:
-            player.release()
-    from imageio_ffmpeg import get_ffmpeg_exe
-    started = time.monotonic()
-    process = subprocess.Popen([get_ffmpeg_exe(), '-nostdin', '-v', 'error', '-re',
-        '-stream_loop', '-1', '-i', url, '-t', str(seconds), '-map', '0:v:0', '-an',
-        '-progress', 'pipe:1', '-nostats', '-f', 'null', '-'],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace',
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-    try:
-        while True:
-            if stopped():
-                raise CheckinError('视频任务已停止，未提交完成记录。', 'STOPPED', 409)
-            if time.monotonic() - started > seconds + 30:
-                raise CheckinError('视频播放超时，未提交完成记录。', 'PLAYBACK_INCOMPLETE')
-            try:
-                output, _ = process.communicate(timeout=.5)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        progress = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
-        played = float(progress.get('out_time_us', '0')) / 1_000_000
-        frames = int(progress.get('frame', '0'))
-        if process.returncode or not frames or played < seconds or time.monotonic() - started < seconds:
-            raise CheckinError('视频未实际播放到要求时长，未提交完成记录。', 'PLAYBACK_INCOMPLETE')
-        return {'played_seconds': played, 'frames': frames}
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.communicate()
+    return play_media(url, seconds, loop=True, stopped=stopped)
 
 
 class DramaVideo(CheckinVideo):

@@ -44,7 +44,7 @@ import type {
 } from '../../api/mobileRights';
 import { AccountRail } from '../../components/AccountRail';
 import { ApiError } from '../../core/http';
-import { WORKSPACE_EVENTS, subscribeWindowEvents } from '../../shell/events';
+import { WORKSPACE_EVENTS, subscribeWindowEvents } from '../../core/events';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
 
@@ -112,6 +112,16 @@ export function MobileRightsPage() {
   const pendingYouthRef = useRef(pendingYouthCoupon);
   pendingYouthRef.current = pendingYouthCoupon;
 
+  const pendingRefreshRef = useRef(false);
+
+  const updateBusy = useCallback((updater: (prev: { rights: string; youth: string; points: string }) => { rights: string; youth: string; points: string }) => {
+    setBusy((prev) => {
+      const next = updater(prev);
+      busyRef.current = next;
+      return next;
+    });
+  }, []);
+
   const isWriting = useCallback(
     () =>
       Object.values(busyRef.current).some((val) => ['claim', 'sms', 'track'].includes(val)),
@@ -150,7 +160,8 @@ export function MobileRightsPage() {
         setSelectedYouthCoupon('');
         setYouthCode('');
       }
-      setBusy((prev) => ({ ...prev, [kind]: 'query' }));
+      busyRef.current = { ...busyRef.current, [kind]: 'query' };
+      updateBusy((prev) => ({ ...prev, [kind]: 'query' }));
       const setMsg = kind === 'rights' ? setRightsMsg : kind === 'youth' ? setYouthMsg : setPointsMsg;
       setMsg({ type: 'info', text: '正在查询…' });
 
@@ -202,11 +213,12 @@ export function MobileRightsPage() {
         }
       } finally {
         if (epoch === versionRef.current) {
-          setBusy((prev) => ({ ...prev, [kind]: '' }));
+          busyRef.current = { ...busyRef.current, [kind]: '' };
+          updateBusy((prev) => ({ ...prev, [kind]: '' }));
         }
       }
     },
-    [claimedAmount],
+    [claimedAmount, updateBusy],
   );
 
   const selectAccount = useCallback(
@@ -216,6 +228,7 @@ export function MobileRightsPage() {
       loginIdRef.current = id;
       setLoginId(id);
       versionRef.current += 1;
+      busyRef.current = { rights: '', youth: '', points: '' };
       setBusy({ rights: '', youth: '', points: '' });
       if (changed) {
         setItems([]);
@@ -245,7 +258,11 @@ export function MobileRightsPage() {
   );
 
   const refreshAccounts = useRefreshQueue(async () => {
-    if (isWriting()) return;
+    if (isWriting()) {
+      pendingRefreshRef.current = true;
+      return;
+    }
+    pendingRefreshRef.current = false;
     try {
       const data = await fetchMobileRightsAccounts();
       setAccounts(data.accounts);
@@ -274,6 +291,13 @@ export function MobileRightsPage() {
       void refreshAccounts();
     });
   }, [refreshAccounts]);
+
+  useEffect(() => {
+    if (pendingRefreshRef.current && !Object.values(busy).some((val) => ['claim', 'sms', 'track'].includes(val))) {
+      pendingRefreshRef.current = false;
+      void refreshAccounts();
+    }
+  }, [busy, refreshAccounts]);
 
   const handleClaimRights = async (ids: string[]) => {
     if (busy.rights || !loginId || ids.length === 0) return;

@@ -1,4 +1,4 @@
-import { ApiError, apiRequest } from '../core/http';
+import { ApiError, apiRequest, checkWorkspaceResponseHeaders } from '../core/http';
 import type { NetworkStatus } from './types';
 
 export interface PlatformItem {
@@ -93,11 +93,17 @@ export async function uploadActivityPackage(file: File): Promise<{ message: stri
     headers: { 'Content-Type': 'application/zip' },
     body: file,
   });
+  checkWorkspaceResponseHeaders(response);
   const contentType = response.headers.get('Content-Type') ?? '';
   if (!contentType.includes('application/json')) {
     throw new ApiError(`活动包导入失败（HTTP ${response.status}）。`, response.status);
   }
-  const data = (await response.json()) as { message?: string; error?: string };
+  let data: { message?: string; error?: string };
+  try {
+    data = (await response.json()) as { message?: string; error?: string };
+  } catch {
+    throw new ApiError(`活动包导入响应异常（HTTP ${response.status}）。`, response.status);
+  }
   if (!response.ok) {
     throw new ApiError(data.error || '活动包导入失败。', response.status);
   }

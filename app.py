@@ -58,6 +58,7 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     )
     register_coupon_captcha(app)
     accounts: dict[str, Account] = {}
+    accounts_seen: dict[str, float] = {}
     accounts_lock = RLock()
     chat_states: dict[tuple[str, str], Account] = {}
     management_locks = {}
@@ -123,6 +124,7 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     def app_verification_busy(login_id, *, relogin=False):
         return (app.extensions['services_queries'].cancellations.busy_login(login_id)
                 or app.extensions['net_age'].busy_login(login_id)
+                or app.extensions['member_benefits'].busy_login(login_id)
                 or coupon_uses.busy_login(login_id, discard_previews=relogin))
 
     def refresh_app_credentials(saved, *, force=False, expired_cookie=None):
@@ -229,13 +231,35 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         with accounts_lock:
             return management_locks.setdefault(session['sid'], Lock())
 
+    def _prune_ephemeral_sessions():
+        now_ts = time.monotonic()
+        cutoff = now_ts - 7200
+        idle_sids = [sid for sid, seen in list(accounts_seen.items())
+                     if seen < cutoff and sid in accounts and not accounts[sid].lock.locked()
+                     and not (sid in management_locks and management_locks[sid].locked())]
+        if len(accounts) - len(idle_sids) > 256:
+            remaining = sorted((seen, sid) for sid, seen in accounts_seen.items()
+                               if sid not in idle_sids and sid in accounts
+                               and not accounts[sid].lock.locked()
+                               and not (sid in management_locks and management_locks[sid].locked()))
+            idle_sids.extend(sid for _, sid in remaining[:len(accounts) - len(idle_sids) - 256])
+        for sid in idle_sids:
+            accounts.pop(sid, None)
+            accounts_seen.pop(sid, None)
+            management_locks.pop(sid, None)
+            login_flows.pop(sid, None)
+            for key in [k for k in chat_states if k[0] == sid and not chat_states[k].lock.locked()]:
+                chat_states.pop(key, None)
+
     def account():
         sid = session.get("sid")
         with accounts_lock:
             if sid not in accounts:
+                _prune_ephemeral_sessions()
                 sid = secrets.token_hex(24)
                 session["sid"] = sid
                 accounts[sid] = Account()
+            accounts_seen[sid] = time.monotonic()
             return accounts[sid]
 
     @app.before_request
@@ -245,7 +269,7 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
             if origin and urlsplit(origin).netloc != request.host:
                 return jsonify(error="请求来源不正确。"), 403
             if request.path == PACKAGE_UPLOAD_PATH:
-                if origin and origin != request.host_url.rstrip('/'):
+                if not origin or origin != request.host_url.rstrip('/'):
                     return jsonify(error="请求来源不正确。"), 403
                 return None  # The local package endpoint accepts a bounded ZIP body.
             if request.path.startswith(('/coupon-verification/', '/login-verification/')):
@@ -262,7 +286,7 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self'; "
-            "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
+            "connect-src 'self'; img-src 'self' data: https:; frame-ancestors 'none'"
         )
         if request.path in ('/static/coupon-captcha.html', '/static/login-captcha.html'):
             response.headers['Content-Security-Policy'] = (
@@ -420,8 +444,7 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         saved = unified.get_id(payload.get('login_id', ''))
         if saved is None:
             raise CouponError('请选择账号及卡券。', 'INVALID_SELECTION', 400)
-        with unified.phone_lock(saved.phone):
-            return jsonify(coupon_uses.prepare(saved.id, payload.get('coupon_id', ''), retry=payload.get('retry', False)))
+        return jsonify(coupon_uses.prepare(saved.id, payload.get('coupon_id', ''), retry=payload.get('retry', False)))
 
     @app.post('/api/coupons/use/sms')
     def coupon_use_sms():
@@ -446,8 +469,7 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         saved = unified.get_id(login_id)
         if saved is None:
             raise CouponError('请选择共享账号池中的账号。', 'ACCOUNT_NOT_FOUND', 404)
-        with unified.phone_lock(saved.phone):
-            result = coupon_uses.query(login_id, state=state, page=int(page), sort=sort)
+        result = coupon_uses.query(login_id, state=state, page=int(page), sort=sort)
         coupon_uses.bind_pending(login_id, result['items'])
         result['pending_orders'] = coupon_uses.pending(login_id)
         result['reminder'] = coupon_reminder_summary()['accounts'].get(login_id)
@@ -467,10 +489,9 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         saved = unified.get_id(login_id)
         if saved is None:
             raise CouponError('请选择共享账号池中的账号。', 'ACCOUNT_NOT_FOUND', 404)
-        with unified.phone_lock(saved.phone):
-            result = coupon_uses.payment(login_id, payload.get('order_id', ''),
-                                         refresh=payload.get('refresh', False),
-                                         captcha_token=payload.get('captcha_token', ''))
+        result = coupon_uses.payment(login_id, payload.get('order_id', ''),
+                                     refresh=payload.get('refresh', False),
+                                     captcha_token=payload.get('captcha_token', ''))
         if result.get('state') in ('closed', 'verification_required', 'order_status'):
             if result.get('state') == 'verification_required':
                 app.extensions['coupon_captcha_app_ids'].add(result['challenge']['app_id'])
@@ -494,12 +515,11 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         saved = unified.get_id(login_id)
         if saved is None:
             raise CouponError('请选择共享账号池中的账号。', 'ACCOUNT_NOT_FOUND', 404)
-        with unified.phone_lock(saved.phone):
-            if action == 'status':
-                return jsonify(coupon_uses.order_status(login_id, payload.get('order_id', '')))
-            if action == 'cancel':
-                return jsonify(coupon_uses.cancel_order(login_id, payload.get('order_id', '')))
-            return jsonify(coupon_uses.inspect_locked_coupon(login_id, payload.get('coupon_id', '')))
+        if action == 'status':
+            return jsonify(coupon_uses.order_status(login_id, payload.get('order_id', '')))
+        if action == 'cancel':
+            return jsonify(coupon_uses.cancel_order(login_id, payload.get('order_id', '')))
+        return jsonify(coupon_uses.inspect_locked_coupon(login_id, payload.get('coupon_id', '')))
 
     @app.errorhandler(LoginStorageError)
     def account_database_error(error):
@@ -916,19 +936,49 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         with unified.phone_lock(phone):
             saved=unified.get(phone)
             if saved is not None:
-                app.extensions['mobile_rights'].forget(saved.id)
-                platforms.forget(saved.id)
-                star_scheduler.forget(saved.id)
-                monthly_scheduler.forget(saved.id)
-                checkin_scheduler.forget(saved.id)
-                lingxi_scheduler.cancel_login(saved.id)
-                credential_cache.forget(saved.id)
-                coupon_uses.reminders.forget(saved.id)
-                coupon_uses.recharge_devices.forget(saved.id)
+                login_id = saved.id
+                app.extensions['mobile_rights'].forget(login_id)
+                app.extensions['member_benefits'].forget(login_id)
+                app.extensions['net_age'].forget(login_id)
+                app.extensions['net_age_surprise_scheduler'].forget(login_id)
+                app.extensions['services_queries'].cancellations.forget(login_id)
+                if 'partner_logins' in app.extensions:
+                    app.extensions['partner_logins'].forget(login_id)
+                platforms.forget(login_id)
+                star_scheduler.forget(login_id)
+                monthly_scheduler.forget(login_id)
+                checkin_scheduler.forget(login_id)
+                checkin_beans.forget(login_id)
+                lingxi_scheduler.cancel_login(login_id)
+                coupon_uses.forget(login_id)
+                coupon_uses.reminders.forget(login_id)
+                coupon_uses.recharge_devices.forget(login_id)
+                credential_cache.forget(login_id)
+                with accounts_lock:
+                    lingxi_auth_locks.pop(login_id, None)
             unified.forget(phone)
         for logged in all_chat_accounts():
             if logged.app_phone == phone:
                 logged.clear()
+
+    def logout_busy_error(saved):
+        if app.extensions['mobile_rights'].busy_login(saved.id):
+            return '该账号正在连接权益会话、领取权益或发送活动验证码，请完成后退出。', 'ACCOUNT_BUSY'
+        if app_verification_busy(saved.id):
+            return '该账号正在用券、会员领取、网龄或业务退订验证中，请完成后退出。', 'ACCOUNT_BUSY'
+        if app.extensions['net_age_surprise_scheduler'].busy_login(saved.id):
+            return '该账号正在执行网龄惊喜盲盒任务，请完成后退出。', 'ACCOUNT_BUSY'
+        if platforms.busy_login(saved.id):
+            return '该账号正在执行活动或短信验证，请完成后退出。', 'ACCOUNT_BUSY'
+        if star_scheduler.busy_login(saved.id):
+            return '该账号正在执行星动日任务，请完成后退出。', 'ACCOUNT_BUSY'
+        if monthly_scheduler.busy_login(saved.id):
+            return '该账号正在执行每月话费券，请完成后退出。', 'ACCOUNT_BUSY'
+        if checkin_scheduler.busy_login(saved.id):
+            return '该账号正在签到或领取，请完成后退出。', 'ACCOUNT_BUSY'
+        if any(a.app_phone == saved.phone and a.lock.locked() for a in all_chat_accounts()):
+            return '该账号正在接收回复，请稍后退出。', 'ACCOUNT_BUSY'
+        return None
 
     @app.post('/api/logins/logout')
     def logout_managed_login():
@@ -945,12 +995,9 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
             except ActivityError as exc:
                 return jsonify(error=str(exc)), exc.status
         else:
-            if app_verification_busy(saved.id):
-                return jsonify(error='该账号正在用券或业务退订验证中，请完成后退出。', code='ACCOUNT_BUSY'), 409
-            if platforms.busy_login(saved.id):
-                return jsonify(error='该账号正在执行活动或短信验证，请完成后退出。'), 409
-            if any(a.app_phone == saved.phone and a.lock.locked() for a in all_chat_accounts()):
-                return jsonify(error='该账号正在接收回复，请稍后退出。'), 409
+            busy = logout_busy_error(saved)
+            if busy is not None:
+                return jsonify(error=busy[0], code=busy[1]), 409
             clear_login_states(saved.phone)
         return jsonify(accounts=unified.public())
 
@@ -973,8 +1020,10 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
                     raise
             else:
                 saved = unified.get(current.app_phone)
-                if saved is not None and app_verification_busy(saved.id):
-                    return jsonify(error='该账号正在用券或业务退订验证中，请完成后退出。', code='ACCOUNT_BUSY'), 409
+                if saved is not None:
+                    busy = logout_busy_error(saved)
+                    if busy is not None:
+                        return jsonify(error=busy[0], code=busy[1]), 409
                 clear_login_states(current.app_phone)
         current.clear()
         with accounts_lock:
@@ -1059,6 +1108,8 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
                 raise MonthlyTaskError('该账号正在执行每月话费券，请完成后退出。', 409)
             if saved is not None and checkin_scheduler.busy_login(saved.id):
                 raise CheckinTaskError('该账号正在签到或领取，请完成后退出。', 409)
+            if saved is not None and app.extensions['net_age_surprise_scheduler'].busy_login(saved.id):
+                raise ActivityError('该账号正在执行网龄惊喜盲盒任务，请完成后退出。', 'ACCOUNT_BUSY', 409)
             with accounts_lock:
                 if any(a.app_phone == phone and a.lock.locked() for a in all_chat_accounts()):
                     # The caller's own logout holds no account lock.
@@ -1290,7 +1341,16 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
                 raise CheckinError('APP 及签到活动均需要恢复登录，请在账号管理验证。', 'APP_LOGIN_REQUIRED', 401)
             return snapshot
 
-    def checkin_accounts():
+    class _AccountsView:
+        def __init__(self, provider):
+            self._provider = provider
+        @property
+        def load_error(self):
+            return unified.load_error
+        def __call__(self):
+            return self._provider()
+
+    def _checkin_accounts():
         result = unified.public()
         for item in result:
             if item['status'] == 'login_required':
@@ -1298,6 +1358,8 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
                 if snapshot is not None and credential_cache.load('qwhdmark:1021122301', {**snapshot, 'id': item['id']}) is not None:
                     item.update(status='active', activity_session_valid=True, app_login_required=True)
         return result
+
+    checkin_accounts = _AccountsView(_checkin_accounts)
 
     checkin_scheduler = CheckinScheduler(checkin_credentials, checkin_accounts, storage=database,
         client_factory=lambda provider:CheckinClient(provider,credential_cache=credential_cache))
@@ -1343,14 +1405,30 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     checkin_teams = CheckinTeams(checkin_scheduler)
     checkin_scheduler.team_awards = checkin_teams
     app.extensions['checkin_teams'] = checkin_teams
+    from features.monthly_coupon.auth import PLATFORM as MONTHLY_PLATFORM
+
     def monthly_credentials(login_id):
         with unified.lock:
             saved = unified.get_id(login_id)
-            if saved is None or saved.status == 'login_required':
+            if saved is None:
                 raise MonthlyCouponAuthError('共享账号需要重新登录，请在账号管理填写验证码。', 'APP_LOGIN_REQUIRED', 401)
-            return {**unified.credentials(login_id),'id':login_id}
+            snapshot = {**unified.credentials(login_id), 'id': login_id, 'primary_status': saved.status}
+            if saved.status == 'login_required' and credential_cache.load(MONTHLY_PLATFORM, snapshot) is None:
+                raise MonthlyCouponAuthError('共享账号需要重新登录，请在账号管理填写验证码。', 'APP_LOGIN_REQUIRED', 401)
+            return snapshot
 
-    monthly_scheduler = MonthlyCouponScheduler(monthly_credentials, unified.public,
+    def _monthly_accounts():
+        result = unified.public()
+        for item in result:
+            if item['status'] == 'login_required':
+                snapshot = unified.credentials(item['id'])
+                if snapshot is not None and credential_cache.load(MONTHLY_PLATFORM, {**snapshot, 'id': item['id']}) is not None:
+                    item.update(status='active', activity_session_valid=True, app_login_required=True)
+        return result
+
+    monthly_accounts = _AccountsView(_monthly_accounts)
+
+    monthly_scheduler = MonthlyCouponScheduler(monthly_credentials, monthly_accounts,
         lambda provider,**kwargs:MonthlyCouponClient(provider,credential_cache=credential_cache,**kwargs),storage=database)
     app.extensions['monthly_coupon_scheduler'] = monthly_scheduler
     def star_credentials(login_id):
@@ -1360,7 +1438,7 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
                 raise StarDayError('共享账号需要重新登录，请在账号管理填写验证码。', 'APP_LOGIN_REQUIRED', 401)
             return {**unified.credentials(login_id), 'id':login_id, 'status':saved.status}
 
-    star_scheduler = StarDayScheduler(star_credentials, unified.public, storage=database)
+    star_scheduler = StarDayScheduler(star_credentials, _AccountsView(unified.public), storage=database)
     app.extensions['star_day_scheduler'] = star_scheduler
     def activity_credentials(login_id, *, allow_cached=False):
         with unified.lock:
@@ -1424,20 +1502,63 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     return app
 
 
-prepare_runtime_data()
-app = create_app(enable_recharge=True, database_path=DATA_DIR/'accounts.sqlite3',recharge_data_dir=RECHARGE_DATA_DIR)
+_default_app = None
+
+
+def get_app():
+    global _default_app
+    if _default_app is None:
+        prepare_runtime_data()
+        _default_app = create_app(
+            enable_recharge=True,
+            database_path=DATA_DIR / 'accounts.sqlite3',
+            recharge_data_dir=RECHARGE_DATA_DIR,
+        )
+    return _default_app
+
+
+def __getattr__(name):
+    if name == 'app':
+        return get_app()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
 
 if __name__ == "__main__":
-    app.extensions['update_checker'].start()
-    app.extensions['session_maintenance'].start()
-    app.extensions['lingxi_scheduler'].start()
-    app.extensions['checkin_scheduler'].start()
-    app.extensions['monthly_coupon_scheduler'].start()
-    app.extensions['star_day_scheduler'].start()
-    app.extensions['net_age_surprise_scheduler'].start()
-    app.extensions['platform_manager'].start()
-    app.extensions['recharge_app'].extensions['scheduler'].start()
+    import signal
     from workspace.network_access import create_http_server
-    server = create_http_server(app)
+
+    application = get_app()
+    server = create_http_server(application)
+
+    def _shutdown_signal(*_):
+        server.close()
+
+    for _sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(_sig, _shutdown_signal)
+        except (ValueError, OSError):
+            pass
+
+    application.extensions['update_checker'].start()
+    application.extensions['session_maintenance'].start()
+    application.extensions['lingxi_scheduler'].start()
+    application.extensions['checkin_scheduler'].start()
+    application.extensions['monthly_coupon_scheduler'].start()
+    application.extensions['star_day_scheduler'].start()
+    application.extensions['net_age_surprise_scheduler'].start()
+    application.extensions['platform_manager'].start()
+    application.extensions['recharge_app'].extensions['scheduler'].start()
     print(f'本地工具台已启动：IPv4 http://127.0.0.1:{server.effective_port}/ · IPv6 http://[::1]:{server.effective_port}/', flush=True)
-    server.run()
+    try:
+        server.run()
+    finally:
+        application.extensions['update_checker'].shutdown()
+        application.extensions['session_maintenance'].stop()
+        application.extensions['lingxi_scheduler'].shutdown()
+        application.extensions['checkin_scheduler'].shutdown()
+        application.extensions['monthly_coupon_scheduler'].shutdown()
+        application.extensions['star_day_scheduler'].shutdown()
+        application.extensions['net_age_surprise_scheduler'].shutdown()
+        application.extensions['platform_manager'].shutdown()
+        application.extensions['recharge_app'].extensions['scheduler'].stop()
+        server.close()

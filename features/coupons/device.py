@@ -6,6 +6,7 @@ Only successful c1 response data becomes ``stc-rrt-token``. Browser-only
 fingerprint collection is deliberately an explicit provider boundary.
 """
 import base64
+from concurrent.futures import Future
 from decimal import Decimal
 import json
 import math
@@ -107,6 +108,7 @@ class CouponDevice:
         self.fingerprint_provider = fingerprint_provider
         self.clock = clock
         self.lock = lock or RLock()
+        self._inflight = None
         self.lid = state['lid'] if state else ''
         self.lid_type = state['lid_type'] if state else '0'
         self.token = state.get('token', '') if state else ''
@@ -160,14 +162,25 @@ class CouponDevice:
             if self.token:
                 self.client.cookies.set(TOKEN_COOKIE, self.token, domain=DOMAIN, path='/i', secure=True)
                 return self.token
-            if not self.lid:
-                # This is the SDK's documented local ID construction, not a
-                # fallback token: milliseconds + 32 uniform alphabet characters.
-                self.lid = str(int(self.clock()*1000)) + ''.join(secrets.choice(LOCAL_ID_ALPHABET) for _ in range(32))
-            lid_type = self.lid_type
-            self.client.cookies.set(LID_COOKIE, quote(self.lid, safe="~()*!.'-"), domain=DOMAIN, path='/', secure=False)
-            self.lid_type = 1
-            result = self._request({'lid': self.lid, 'lidType': lid_type, 'cache': True,
+            if self._inflight is not None:
+                pending = self._inflight
+            else:
+                pending = Future()
+                self._inflight = pending
+                if not self.lid:
+                    # This is the SDK's documented local ID construction, not a
+                    # fallback token: milliseconds + 32 uniform alphabet characters.
+                    self.lid = str(int(self.clock()*1000)) + ''.join(secrets.choice(LOCAL_ID_ALPHABET) for _ in range(32))
+                lid = self.lid
+                lid_type = self.lid_type
+                self.client.cookies.set(LID_COOKIE, quote(lid, safe="~()*!.'-"), domain=DOMAIN, path='/', secure=False)
+                self.lid_type = 1
+                pending = None
+        if pending is not None:
+            return pending.result()
+        future = self._inflight
+        try:
+            result = self._request({'lid': lid, 'lidType': lid_type, 'cache': True,
                                     'appKey': quote(APP_ID, safe="~()*!.'-")})
             if result['status'] == -3:
                 raise CouponDeviceError('官方用券设备认证失败，请稍后主动重试。', status=-3)
@@ -178,20 +191,32 @@ class CouponDevice:
                 if result['status'] == -4:
                     if not _cookie_value(result.get('data')):
                         raise CouponDeviceError('官方返回的设备标识无效。', status=-4)
-                    self.lid = result['data']
-                    self.client.cookies.set(LID_COOKIE, quote(self.lid, safe="~()*!.'-"), domain=DOMAIN, path='/', secure=False)
+                    lid = result['data']
+                    with self.lock:
+                        self.lid = lid
+                        self.client.cookies.set(LID_COOKIE, quote(lid, safe="~()*!.'-"), domain=DOMAIN, path='/', secure=False)
                 if self.fingerprint_provider is None:
                     raise CouponDeviceError('官方需要设备环境校验；Python 环境采集尚未接入，已保留短信和用券会话。',
                                             'FINGERPRINT_REQUIRED', status=result['status'])
                 fingerprint = self.fingerprint_provider()
                 if not isinstance(fingerprint, dict) or not fingerprint or {'lid', 'lidType', 'cache', 'appKey', 'appId'} & fingerprint.keys():
                     raise ValueError('设备环境采集必须返回实际 SDK 字段，不能覆盖账号认证参数。')
-                result = self._request({'lid': self.lid, 'lidType': 1, 'cache': True,
+                result = self._request({'lid': lid, 'lidType': 1, 'cache': True,
                                         **fingerprint, 'appKey': quote(APP_ID, safe="~()*!.'-")})
                 if result['status'] != 2:
                     raise CouponDeviceError('官方用券设备环境校验未通过，请稍后主动重试。', status=result['status'])
             if not _cookie_value(result.get('data')):
                 raise CouponDeviceError('官方未返回有效的用券设备凭据。', status=result['status'])
-            self.token = result['data']
-            self.client.cookies.set(TOKEN_COOKIE, self.token, domain=DOMAIN, path='/i', secure=True)
-            return self.token
+            token = result['data']
+            with self.lock:
+                self.token = token
+                self.client.cookies.set(TOKEN_COOKIE, token, domain=DOMAIN, path='/i', secure=True)
+            future.set_result(token)
+            return token
+        except BaseException as error:
+            future.set_exception(error)
+            raise
+        finally:
+            with self.lock:
+                if self._inflight is future:
+                    self._inflight = None

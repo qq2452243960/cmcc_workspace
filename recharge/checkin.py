@@ -103,6 +103,9 @@ class ContinuousCheckin:
         with self.lock:
             self.data['records'].pop(login_id,None);self._save()
 
+    def shutdown(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
     def snapshots(self):
         known={a['id'] for a in self.accounts()}
         with self.lock:

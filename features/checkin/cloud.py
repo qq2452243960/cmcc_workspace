@@ -22,6 +22,7 @@ except ImportError:
 
 from recharge.cmcc import APP_UA, SHANGHAI
 from workspace.accounts.login import AppLoginSession, AppLoginError
+from workspace.accounts.tokens import APP_AUTH_FAILURE_CODES, APP_TOKEN_PATH as APP_TOKEN, fetch_big_net_token
 from workspace.http_transport import requests
 from .client import CheckinError
 
@@ -29,7 +30,6 @@ from .client import CheckinError
 ORIGIN = 'https://capp.139.com'
 API = ORIGIN + '/cloud-trial/'
 SCOPE = 'checkin:cloudtrial'
-APP_TOKEN = '/leadeon-abilityopen-biz/BN/obtainToken/getBigNetToken'
 PUBLIC_KEY = b'KHEsnN7Q'
 CLOUD_TASKS = {
     '赢10元红包等好礼': ('10', '3', '14086'),
@@ -112,13 +112,11 @@ class CheckinCloud:
                 if latest['phone'] != snapshot['phone']:
                     raise CheckinError('账号已变更，请重新查询。', 'ACCOUNT_MISMATCH', 409)
                 try:
-                    _, result, _ = AppLoginSession.from_credentials(latest).call(APP_TOKEN, {
-                        'sourceId': '001304', 'url': entry, 'cellNum': snapshot['phone']})
+                    code, token, _ = fetch_big_net_token(AppLoginSession.from_credentials(latest),
+                        source_id='001304', url=entry, phone=snapshot['phone'])
                 except AppLoginError as error:
                     raise CheckinError('云盘任务换票失败，请重新查询。', 'CLOUD_LOGIN_REQUIRED', 401) from error
-                code = str(result.get('retCode'))
-                if (code in {'410000', '400007', '400009', '420000'}
-                        and self.recover is not None and not identity_recovered):
+                if code in APP_AUTH_FAILURE_CODES and self.recover is not None and not identity_recovered:
                     identity_recovered = True
                     try:
                         self.recover(latest)
@@ -126,13 +124,10 @@ class CheckinCloud:
                         raise CheckinError('该号码的 APP 身份未能恢复，请在账号管理重新登录。',
                                            'CLOUD_LOGIN_REQUIRED', 401) from error
                     return initialize()
-                body = result.get('rspBody') or {}
-                if isinstance(body, str):
-                    body = json.loads(body)
-                if code != '000000' or not body.get('token'):
+                if code != '000000' or not token:
                     raise CheckinError('官方云盘换票未完成，请在账号管理核对登录。', 'CLOUD_LOGIN_REQUIRED', 401)
                 identity = self._call(client, 'user/login/ssoHW', {
-                    'version': '1.0', 'pintype': 13, 'token': body['token'], 'appId': app_id})
+                    'version': '1.0', 'pintype': 13, 'token': token, 'appId': app_id})
                 phone = identity['phone']
                 if not (len(phone) == 11 and phone.isdigit()):
                     phone = des_text(phone, decrypt=True)

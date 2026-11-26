@@ -14,9 +14,13 @@ from runtime_paths import RECHARGE_DATA_DIR
 def atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + '.tmp')
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
-    temporary.replace(path)
+    temporary = path.with_name(f'{path.name}.{uuid.uuid4().hex}.tmp')
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
+        temporary.replace(path)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 class Account:
@@ -131,7 +135,10 @@ class AccountManager:
                 raise ActivityError('请至少保留一个账号', 'LAST_ACCOUNT')
             account = self.get(account_id)
         with account.client.operation_lock:
-            account.client.logout()
+            if hasattr(account.client, 'close'):
+                account.client.close()
+            else:
+                account.client.logout()
             account.client.bridge.stop()
         with self.lock:
             del self.accounts[account_id]

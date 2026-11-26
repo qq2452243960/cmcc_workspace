@@ -1,12 +1,11 @@
 """Daily reconciliation with separate monthly claims and daily punch markers."""
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta
 import re
 from threading import Event, RLock, Thread
 
 from workspace.accounts.storage import LoginStorageError
-from workspace.feature_runtime import feature_running
+from workspace.feature_runtime import ThreadPoolExecutor, feature_running
 from features.monthly_coupon.auth import MonthlyCouponAuthError, DEFAULT_ENTRY_URL, validate_entry_url
 from recharge.cmcc import SHANGHAI
 
@@ -21,9 +20,9 @@ class MonthlyCouponScheduler:
     def __init__(self, credentials, accounts, client_factory, *, storage=None, executor=None, now=None):
         self.credentials, self.accounts, self.client_factory = credentials, accounts, client_factory
         self.storage, self.now = storage, now or (lambda: datetime.now(SHANGHAI))
-        self.executor = executor or ThreadPoolExecutor(max_workers=16, thread_name_prefix='monthly-coupon')
+        self.executor = executor or ThreadPoolExecutor(max_workers=8, thread_name_prefix='monthly-coupon')
         self.lock, self.quit, self.thread = RLock(), Event(), None
-        self.running, self.executing, self.execute_after_refresh, self.checked = set(), set(), set(), {}
+        self.running, self.executing, self.execute_after_refresh, self.refresh_after_run, self.checked = set(), set(), set(), set(), {}
         self.data = {'accounts': {}, 'actions': {}}
         self.warning = self.load_error = ''
         if storage is not None:
@@ -79,21 +78,30 @@ class MonthlyCouponScheduler:
                 return
             missing = [a['id'] for a in accounts if a['status'] == 'active' and a['id'] not in self.data['accounts']]
             transitions = [a for a in accounts if a['id'] in self.data['accounts']
-                and self.data['accounts'][a['id']].get('login_status') != a['status']]
+                and (self.data['accounts'][a['id']].get('login_status') != a['status']
+                     or (a['status'] == 'active'
+                         and self.data['accounts'][a['id']].get('query_state') == 'login_required'
+                         and self.data['accounts'][a['id']].get('login_revision') != a.get('credential_revision', 0)))]
             if not missing and not transitions:
                 return
             changed = deepcopy(self.data)
             for login_id in missing:
                 record = self._record(changed, login_id)
                 record['login_status'] = 'active'
+                account = next((a for a in accounts if a['id'] == login_id), None)
+                record['login_revision'] = account.get('credential_revision', 0) if account else 0
                 record['next_run_at'] = self._next(record['clock']) if record['auto_enabled'] else None
             recovered = []
             for account in transitions:
                 record = changed['accounts'][account['id']]
                 previous = record.get('login_status')
+                previous_rev = record.get('login_revision')
+                current_rev = account.get('credential_revision', 0)
                 record['login_status'] = account['status']
+                record['login_revision'] = current_rev
                 if account['status'] == 'active' and (previous == 'login_required'
-                        or previous is None and record.get('query_state') == 'login_required'):
+                        or previous is None and record.get('query_state') == 'login_required'
+                        or previous_rev != current_rev and record.get('query_state') == 'login_required'):
                     recovered.append(account['id'])
                     # A new login resolves authentication failures, not activity
                     # qualification or uncertain business submission markers.
@@ -109,6 +117,8 @@ class MonthlyCouponScheduler:
             self._commit(changed)
             for login_id in recovered:
                 self.checked.pop(login_id, None)
+                if login_id in self.running:
+                    self.refresh_after_run.add(login_id)
 
     def _commit(self, data):
         if self.load_error:
@@ -196,11 +206,16 @@ class MonthlyCouponScheduler:
                 if execute and login_id not in self.executing:
                     self.execute_after_refresh.add(login_id)
                     return True
+                if not execute and manual:
+                    self.refresh_after_run.add(login_id)
+                    return True
                 return False
             if execute:
+                account = next((a for a in self.accounts() if a['id'] == login_id), None)
+                if account is None:
+                    return False
                 changed = deepcopy(self.data)
                 record = self._record(changed, login_id)
-                account = next(a for a in self.accounts() if a['id'] == login_id)
                 record.update(last_run_at=self.now().isoformat(), message='正在核对官方领取与任务记录',
                     attempt_revision=account.get('credential_revision', 0))
                 count = record.get('attempt_count', 0) if record.get('attempt_date') == self.now().strftime('%Y%m%d') else 0
@@ -266,7 +281,7 @@ class MonthlyCouponScheduler:
                     record.pop('retry_at', None)
                     record.pop('error_code', None)
                 if daily_done:
-                    record['completed_date'] = self.now().strftime('%Y%m%d')
+                    record['completed_date'] = result.get('date') or self.now().strftime('%Y%m%d')
                     if record['auto_enabled']:
                         record['next_run_at'] = self._next(record['clock'])
                     if result.get('bonus_state') != 'claimed' and (result.get('punch_days') or 0) < 3:
@@ -275,6 +290,12 @@ class MonthlyCouponScheduler:
                     record.pop('completed_date', None)
                 if execute:
                     record['history'] = [*record['history'], {'time': self.now().isoformat(), 'message': record['message']}][-90:]
+                for action, period in getattr(client, 'cleared_actions', ()):
+                    changed['actions'].pop(f'{login_id}:{action}:{period}', None)
+                if result.get('month'):
+                    for task in tasks:
+                        if task.get('id') in ('bill', 'signin', 'age') and task.get('done') == 0:
+                            changed['actions'].pop(f'{login_id}:{task["id"]}:{result["month"]}', None)
                 # Old periods cannot affect a new month. Keep a year of audit markers.
                 cutoff = (self.now() - timedelta(days=370)).strftime('%Y%m')
                 changed['actions'] = {k: v for k, v in changed['actions'].items() if k.rsplit(':', 1)[-1][:6] >= cutoff}
@@ -302,6 +323,8 @@ class MonthlyCouponScheduler:
                 action, period = getattr(error, 'rejected_action', None), getattr(error, 'rejected_period', None)
                 if action and period and not getattr(error, 'uncertain', False):
                     changed['actions'].pop(f'{login_id}:{action}:{period}', None)
+                for action, period in getattr(client, 'cleared_actions', ()):
+                    changed['actions'].pop(f'{login_id}:{action}:{period}', None)
                 if execute:
                     record['history'] = [*record['history'], {'time':self.now().isoformat(),
                         'message':str(error), 'code':code}][-90:]
@@ -319,10 +342,14 @@ class MonthlyCouponScheduler:
                 self.running.discard(login_id)
                 self.executing.discard(login_id)
                 self.checked[login_id] = self.now()
-                pending = login_id in self.execute_after_refresh
+                pending_execute = login_id in self.execute_after_refresh
                 self.execute_after_refresh.discard(login_id)
-            if pending:
+                pending_refresh = login_id in self.refresh_after_run
+                self.refresh_after_run.discard(login_id)
+            if pending_execute:
                 self._queue(login_id, execute=True, manual=True)
+            elif pending_refresh:
+                self._queue(login_id, execute=False)
 
     def status(self):
         accounts, now = self.accounts(), self.now()
@@ -412,7 +439,10 @@ class MonthlyCouponScheduler:
         if self.thread is not None:
             return
         def loop():
-            self.check_startup()
+            try:
+                self.check_startup()
+            except (MonthlyTaskError, LoginStorageError) as error:
+                self.warning = str(error)
             while not self.quit.wait(1):
                 try:
                     self.tick()

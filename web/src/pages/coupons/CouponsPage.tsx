@@ -34,7 +34,7 @@ import type {
 import type { AccountPublic, CouponReminderAccount } from '../../api/types';
 import { AccountRail } from '../../components/AccountRail';
 import { ApiError } from '../../core/http';
-import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../shell/events';
+import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../core/events';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
 import { CouponUseModal } from './CouponUseModal';
@@ -239,13 +239,7 @@ export function CouponsPage() {
         return;
       }
       setLoading(true);
-      setSyncText(
-        selected.status === 'active'
-          ? more
-            ? '正在加载更多卡券…'
-            : '正在查询卡券，请稍候…'
-          : '该账号需要恢复登录后再查询。',
-      );
+      setSyncText(more ? '正在加载更多卡券…' : '正在查询卡券，请稍候…');
       try {
         if (!more) {
           const pend = await fetchCouponPending(targetId);
@@ -253,7 +247,6 @@ export function CouponsPage() {
           applyAccount(pend.account, targetId);
           schedulePendingExpiry(pend.pending_orders, targetId, ver);
         }
-        if (selected.status !== 'active') return;
         const result = await fetchCouponsList({
           loginId: targetId,
           state: activeState,

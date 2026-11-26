@@ -17,7 +17,7 @@ import type { MenuProps } from 'antd';
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { FeatureItem } from '../api/types';
-import { navigateWorkspace } from './events';
+import { navigateWorkspace } from '../core/events';
 
 export interface NavigationMenuProps {
   currentPath: string;

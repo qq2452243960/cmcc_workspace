@@ -19,6 +19,7 @@ import secrets
 import threading
 import time
 from urllib.parse import urlsplit
+import weakref
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
@@ -69,11 +70,12 @@ class _DeviceState:
 
 
 _states = {}
+_storage_states = weakref.WeakKeyDictionary()
 _states_lock = threading.RLock()
 
 
 class SurpriseWheel:
-    """Keep one device context per login token, page and user agent.
+    """Keep one device context per account, page and user agent.
 
     ``clock`` returns Unix seconds. ``storage`` is the application's encrypted
     load_activity_data/save_activity_data service. ``transport(body, headers)``
@@ -82,7 +84,7 @@ class SurpriseWheel:
     explicit ``invalidate`` after an official rejection. Business submission
     and any decision to recover its authentication remain with the caller.
     """
-    def __init__(self, token, user_agent, page_url, *, clock=None, storage=None, cookies=()):
+    def __init__(self, token, user_agent, page_url, *, clock=None, storage=None, cookies=(), account_key=None):
         parsed = urlsplit(page_url)
         if (not isinstance(token, str) or not token.strip() or not isinstance(user_agent, str)
                 or not user_agent.strip() or parsed.scheme != 'https' or parsed.netloc != 'dev.coc.10086.cn'):
@@ -101,15 +103,25 @@ class SurpriseWheel:
                          else 'iPad' if 'ipad' in agent else 'MacIntel' if 'macintosh' in agent
                          else 'Win32' if 'windows' in agent else 'Linux x86_64')
         self.mobile = any(marker in agent for marker in ('android', 'iphone', 'ipad'))
-        binding = hashlib.sha256(_json([token, user_agent, page_url])).hexdigest()
+        identity = account_key if isinstance(account_key, str) and account_key.strip() else token
+        binding = hashlib.sha256(_json([identity, user_agent, page_url])).hexdigest()
         self.scope = 'net-age-surprise-wheel-' + binding
         with _states_lock:
-            cache_key = (id(storage), self.scope)
-            state = _states.get(cache_key)
+            if storage is None:
+                bucket = _states
+            else:
+                try:
+                    bucket = _storage_states.setdefault(storage, {})
+                except TypeError:
+                    bucket = _states
+            state = bucket.get(self.scope)
             if state is None:
                 saved = (storage.load_activity_data(self.scope) or {}) if storage else {}
                 state = _DeviceState(saved.get('device_token', ''), list(saved.get('history', [])))
-                _states[cache_key] = state
+                bucket[self.scope] = state
+                if len(bucket) > 256:
+                    for old_key in list(bucket.keys())[:-256]:
+                        bucket.pop(old_key, None)
             self._state = state
 
     def _environment(self, stamp):

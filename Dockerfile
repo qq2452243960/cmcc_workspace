@@ -1,9 +1,4 @@
 # syntax=docker/dockerfile:1
-FROM node:24-bookworm-slim AS node-deps
-WORKDIR /build
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --no-audit --no-fund
-
 FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web-build
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
@@ -22,16 +17,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     LINGXI_PORT=5500
 WORKDIR /app
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata libstdc++6 libfontconfig1 fonts-liberation libgl1 libglib2.0-0 \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 lingxi \
     && useradd --uid 10001 --gid lingxi --no-create-home --home-dir /data lingxi \
     && install -d -m 0700 -o lingxi -g lingxi /data
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY --from=node-deps /usr/local/bin/node /usr/local/bin/node
-COPY --from=node-deps /build/node_modules ./node_modules
-COPY package.json *.py ./
+COPY *.py ./
 COPY workspace ./workspace
 COPY features ./features
 COPY templates ./templates

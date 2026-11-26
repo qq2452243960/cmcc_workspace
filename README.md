@@ -157,6 +157,7 @@ Android 独立版的本地服务仅供手机应用使用。Windows 和 Android �
 
 | 主题 | 文档 |
 | --- | --- |
+| Web 工作台前端重构 | [React、Ant Design、Vite 与 TypeScript 7.0 分阶段迁移方案](docs/WEB_FRONTEND_REFACTOR.md) |
 | Windows 客户端与使用 | [DESKTOP.md](docs/DESKTOP.md) · [Linux 运行](docs/LINUX.md) · [Docker 部署](docs/DOCKER.md) |
 | 账单、余量与已订业务 | [账单](docs/protocols/BILL_PROTOCOL.md) · [余量](docs/protocols/USAGE_PROTOCOL.md) · [已订业务](docs/protocols/SERVICES_PROTOCOL.md) |
 | 卡券、登录与签到 | [卡券](docs/protocols/COUPON_PROTOCOLS.md) · [订单管理](docs/COUPON_PAYMENT_CHANGES.md) · [APP 登录协议](docs/protocols/APP_LOGIN_PROTOCOL.md) · [周三连续打卡](docs/protocols/WEDNESDAY_CHECKIN_PROTOCOL.md) · [微信渠道签到](docs/protocols/WEB_CHECKIN_PROTOCOL.md) |

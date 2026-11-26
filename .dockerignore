@@ -2,8 +2,12 @@
 **
 !/*.py
 !/requirements.txt
-!/app_login_public_key.json
-!/mobile_rights_gateway.json
+!/package.json
+!/package-lock.json
+!/workspace/
+!/workspace/**
+!/features/
+!/features/**
 !/templates/
 !/templates/**
 !/static/

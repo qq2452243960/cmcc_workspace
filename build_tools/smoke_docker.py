@@ -46,12 +46,12 @@ for path in ('/', '/accounts', '/star-day', '/mobile-rights', '/recharge/', '/st
 for path in ('/app/.local', '/app/analysis', '/app/.git', '/app/.env', '/app/tests',
              '/app/recharge/.local', '/app/recharge/member_benefits_runtime/.cache'):
     assert not Path(path).exists(), path
-assert Path('/app/app_login_public_key.json').is_file()
-assert Path('/app/mobile_rights_gateway.json').is_file()
+assert Path('/app/workspace/accounts/app_login_public_key.json').is_file()
+assert Path('/app/features/mobile_rights/gateway.json').is_file()
 subprocess.run(['node', '--input-type=module', '-e',
     'import { createCanvas } from "@napi-rs/canvas"; '
     'if (!createCanvas(2, 2).toBuffer("image/png").length) process.exit(1)'],
-    cwd='/app/recharge', check=True)
+    cwd='/app', check=True)
 from runtime_paths import DATA_DIR, RECHARGE_DATA_DIR
 assert DATA_DIR == Path('/data')
 assert RECHARGE_DATA_DIR == Path('/data/recharge')
@@ -60,7 +60,7 @@ assert RECHARGE_DATA_DIR == Path('/data/recharge')
 SAVE = '''
 from hashlib import sha256
 from pathlib import Path
-from login_storage import DatabaseLoginStorage
+from workspace.accounts.storage import DatabaseLoginStorage
 storage = DatabaseLoginStorage('/data/accounts.sqlite3')
 storage.save_credentials('docker-smoke', 'synthetic-account', {'token': 'synthetic-token'})
 storage.save_activity_data('docker-smoke', {'task': 'synthetic-task'})
@@ -74,7 +74,7 @@ Path('/data/recharge/smoke-marker').write_text('synthetic-recharge-task')
 RESTORE = '''
 from hashlib import sha256
 from pathlib import Path
-from login_storage import DatabaseLoginStorage
+from workspace.accounts.storage import DatabaseLoginStorage
 storage = DatabaseLoginStorage('/data/accounts.sqlite3')
 assert storage.load_credentials('docker-smoke', 'synthetic-account') == {'token': 'synthetic-token'}
 assert storage.load_activity_data('docker-smoke') == {'task': 'synthetic-task'}

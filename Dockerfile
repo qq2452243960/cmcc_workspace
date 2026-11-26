@@ -1,8 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM node:24-bookworm-slim AS node-deps
-WORKDIR /build/recharge
-ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
-COPY recharge/package.json recharge/package-lock.json ./
+WORKDIR /build
+COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
 FROM python:3.13-slim-bookworm
@@ -16,7 +15,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     LINGXI_PORT=5500
 WORKDIR /app
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata libstdc++6 libfontconfig1 fonts-liberation \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata libstdc++6 libfontconfig1 fonts-liberation libgl1 libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 lingxi \
     && useradd --uid 10001 --gid lingxi --no-create-home --home-dir /data lingxi \
@@ -24,8 +23,10 @@ RUN apt-get update \
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY --from=node-deps /usr/local/bin/node /usr/local/bin/node
-COPY --from=node-deps /build/recharge/node_modules ./recharge/node_modules
-COPY *.py app_login_public_key.json mobile_rights_gateway.json ./
+COPY --from=node-deps /build/node_modules ./node_modules
+COPY package.json *.py ./
+COPY workspace ./workspace
+COPY features ./features
 COPY templates ./templates
 COPY static ./static
 COPY recharge ./recharge

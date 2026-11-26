@@ -13,9 +13,9 @@ from unittest.mock import patch
 
 from cryptography.fernet import Fernet
 
-from credential_protection import FileCredentialCipher
-from login_storage import DatabaseLoginStorage, LoginStorageError
-from network_interfaces import _linux_addresses, interface_addresses
+from workspace.accounts.credential_protection import FileCredentialCipher
+from workspace.accounts.storage import DatabaseLoginStorage, LoginStorageError
+from workspace.network_interfaces import _linux_addresses, interface_addresses
 
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux runtime integration')
@@ -30,7 +30,7 @@ class LinuxStorageTests(unittest.TestCase):
             storage.save_lingxi_tasks([{'id': 'task-a', 'content': 'private-task-marker'}])
             result = subprocess.run([sys.executable, '-c', '''
 import json, sys
-from login_storage import DatabaseLoginStorage
+from workspace.accounts.storage import DatabaseLoginStorage
 storage = DatabaseLoginStorage(sys.argv[1])
 assert storage.load()[0]['cookie'] == 'private-cookie-marker'
 assert storage.load_credentials('test-domain', 'login-a')['token'] == 'private-token-marker'
@@ -101,7 +101,7 @@ print(json.dumps({'id': storage.load()[0]['id']}))
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux network integration')
 class LinuxNetworkTests(unittest.TestCase):
     def test_all_interfaces_have_identity_without_hostname_resolution(self):
-        with patch('network_interfaces.socket.getaddrinfo', side_effect=AssertionError('DNS should not be used')):
+        with patch('workspace.network_interfaces.socket.getaddrinfo', side_effect=AssertionError('DNS should not be used')):
             raw = _linux_addresses()
             filtered = interface_addresses()
         self.assertTrue(any(ip_address(row['address']).is_loopback for row in raw))
@@ -115,7 +115,7 @@ class LinuxNetworkTests(unittest.TestCase):
     def test_ipv4_ipv6_filtering_keeps_interface_identity(self):
         rows = [{'address': address, 'interface_id': 'linux:eth0', 'interface_name': 'eth0'}
                 for address in ('192.0.2.4', '2001:db8::4', 'fe80::1', '127.0.0.1', '::1', '0.0.0.0', 'ff02::1')]
-        with patch('network_interfaces._linux_addresses', return_value=rows):
+        with patch('workspace.network_interfaces._linux_addresses', return_value=rows):
             found = interface_addresses()
         self.assertEqual([(row['address'], row['family']) for row in found],
                          [('192.0.2.4', 'ipv4'), ('2001:db8::4', 'ipv6')])
@@ -123,7 +123,7 @@ class LinuxNetworkTests(unittest.TestCase):
 
     def test_ipv6_disabled_still_starts_an_ipv4_listener(self):
         from flask import Flask
-        from network_access import create_http_server, register_network
+        from workspace.network_access import create_http_server, register_network
         app = Flask('ipv4-only')
         manager = register_network(app, None)
         original = socket.create_server
@@ -131,7 +131,7 @@ class LinuxNetworkTests(unittest.TestCase):
             if kwargs['family'] == socket.AF_INET6:
                 raise OSError(errno.EAFNOSUPPORT, 'IPv6 is disabled')
             return original(address, **kwargs)
-        with patch.dict(os.environ), patch('network_access.socket.create_server', side_effect=bind):
+        with patch.dict(os.environ), patch('workspace.network_access.socket.create_server', side_effect=bind):
             os.environ.pop('LINGXI_HOST', None)
             server = create_http_server(app, 0)
         try:
@@ -149,7 +149,7 @@ class LinuxPathTests(unittest.TestCase):
             result = subprocess.run([sys.executable, '-c',
                 'import sys;sys.frozen=True;sys.platform="linux";from runtime_paths import DATA_DIR;print(DATA_DIR)'],
                 capture_output=True, text=True, env=env, check=True)
-            self.assertEqual(Path(result.stdout.strip()), Path(folder)/'LingxiWorkspace')
+            self.assertEqual(Path(result.stdout.strip()), Path(folder)/'LingxiWorkspace/data')
 
 
 if __name__ == '__main__':

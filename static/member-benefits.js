@@ -246,11 +246,11 @@
     if (benefit.claim_pending) { feedback(row)(benefit.status_message); return; }
     const orderNotice = benefit.local_order_notice;
     if (orderNotice && benefit.remaining !== 0) feedback(row)(orderNotice);
-    if (benefit.claimed || !benefit.remaining) return;
+    if (!benefit.remaining) return;
     const discount = flow === 'discount';
     const offers = (discount && !orderNotice && !benefit.selection?.can_check ? [] : benefit.selection?.offers) || [];
     if (!offers.length) {
-      if (!orderNotice) feedback(row)(benefit.selection_error || (discount ? '官方暂无可订购的五折购商品。' : '官方暂无可领取的福袋商品。'));
+      feedback(row)(benefit.selection_error || (discount ? '官方暂无可订购的五折购商品。' : '官方暂无可领取的福袋商品。'));
       return;
     }
     const verb = orderNotice ? '查看' : '选择';

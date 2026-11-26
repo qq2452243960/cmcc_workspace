@@ -7,10 +7,10 @@ from unittest.mock import Mock, patch
 from flask import Flask
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from credential_cache import CredentialCache
-from http_transport import RequestException, requests
-from member_benefits_protocol import CampusProtocolError
-from member_benefits import (
+from workspace.accounts.credentials import CredentialCache
+from workspace.http_transport import RequestException, requests
+from features.member_benefits.protocol import CampusProtocolError
+from features.member_benefits.service import (
     ACTIVITY_OFFERS, AUTH, CAMPUS_ACTIVITY, CAMPUS_CHANNEL, CAMPUS_MEMBER,
     CAMPUS_ORDER, CAMPUS_SMS, CATALOG, DISCOUNT_STRATEGY_GROUP, ELIGIBILITY, GROUP_OFFERS, PRODUCT_DETAIL, PRODUCTS, STARBUCKS,
     PLATINUM_ACTIVITY, PLATINUM_ENTRY, PLATINUM_MEMBER, PLATINUM_STRATEGY_GROUP,
@@ -521,18 +521,25 @@ class MemberBenefitsTests(unittest.TestCase):
         prepared = self.service.discount_prepare('login-a', '1447', benefit['key'], '2191')
         self.assertEqual(prepared['purchase_preview']['price_cents'], 1500)
 
-    def test_android_lists_discount_choices_before_order_validation(self):
+    def test_android_uses_the_same_gift_and_discount_preparation_flow(self):
+        self.catalog['vipInfoList'][1]['activityInfoList'][0].update(activityId=int(CAMPUS_ACTIVITY))
         discount = self.add_discount_member()
+
         with patch.dict('os.environ', LINGXI_ANDROID='1'):
             self.calls.clear()
             members = self.service.query('login-a')['members']
-            benefit = next(item for item in members[-1]['benefits'] if item['key'] == discount['key'])
-            self.assertEqual([(offer['id'], offer['price_cents']) for offer in benefit['selection']['offers']],
+            gift = members[1]['benefits'][0]
+            self.assertEqual(gift['selection']['offers'][0]['id'], '27287')
+            self.assertNotIn('local_order_notice', gift)
+            listed = next(benefit for benefit in members[-1]['benefits'] if benefit['key'] == discount['key'])
+            self.assertEqual([(offer['id'], offer['price_cents']) for offer in listed['selection']['offers']],
                              [('2192', 1250), ('2191', 1500)])
-            self.assertTrue(benefit['local_order_notice'])
-            with self.assertRaises(MemberBenefitsError) as error:
-                self.service.discount_prepare('login-a', '1447', discount['key'], '2191')
-            self.assertEqual(error.exception.code, 'MEMBER_ORDER_UNSUPPORTED')
+            self.assertNotIn('local_order_notice', listed)
+            gift_preparation = self.service.campus_prepare('login-a', '27287')
+            discount_preparation = self.service.discount_prepare('login-a', '1447', discount['key'], '2191')
+
+        self.assertTrue(gift_preparation['preparation_id'])
+        self.assertTrue(discount_preparation['preparation_id'])
         self.assertFalse(any(url.endswith((CAMPUS_SMS, CAMPUS_ORDER)) for _, url in self.calls))
 
     def test_claimed_names_follow_confirmed_skus_and_look_up_each_missing_name_once(self):
@@ -593,7 +600,7 @@ class MemberBenefitsTests(unittest.TestCase):
         with self.assertRaises(MemberBenefitsError) as cooldown:
             self.service.discount_sms('login-a', '2191', preparations[0]['preparation_id'])
         self.assertEqual(cooldown.exception.code, 'MEMBER_RATE_LIMIT')
-        with patch('member_benefits.DISCOUNT_SMS_COOLDOWN', 0):
+        with patch('features.member_benefits.service.DISCOUNT_SMS_COOLDOWN', 0):
             sms = self.service.discount_sms('login-a', '2191', preparations[0]['preparation_id'])
         self.assertTrue(self.service.discount_claim('login-a', sms['operation_id'], '0123')['claimed'])
         self.assertTrue(self.campus_device_requests[-1]['entry'].endswith('?memberId=1447'))
@@ -651,7 +658,7 @@ class MemberBenefitsTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 'MEMBER_CLAIM_STALE')
         self.campus_order_response = {'resultCode': 0}
         app = Flask(__name__)
-        with patch('member_benefits.MemberBenefits', return_value=self.service):
+        with patch('features.member_benefits.service.MemberBenefits', return_value=self.service):
             register_member_benefits(app, self.service.credentials, self.service.cache)
         body = {'login_id': 'login-a', 'operation_id': operation}
         client = app.test_client()
@@ -861,7 +868,7 @@ class MemberBenefitsTests(unittest.TestCase):
 
     def test_discount_claim_returns_only_a_real_official_verification_link(self):
         app = Flask(__name__)
-        with patch('member_benefits.MemberBenefits', return_value=self.service):
+        with patch('features.member_benefits.service.MemberBenefits', return_value=self.service):
             register_member_benefits(app, self.service.credentials, self.service.cache)
         entry = 'https://dev.coc.10086.cn/coc3/gr/static-2c/risk-verify/'
         voice = entry + '#/voiceCaptcha?riskActionLogId=fixture%2Bvalue&language=cn'

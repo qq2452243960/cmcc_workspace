@@ -3,9 +3,9 @@ from unittest.mock import Mock
 
 from flask import Flask
 
-from coupon_captcha import APP_ID, OFFICIAL_ORIGIN, register_coupon_captcha
-from app_login import LOGIN_CAPTCHA_APP_ID
-from http_transport import requests
+from features.coupons.captcha import APP_ID, OFFICIAL_ORIGIN, register_coupon_captcha
+from workspace.accounts.login import LOGIN_CAPTCHA_APP_ID
+from workspace.http_transport import requests
 
 
 class Upstream:

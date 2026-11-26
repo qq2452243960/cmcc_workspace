@@ -14,14 +14,15 @@ from unittest.mock import Mock, patch
 from cryptography.fernet import Fernet
 from curl_cffi import requests
 
-from credential_cache import CredentialCache, token_expiry
-from login_storage import DatabaseLoginStorage
-from checkin_client import CheckinClient, CheckinError
-from monthly_coupon_auth import guizhou_session
-from monthly_coupon_client import MonthlyCouponClient, MonthlyCouponError
-from coupon_client import CouponClient, CouponError, _cbc_encrypt
+from workspace.accounts.credentials import CredentialCache, token_expiry
+from workspace.accounts.storage import DatabaseLoginStorage
+from features.checkin.client import CheckinClient, CheckinError
+from features.monthly_coupon.auth import guizhou_session
+from features.monthly_coupon.client import MonthlyCouponClient, MonthlyCouponError
+from features.coupons.client import CouponClient, CouponError, _cbc_encrypt
 from recharge.cmcc import ActivityClient
 from activities.seven_day.client import SevenDayClient, SevenDayError
+from features.net_age.service import NetAgeClient
 from tests import test_checkin_client as checkin
 from tests import test_coupon_client as wallet
 from tests import test_monthly_coupon_auth as monthly
@@ -70,12 +71,101 @@ class CredentialCacheTests(unittest.TestCase):
             for secret in (b'opaque-secret-cookie',b'opaque-secret-header',b'private-account-context',SNAPSHOT['phone'].encode()):
                 self.assertNotIn(secret,path.read_bytes())
 
+    def test_verified_install_is_atomic_and_old_rejection_cannot_remove_the_new_identity(self):
+        original=self.connect();before=self.cache.peek('scope-a',SNAPSHOT)
+        candidate=http_client();candidate.cookies.set('sessionToken','verified-new-session',domain='official.test')
+        updated=self.cache.install('scope-a',{**SNAPSHOT,'credential_revision':10},candidate,{'uid':'verified-owner'},
+            expiry_cookies=('sessionToken',),expected_generation=before['generation'])
+        self.assertIsNotNone(updated);self.assertNotEqual(updated['generation'],before['generation'])
+        self.assertIsNone(self.cache.install('scope-a',SNAPSHOT,candidate,{'uid':'stale'},
+            expiry_cookies=('sessionToken',),expected_generation=before['generation']))
+        self.assertFalse(self.cache.discard('scope-a',SNAPSHOT,expected_generation=before['generation']))
+        self.assertTrue(self.cache.recover(original));self.assertEqual(self.logins,1)
+        self.assertEqual(original._credential_data['uid'],'verified-owner')
+
+    def test_expired_record_retains_maintenance_context_without_becoming_valid(self):
+        self.connect(expires=1100);self.clock[0]=1200
+        self.assertIsNone(self.cache.load('scope-a',SNAPSHOT))
+        self.assertIsNotNone(self.cache.peek('scope-a',SNAPSHOT))
+        self.assertIsNone(self.cache.peek('scope-a',{**SNAPSHOT,'phone':'13900000000'}))
+
+    def test_verified_update_cannot_resurrect_a_session_removed_during_validation(self):
+        candidate=self.connect();before=self.cache.peek('scope-a',SNAPSHOT)
+        self.cache.discard('scope-a',SNAPSHOT,expected_generation=before['generation'])
+        self.assertIsNone(self.cache.install('scope-a',SNAPSHOT,candidate,{'uid':'old-owner'},
+            expiry_cookies=('sessionToken',),expected_generation=before['generation']))
+        self.assertIsNone(self.cache.peek('scope-a',SNAPSHOT))
+
     def test_accounts_realms_and_phone_mismatch_never_share_credentials(self):
         self.connect()
         self.connect(scope='scope-b')
         self.connect(snapshot={**SNAPSHOT,'id':'account-b','phone':'13900000001'})
         self.connect(snapshot={**SNAPSHOT,'phone':'13900000002'})
         self.assertEqual(self.logins,4)
+
+    def test_net_age_and_seven_day_parallel_entry_share_one_coc_login(self):
+        gate=threading.Barrier(6)
+        logins=Mock()
+        def run(index):
+            client=(NetAgeClient(lambda:SNAPSHOT,self.cache,None,app_auth=True) if index%2 else
+                SevenDayClient(lambda:SNAPSHOT,credential_cache=self.cache))
+            client.session_factory=http_client
+            def initialize():
+                logins()
+                threading.Event().wait(.03)
+                client.user={'userId':'account-a','token':'shared-coc-token'}
+                client.client.cookies.set('User-Token','shared-coc-token',domain='dev.coc.10086.cn',path='/')
+                return {'user':client.user}
+            client._authenticate=initialize
+            gate.wait(timeout=5)
+            client.connect()
+            return client
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            clients=list(pool.map(run,range(6)))
+        try:
+            logins.assert_called_once()
+            self.assertEqual({client.client._credential_binding[0] for client in clients},{'seven-day'})
+            self.assertEqual({client.user['token'] for client in clients},{'shared-coc-token'})
+            self.assertEqual(len({client.client._credential_binding[-1] for client in clients}),1)
+            clients[0].client.cookies.set('RiskToken','operation-a',domain='dev.coc.10086.cn',path='/')
+            self.assertTrue(all(client.client.cookies.get('RiskToken') is None for client in clients[1:]))
+        finally:
+            for client in clients:client.close()
+
+    def test_legacy_net_age_identity_is_reused_by_both_coc_activities(self):
+        legacy=http_client()
+        legacy.cookies.set('User-Token','legacy-coc-token',domain='dev.coc.10086.cn',path='/')
+        self.cache.connect('net-age',SNAPSHOT,legacy,lambda:{'user':{'userId':'account-a','token':'legacy-coc-token'}},
+            expiry_cookies=('User-Token',))
+        clients=[NetAgeClient(lambda:SNAPSHOT,self.cache,None,app_auth=True),
+            SevenDayClient(lambda:SNAPSHOT,credential_cache=self.cache)]
+        try:
+            for client in clients:
+                client.session_factory=http_client
+                client._authenticate=Mock(side_effect=AssertionError('valid compatible login must be reused'))
+                client.connect()
+                self.assertEqual(client.user['token'],'legacy-coc-token')
+                self.assertEqual(client.client.cookies.get('User-Token'),'legacy-coc-token')
+        finally:
+            for client in clients:client.close()
+
+    def test_page_state_persists_per_account_without_shortening_auth_expiry(self):
+        client=http_client()
+        client.cookies.jar.set_cookie(Cookie(0,'User-Token','auth',None,False,'official.test',True,False,
+            '/',True,True,2000,False,None,None,{}))
+        self.cache.connect('page',SNAPSHOT,client,lambda:{'user':'account-a'},expiry_cookies=('User-Token',))
+        client.cookies.jar.set_cookie(Cookie(0,'gdp_session','visitor',None,False,'official.test',True,False,
+            '/',True,False,1100,False,None,None,{}))
+        data={'user':'account-a','wheel_page':{'local_storage':{'visitor':'private-visitor'}}}
+        self.cache.sync(client,data=data)
+        self.clock[0]=1200
+        restarted=CredentialCache(self.storage,now=lambda:self.clock[0])
+        saved=restarted.load('page',SNAPSHOT)
+        self.assertEqual(saved['data'],data)
+        self.assertEqual(saved['expires_at'],2000)
+        self.assertIsNone(restarted.load('page',{**SNAPSHOT,'id':'account-b'}))
+        for file in Path(self.directory.name).glob('accounts.sqlite3*'):
+            self.assertNotIn(b'private-visitor',file.read_bytes())
 
     def test_cookie_scope_and_security_attributes_survive_restore(self):
         client = http_client()
@@ -160,6 +250,61 @@ class CredentialCacheTests(unittest.TestCase):
         self.assertIsNone(CredentialCache(self.storage).load('scope-a',other))
 
 
+    def test_device_cookie_expiry_does_not_expire_the_wallet_login(self):
+        first=self.connect()
+        unused=Mock(side_effect=AssertionError('valid identity must not be initialized again'))
+        self.cache.connect('scope-a',SNAPSHOT,first,unused,headers=('Authorization',),
+                           expiry_excluded_cookies=('stc-rrt-token',))
+        first.cookies.jar.set_cookie(Cookie(0,'stc-rrt-token','device-fixture',None,False,
+            'official.test',False,False,'/i',True,True,1100,False,None,None,{}))
+        self.cache.sync(first)
+        self.assertIsNone(self.cache.load('scope-a',SNAPSHOT)['expires_at'])
+        self.clock[0]=1200
+        restarted=CredentialCache(self.storage,now=lambda:self.clock[0])
+        second=http_client()
+        restarted.connect('scope-a',SNAPSHOT,second,unused,headers=('Authorization',),
+                          expiry_excluded_cookies=('stc-rrt-token',))
+        self.assertEqual(second.cookies.get('sessionToken'),'opaque-secret-cookie')
+        self.assertIsNone(second.cookies.get('stc-rrt-token'))
+        unused.assert_not_called()
+
+    def test_new_device_expiry_policy_repairs_legacy_metadata_without_reauthentication(self):
+        first=self.connect()
+        first.cookies.jar.set_cookie(Cookie(0,'stc-rrt-token','old-device-fixture',None,False,
+            'official.test',False,False,'/i',True,True,1100,False,None,None,{}))
+        self.cache.sync(first)
+        old=self.cache.load('scope-a',SNAPSHOT)
+        self.assertEqual(old['expires_at'],1100)
+        self.clock[0]=1200
+        restarted=CredentialCache(self.storage,now=lambda:self.clock[0])
+        unused=Mock(side_effect=AssertionError('metadata migration is not login expiry'))
+        second=http_client()
+        restarted.connect('scope-a',{**SNAPSHOT,'credential_revision':8},second,unused,
+            headers=('Authorization',),expiry_excluded_cookies=('stc-rrt-token',))
+        repaired=restarted.load('scope-a',SNAPSHOT)
+        self.assertEqual(repaired['generation'],old['generation'])
+        self.assertIsNone(repaired['expires_at'])
+        unused.assert_not_called()
+
+    def test_excluding_device_expiry_keeps_real_auth_expiry_and_read_recovery_policy(self):
+        client=http_client();calls=[]
+        def initialize():
+            calls.append(self.clock[0])
+            client.cookies.jar.set_cookie(Cookie(0,'sessionToken','auth-fixture',None,False,
+                'official.test',True,False,'/',True,True,self.clock[0]+500,False,None,None,{}))
+            client.cookies.jar.set_cookie(Cookie(0,'stc-rrt-token','device-fixture',None,False,
+                'official.test',False,False,'/i',True,True,self.clock[0]+100,False,None,None,{}))
+            return {}
+        self.cache.connect('scope-a',SNAPSHOT,client,initialize,expiry_excluded_cookies=('stc-rrt-token',))
+        self.assertEqual(self.cache.load('scope-a',SNAPSHOT)['expires_at'],1500)
+        self.assertTrue(self.cache.recover(client))
+        self.assertEqual(client._credential_expiry_excluded_cookies,['stc-rrt-token'])
+        self.clock[0]=1600
+        self.assertIsNone(self.cache.load('scope-a',SNAPSHOT))
+        self.cache.connect('scope-a',SNAPSHOT,client,initialize,expiry_excluded_cookies=('stc-rrt-token',))
+        self.assertEqual(calls,[1000,1000,1600])
+
+
 class CheckinReuseTests(unittest.TestCase):
     def setUp(self):
         self.cache = CredentialCache()
@@ -239,7 +384,7 @@ class WalletReuseTests(unittest.TestCase):
             with self.client._session() as (http,_,_):
                 http.post = Mock(return_value=wallet.Response({'retCode':'500002'}))
                 # This is an actual business rejection, not login expiry.
-                from coupon_client import _unpack
+                from features.coupons.client import _unpack
                 _unpack(self.client._json(http.post('https://touch.10086.cn/test',json={})))
         self.client.query()
         self.assertEqual(self.flow.call.call_count,1)
@@ -286,7 +431,7 @@ class WalletReuseTests(unittest.TestCase):
             http.post = post
             return http
         self.client.session_factory = expired_factory
-        with patch('coupon_client._payload',wraps=wallet._payload) as payload:
+        with patch('features.coupons.client._payload',wraps=wallet._payload) as payload:
             result = self.client.query()
         self.assertEqual(len(result['items']),1)
         self.assertEqual([c.args[1] for c in payload.call_args_list],[old_msgid[0],fresh_msgid])
@@ -389,7 +534,7 @@ class MonthlyReuseTests(unittest.TestCase):
             self.sessions.append(session)
             return session
         self.factory = factory
-        self.patch = patch('monthly_coupon_auth.AppLoginSession.from_credentials',return_value=self.flow)
+        self.patch = patch('features.monthly_coupon.auth.AppLoginSession.from_credentials',return_value=self.flow)
         self.patch.start();self.addCleanup(self.patch.stop)
 
     def session(self):

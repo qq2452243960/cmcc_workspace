@@ -4,9 +4,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-import requests
+import features.member_benefits.protocol as protocol_module
+from workspace.http_transport import RequestException
 
-from member_benefits_protocol import (
+from features.member_benefits.protocol import (
     DFP_STATE_SCOPE, EDGE_UA, GLUE_SHA256, PAGE_URL, WASM_SHA256, WHEEL_MIN_LIFETIME_MS,
     CampusProtocolError, CampusRiskProtocol,
 )
@@ -27,7 +28,7 @@ def wheel_result(second_size=529):
         'config': {'user_agent': EDGE_UA, 'page_url': PAGE_URL, 'wheel_min_lifetime_ms': WHEEL_MIN_LIFETIME_MS},
         'assets': {'glue_sha256': GLUE_SHA256, 'wasm_sha256': WASM_SHA256},
         'context': {'local_storage_keys': 15, 'session_storage_keys': 7},
-        'module_url_kind': 'file',
+        'module_url_kind': 'embedded-v8',
         'roto_simple': {'value': values},
         'calls': [{'bodyLen': 9000, 'status': 200, 'responseCode': '0',
                    'responseSuccess': True, 'responseDataLength': 32,
@@ -35,18 +36,35 @@ def wheel_result(second_size=529):
     }
 
 
+class ProtocolTransport:
+    def __init__(self):
+        self.session = Mock()
+        self.session.post.side_effect = lambda *args, **kwargs: protocol_module.requests.post(*args, **kwargs)
+
+    def request(self, _payload):
+        return {'status': 200, 'headers': {}, 'body': '{}', 'transport': 'curl_cffi:fixture'}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+
 class MemberBenefitsProtocolTests(unittest.TestCase):
     def protocol(self, directory):
-        runtime = CampusRiskProtocol(state_dir=Path(directory))
-        runtime._node = Mock(side_effect=[dfp_result(), wheel_result()])
-        return runtime
+        return CampusRiskProtocol(
+            state_dir=Path(directory), transport_factory=ProtocolTransport,
+            dfp_runtime=Mock(return_value=dfp_result()),
+            wheel_runtime=Mock(return_value=wheel_result()),
+        )
 
     def test_order_uses_accepted_minimal_template_once(self):
         with TemporaryDirectory() as directory:
             protocol = self.protocol(directory)
             response = Mock(status_code=200, content=b'{"resultCode":-1006}',
                             json=Mock(return_value={'resultCode': -1006}))
-            with patch('member_benefits_protocol.requests.post', return_value=response) as send:
+            with patch('features.member_benefits.protocol.requests.post', return_value=response) as send:
                 result = protocol.prepare((), 't' * 36, 'ignored', '', order={
                     'skuId': 84095, 'activityId': 12502, 'smsCode': 'cipher',
                     'channelCode': 'P00000011939', 'selfChannelCode': 'P00000011939',
@@ -67,15 +85,15 @@ class MemberBenefitsProtocolTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             protocol = self.protocol(directory)
             response = Mock(status_code=200, content=b'')
-            with patch('member_benefits_protocol.requests.post', return_value=response):
+            with patch('features.member_benefits.protocol.requests.post', return_value=response):
                 result = protocol.prepare((), 't' * 36, '', '', order={'smsCode': 'cipher'})
             self.assertIsNone(result['order']['body'])
 
     def test_order_timeout_is_uncertain_and_never_retried(self):
         with TemporaryDirectory() as directory:
             protocol = self.protocol(directory)
-            with patch('member_benefits_protocol.requests.post',
-                       side_effect=requests.Timeout('fixture')) as send:
+            with patch('features.member_benefits.protocol.requests.post',
+                       side_effect=RequestException('fixture')) as send:
                 with self.assertRaises(CampusProtocolError) as raised:
                     protocol.prepare((), 't' * 36, '', '', order={'smsCode': 'cipher'})
             self.assertTrue(raised.exception.uncertain)
@@ -83,14 +101,14 @@ class MemberBenefitsProtocolTests(unittest.TestCase):
 
     def test_wheel_accepts_both_observed_lengths_and_rejects_a_shorter_lifetime(self):
         with TemporaryDirectory() as directory:
-            protocol = CampusRiskProtocol(state_dir=Path(directory))
+            protocol = self.protocol(directory)
             for second_size in (529, 530):
-                protocol._node = Mock(side_effect=[dfp_result(), wheel_result(second_size)])
+                protocol.wheel_runtime = Mock(return_value=wheel_result(second_size))
                 result = protocol.prepare((), 't' * 36, '', '')
                 self.assertEqual(result['wasm_params'][1], b64encode(b'B' * second_size).decode())
             early = wheel_result()
             early['config']['wheel_min_lifetime_ms'] = WHEEL_MIN_LIFETIME_MS - 1
-            protocol._node = Mock(side_effect=[dfp_result(), early])
+            protocol.wheel_runtime = Mock(return_value=early)
             with self.assertRaises(CampusProtocolError):
                 protocol.prepare((), 't' * 36, '', '')
 
@@ -104,7 +122,7 @@ class MemberBenefitsProtocolTests(unittest.TestCase):
                 record.assert_called_once_with()
                 return response
 
-            with patch('member_benefits_protocol.requests.post', side_effect=send_order) as send:
+            with patch('features.member_benefits.protocol.requests.post', side_effect=send_order) as send:
                 result = protocol.prepare((), 't' * 36, '', '', order={'smsCode': 'cipher'}, before_submit=record)
             self.assertEqual(result['order'], {'status': 429, 'body': None})
             send.assert_called_once()
@@ -112,7 +130,7 @@ class MemberBenefitsProtocolTests(unittest.TestCase):
 
             protocol = self.protocol(directory)
             record.side_effect = OSError('fixture storage unavailable')
-            with patch('member_benefits_protocol.requests.post') as send:
+            with patch('features.member_benefits.protocol.requests.post') as send:
                 with self.assertRaises(OSError):
                     protocol.prepare((), 't' * 36, '', '', order={'smsCode': 'cipher'}, before_submit=record)
             send.assert_not_called()
@@ -121,7 +139,7 @@ class MemberBenefitsProtocolTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             protocol = self.protocol(directory)
             response = Mock(status_code=200, content=b'null', json=Mock(return_value=None))
-            with patch('member_benefits_protocol.requests.post', return_value=response) as send:
+            with patch('features.member_benefits.protocol.requests.post', return_value=response) as send:
                 with self.assertRaises(CampusProtocolError) as error:
                     protocol.prepare((), 't' * 36, '', '', order={'smsCode': 'cipher'})
             self.assertTrue(error.exception.uncertain)
@@ -139,16 +157,13 @@ class MemberBenefitsProtocolTests(unittest.TestCase):
 
         with TemporaryDirectory() as directory:
             storage = Storage()
-            protocol = CampusRiskProtocol(storage, Path(directory))
+            def dfp_runtime(*, state_path, **_kwargs):
+                state_path.write_text('{"cache":"fixture"}', encoding='utf-8')
+                return dfp_result()
 
-            def node(script, args, _env, timeout=180):
-                if script.name == 'dfp_node.mjs':
-                    state = Path(args[args.index('--state-path') + 1])
-                    state.write_text('{"cache":"fixture"}', encoding='utf-8')
-                    return dfp_result()
-                return wheel_result()
-
-            protocol._node = node
+            protocol = CampusRiskProtocol(storage, Path(directory), transport_factory=ProtocolTransport,
+                                          dfp_runtime=dfp_runtime,
+                                          wheel_runtime=Mock(return_value=wheel_result()))
             protocol.prepare((), 't' * 36, '', '')
             saved = storage.data[DFP_STATE_SCOPE]
             self.assertEqual(list(saved.values()), [{'cache': 'fixture'}])
@@ -158,18 +173,19 @@ class MemberBenefitsProtocolTests(unittest.TestCase):
         for path in ('halfprize?memberId=1447', 'zero?memberId=1'):
             with self.subTest(path=path), TemporaryDirectory() as directory:
                 page = 'https://dev.coc.10086.cn/coc3/canvas/rightsmarket-h5-canvas/online/' + path
-                protocol = CampusRiskProtocol(state_dir=Path(directory))
                 wheel = wheel_result()
                 wheel['config']['page_url'] = page
                 wheel['roto_simple']['value'][1] = b64encode(b'C' * 490).decode()
-                protocol._node = Mock(side_effect=[dfp_result(), wheel])
+                wheel_runtime = Mock(return_value=wheel)
+                protocol = CampusRiskProtocol(state_dir=Path(directory), transport_factory=ProtocolTransport,
+                                              dfp_runtime=Mock(return_value=dfp_result()),
+                                              wheel_runtime=wheel_runtime)
                 response = Mock(status_code=200, content=b'{"resultCode":-1006}',
                                 json=Mock(return_value={'resultCode': -1006}))
-                with patch('member_benefits_protocol.requests.post', return_value=response) as send:
+                with patch('features.member_benefits.protocol.requests.post', return_value=response) as send:
                     protocol.prepare((), 't' * 36, '', page, order={'smsCode': 'cipher'})
                 self.assertEqual(send.call_args.kwargs['headers']['Referer'], page)
-                wheel_args = protocol._node.call_args_list[1].args[1]
-                self.assertEqual(wheel_args[wheel_args.index('--page-url') + 1], page)
+                self.assertEqual(wheel_runtime.call_args.args[2], page)
 
 
 if __name__ == '__main__':

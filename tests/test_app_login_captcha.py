@@ -2,7 +2,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from app_login import AppLoginError, AppLoginSession, LOGIN_CAPTCHA_APP_ID, LOGIN_PATH
+from workspace.accounts.login import AppLoginError, AppLoginSession, LOGIN_CAPTCHA_APP_ID, LOGIN_PATH
 
 
 PHONE = '19900000003'
@@ -173,7 +173,7 @@ class LoginCaptchaRouteTests(unittest.TestCase):
         send.assert_not_called()
 
     def test_lingxi_exchange_failure_reuses_completed_app_login_without_replaying_captcha(self):
-        from lingxi_client import LingxiError
+        from features.lingxi.client import LingxiError
         self.app.extensions['feature_control'].set_enabled('lingxi', True)
         config, _ = challenge(self.session)
 
@@ -204,7 +204,7 @@ class LoginCaptchaRouteTests(unittest.TestCase):
         self.assertNotIn("script-src 'self' 'unsafe-inline'", response.headers['Content-Security-Policy'])
         response.close()
         upstream = Mock(status_code=200, content=b'official verification response', headers={})
-        with patch('coupon_captcha.requests.Session.request', return_value=upstream) as send:
+        with patch('features.coupons.captcha.requests.Session.request', return_value=upstream) as send:
             response = self.http.post('/login-verification/mgt/decision-captcha/api/v1',
                                       data=b'token=human-input', content_type='application/x-www-form-urlencoded')
         self.assertEqual(response.status_code, 200)

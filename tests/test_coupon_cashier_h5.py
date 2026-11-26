@@ -9,11 +9,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from http_transport import requests
+from workspace.http_transport import requests
 
-from coupon_cashier_h5 import (AUTH_PATH, ORDER_BASE, CouponCashierError, CouponCashierH5,
+from features.coupons.cashier_h5 import (AUTH_PATH, ORDER_BASE, CouponCashierError, CouponCashierH5,
                                _decrypt, _encrypt)
-from credential_cache import CredentialCache
+from workspace.accounts.credentials import CredentialCache
 
 PHONE = '13800000000'
 ORDER = 'fixture-existing-order'
@@ -87,8 +87,21 @@ class CashierH5Tests(unittest.TestCase):
         self.session = Session()
         self.client = CouponCashierH5(lambda: deepcopy(self.snapshot), session_factory=lambda: self.session)
 
+    def test_plain_gateway_session_expiry_is_an_explicit_rejection(self):
+        self.session.post=lambda *args,**kwargs:SimpleNamespace(status_code=200,json=lambda:{
+            'returnCode':'401','returnMessage':'private upstream user info expired','data':{},'ok':False})
+        with self.assertRaises(CouponCashierError)as failed:self.client.inspect_order(ORDER,'30')
+        self.assertEqual(failed.exception.code,'CASHIER_REJECTED')
+        self.assertEqual(failed.exception.safe['returnCode'],'401')
+        self.assertNotIn('private upstream',str(failed.exception));self.assertTrue(self.session.closed)
+
+    def test_plain_success_does_not_substitute_for_encrypted_order_data(self):
+        self.session.post=lambda *args,**kwargs:SimpleNamespace(status_code=200,json=lambda:{'returnCode':'0','data':{'status':'17'}})
+        with self.assertRaises(CouponCashierError)as failed:self.client.inspect_order(ORDER,'30')
+        self.assertEqual(failed.exception.code,'CASHIER_FORMAT')
+
     def test_inspect_only_authenticates_and_reads_the_existing_order(self):
-        with patch('coupon_cashier_h5.datetime') as now:
+        with patch('features.coupons.cashier_h5.datetime') as now:
             now.now.return_value = datetime(2026, 10, 30)
             result = self.client.inspect_order(ORDER, '30')
         self.assertEqual(result, {'order_id': ORDER, 'amount': '30.00', 'account_masked': '138****0000',
@@ -162,7 +175,7 @@ class CashierH5Tests(unittest.TestCase):
         source = Path(__file__).resolve().parents[1]/'analysis'/'coupons-cache'/'order-orderList.js'
         if not shutil.which('node') or not source.is_file():
             self.skipTest('Retained official order page and Node are required')
-        with patch('coupon_cashier_h5.datetime') as now:
+        with patch('features.coupons.cashier_h5.datetime') as now:
             now.now.return_value = datetime(2026, 10, 30)
             self.client.inspect_order(ORDER, '30')
         script = r"""
@@ -292,7 +305,7 @@ process.stdout.write(JSON.stringify({startTime:state.startTime,endTime:state.end
         self.assertFalse(any(url.endswith('/orderCancel') for url, *_ in self.session.calls))
 
     def test_inspect_locked_order_selects_within_48h_and_ignores_completed_or_stale_orders(self):
-        from coupon_client import SHANGHAI
+        from features.coupons.client import SHANGHAI
         fixed_now = datetime(2026, 11, 26, 17, 0, 0, tzinfo=SHANGHAI)
         self.session.records = [
             {**self.session.record, 'orderId': 'completed-order', 'status': '10', 'createTime': '2026-11-26 16:30:00'},
@@ -300,7 +313,7 @@ process.stdout.write(JSON.stringify({startTime:state.startTime,endTime:state.end
         ]
         self.session.detail.update(orderId='timeout-order', status='24', statusDesc='超时未付撤销',
                                    chargeChoseFee='30', chargeFee='39', createTime='2026-11-26 15:30:02')
-        with patch('coupon_cashier_h5.datetime') as fake_dt:
+        with patch('features.coupons.cashier_h5.datetime') as fake_dt:
             fake_dt.now.return_value = fixed_now
             fake_dt.strptime.side_effect = lambda *a, **kw: datetime.strptime(*a, **kw)
             locked = self.client.inspect_locked_order()
@@ -308,7 +321,7 @@ process.stdout.write(JSON.stringify({startTime:state.startTime,endTime:state.end
         self.assertEqual((locked['amount'], locked['credit_amount'], locked['cancellable'], locked['closed']),
                          ('30.00', '39.00', False, True))
         self.session.records = [{**self.session.record, 'orderId': 'stale-order', 'status': '24', 'createTime': '2026-11-20 12:00:00'}]
-        with patch('coupon_cashier_h5.datetime') as fake_dt:
+        with patch('features.coupons.cashier_h5.datetime') as fake_dt:
             fake_dt.now.return_value = fixed_now
             fake_dt.strptime.side_effect = lambda *a, **kw: datetime.strptime(*a, **kw)
             self.assertIsNone(self.client.inspect_locked_order())
@@ -321,8 +334,8 @@ process.stdout.write(JSON.stringify({startTime:state.startTime,endTime:state.end
             self.skipTest('Retained official source and Node are required')
         flow = SimpleNamespace(client=self.session, current=lambda: None, snapshot=SNAPSHOT,
                                xk='11111111-2222-3333-4444-555555555555', bearer='')
-        with patch('coupon_cashier_h5.time.time', return_value=1700000000), patch(
-                'coupon_cashier_h5.secrets.choice', side_effect=lambda alphabet: '1' if len(alphabet) == 10 else '6'):
+        with patch('features.coupons.cashier_h5.time.time', return_value=1700000000), patch(
+                'features.coupons.cashier_h5.secrets.choice', side_effect=lambda alphabet: '1' if len(alphabet) == 10 else '6'):
             self.client._request(flow, AUTH_PATH, {}, auth=True)
         script = r"""
 const vm = require('node:vm');

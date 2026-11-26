@@ -436,12 +436,14 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     def coupon_payment():
         payload = request.get_json()
         login_id = payload.get('login_id', '')
-        if unified.get_id(login_id) is None:
+        saved = unified.get_id(login_id)
+        if saved is None:
             raise CouponError('请选择共享账号池中的账号。', 'ACCOUNT_NOT_FOUND', 404)
-        result = coupon_uses.payment(login_id, payload.get('order_id', ''),
-                                     refresh=payload.get('refresh', False),
-                                     captcha_token=payload.get('captcha_token', ''))
-        if result.get('state') in ('closed', 'verification_required'):
+        with unified.phone_lock(saved.phone):
+            result = coupon_uses.payment(login_id, payload.get('order_id', ''),
+                                         refresh=payload.get('refresh', False),
+                                         captcha_token=payload.get('captcha_token', ''))
+        if result.get('state') in ('closed', 'verification_required', 'order_status'):
             if result.get('state') == 'verification_required':
                 app.extensions['coupon_captcha_app_ids'].add(result['challenge']['app_id'])
             return jsonify(result)
@@ -454,6 +456,22 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         image.save(output)
         result['qr_image'] = 'data:image/svg+xml;base64,' + base64.b64encode(output.getvalue()).decode()
         return jsonify(result)
+
+    @app.post('/api/coupons/use/order')
+    def coupon_order_action():
+        payload = request.get_json()
+        login_id, action = payload.get('login_id'), payload.get('action')
+        if not isinstance(login_id, str) or action not in ('status', 'cancel', 'locked'):
+            raise CouponError('请选择有效的订单操作。', 'INVALID_ORDER', 400)
+        saved = unified.get_id(login_id)
+        if saved is None:
+            raise CouponError('请选择共享账号池中的账号。', 'ACCOUNT_NOT_FOUND', 404)
+        with unified.phone_lock(saved.phone):
+            if action == 'status':
+                return jsonify(coupon_uses.order_status(login_id, payload.get('order_id', '')))
+            if action == 'cancel':
+                return jsonify(coupon_uses.cancel_order(login_id, payload.get('order_id', '')))
+            return jsonify(coupon_uses.inspect_locked_coupon(login_id, payload.get('coupon_id', '')))
 
     @app.errorhandler(LoginStorageError)
     def account_database_error(error):
@@ -826,17 +844,18 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
             return jsonify(error=str(exc)), exc.status
 
     def clear_login_states(phone):
-        saved=unified.get(phone)
-        if saved is not None:
-            app.extensions['mobile_rights'].forget(saved.id)
-            platforms.forget(saved.id)
-            star_scheduler.forget(saved.id)
-            monthly_scheduler.forget(saved.id)
-            checkin_scheduler.forget(saved.id)
-            lingxi_scheduler.cancel_login(saved.id)
-            credential_cache.forget(saved.id)
-            coupon_uses.reminders.forget(saved.id)
-        unified.forget(phone)
+        with unified.phone_lock(phone):
+            saved=unified.get(phone)
+            if saved is not None:
+                app.extensions['mobile_rights'].forget(saved.id)
+                platforms.forget(saved.id)
+                star_scheduler.forget(saved.id)
+                monthly_scheduler.forget(saved.id)
+                checkin_scheduler.forget(saved.id)
+                lingxi_scheduler.cancel_login(saved.id)
+                credential_cache.forget(saved.id)
+                coupon_uses.reminders.forget(saved.id)
+            unified.forget(phone)
         for logged in all_chat_accounts():
             if logged.app_phone == phone:
                 logged.clear()

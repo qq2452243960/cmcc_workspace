@@ -1,5 +1,6 @@
 from copy import deepcopy
 from datetime import datetime
+from http.cookiejar import CookieJar
 import json
 from pathlib import Path
 import shutil
@@ -12,6 +13,7 @@ from http_transport import requests
 
 from coupon_cashier_h5 import (AUTH_PATH, ORDER_BASE, CouponCashierError, CouponCashierH5,
                                _decrypt, _encrypt)
+from credential_cache import CredentialCache
 
 PHONE = '13800000000'
 ORDER = 'fixture-existing-order'
@@ -27,9 +29,15 @@ class Response:
         return {'body': _encrypt(json.dumps(self.value, ensure_ascii=False, separators=(',', ':')))}
 
 
+class Cookies(dict):
+    def __init__(self):
+        super().__init__()
+        self.jar = CookieJar()
+
+
 class Session:
     def __init__(self):
-        self.headers, self.cookies, self.calls, self.closed = {}, {}, [], False
+        self.headers, self.cookies, self.calls, self.closed = {}, Cookies(), [], False
         self.user_phone = PHONE
         self.record = {'orderId': ORDER, 'loginType': '1', 'customerId': PHONE, 'orderType': '004',
                        'orderItems': [{'orderItemId': 'official-existing-item'}], 'chargeOrderFlag': '0'}
@@ -40,6 +48,9 @@ class Session:
         self.error = None
         self.after_request = None
         self.reject = ''
+        self.cancel_status = ('3', '已取消')
+        self.cancel_data = {}
+        self.records = None
 
     def post(self, url, *, data, headers, **options):
         body = json.loads(_decrypt(data))
@@ -54,11 +65,14 @@ class Session:
             result = {'userInfo': {'uid': self.user_phone, 'telephone': 'encrypted-telephone-placeholder32',
                                   'token': 'private-web-bearer'}}
         elif url.endswith(ORDER_BASE+'orderListQuery'):
-            result = {'busiDataResp': [self.record]}
+            result = {'busiDataResp': self.records if self.records is not None else [self.record]}
         elif url.endswith(ORDER_BASE+'orderDetailQuery'):
             result = self.detail
         elif url.endswith(ORDER_BASE+'orderGoPay'):
             result = {'payUrl': self.pay_url}
+        elif url.endswith(ORDER_BASE+'orderCancel'):
+            self.detail.update(status=self.cancel_status[0], statusDesc=self.cancel_status[1])
+            result = self.cancel_data
         else:
             raise AssertionError('Unsupported endpoint')
         return Response({'returnCode': '0', 'data': result})
@@ -109,6 +123,20 @@ class CashierH5Tests(unittest.TestCase):
                          {'orderId': ORDER, 'payWay': 'WAP', 'oprType': '01', 'channel': '0003', 'loginChannel': '12'})
         self.assertFalse(any(key in body for key in ('amount', 'chargeMoney', 'choseMoney', 'pCardNo')))
         self.assertEqual(len(self.session.calls), 4)
+
+    def test_order_queries_reuse_cached_bearer_across_credential_revision(self):
+        cache = CredentialCache()
+        next_session = Session()
+        sessions = iter((self.session, next_session))
+        client = CouponCashierH5(lambda: deepcopy(self.snapshot), session_factory=lambda: next(sessions),
+                                 credential_cache=cache)
+        client.continue_payment(ORDER)
+        self.assertEqual(self.session.calls[-1][1]['payWay'], 'WAP')
+        self.assertEqual(self.session.calls[-1][1]['orderId'], ORDER)
+        self.snapshot['credential_revision'] += 1
+        self.assertTrue(client.inspect_order(ORDER)['payable'])
+        self.assertEqual([url.rsplit('/', 1)[-1] for url, _, _ in next_session.calls],
+                         ['orderListQuery', 'orderDetailQuery'])
 
     def test_unknown_expected_amount_displays_official_selected_principal_not_gifted_total(self):
         self.session.detail['charge'] = '57'
@@ -236,6 +264,54 @@ process.stdout.write(JSON.stringify({startTime:state.startTime,endTime:state.end
         result = self.client.continue_payment(ORDER, '30')
         self.assertEqual(result['payment_url'], self.session.pay_url)
         self.assertEqual(result['amount'], '30.00')
+
+    def test_cancel_order_submits_official_payload_and_verifies_closed_status(self):
+        for cancel_data in ({}, None):
+            with self.subTest(cancel_data=cancel_data):
+                self.session = Session()
+                self.session.cancel_data = cancel_data
+                client = CouponCashierH5(lambda: deepcopy(self.snapshot), session_factory=lambda: self.session)
+                result = client.cancel_order(ORDER)
+                self.assertEqual((result['status'], result['closed'], result['already_closed']), ('3', True, False))
+                cancel_calls = [(url, body) for url, body, _ in self.session.calls if url.endswith('/orderCancel')]
+                self.assertEqual(len(cancel_calls), 1)
+                self.assertEqual({k: cancel_calls[0][1][k] for k in ('cellNum', 'orderId', 'customerId', 'orderType', 'systemId', 'provcode')},
+                                 {'cellNum': PHONE, 'orderId': ORDER, 'customerId': PHONE, 'orderType': '004', 'systemId': '1001', 'provcode': '851'})
+                self.assertEqual([url.rsplit('/', 1)[-1] for url, _, _ in self.session.calls],
+                                 ['userAuth', 'orderListQuery', 'orderDetailQuery', 'orderCancel', 'orderListQuery', 'orderDetailQuery'])
+
+    def test_cancel_order_skips_already_closed_and_rejects_completed_orders(self):
+        self.session.detail.update(status='24', statusDesc='超时未付撤销')
+        already = self.client.cancel_order(ORDER)
+        self.assertEqual((already['closed'], already['already_closed']), (True, True))
+        self.assertFalse(any(url.endswith('/orderCancel') for url, *_ in self.session.calls))
+        self.session.detail.update(status='10', statusDesc='已完成')
+        with self.assertRaises(CouponCashierError) as error:
+            self.client.cancel_order(ORDER)
+        self.assertEqual(error.exception.code, 'CASHIER_ORDER_NOT_CANCELLABLE')
+        self.assertFalse(any(url.endswith('/orderCancel') for url, *_ in self.session.calls))
+
+    def test_inspect_locked_order_selects_within_48h_and_ignores_completed_or_stale_orders(self):
+        from coupon_client import SHANGHAI
+        fixed_now = datetime(2026, 11, 26, 17, 0, 0, tzinfo=SHANGHAI)
+        self.session.records = [
+            {**self.session.record, 'orderId': 'completed-order', 'status': '10', 'createTime': '2026-11-26 16:30:00'},
+            {**self.session.record, 'orderId': 'timeout-order', 'status': '24', 'createTime': '2026-11-26 15:30:02'},
+        ]
+        self.session.detail.update(orderId='timeout-order', status='24', statusDesc='超时未付撤销',
+                                   chargeChoseFee='30', chargeFee='39', createTime='2026-11-26 15:30:02')
+        with patch('coupon_cashier_h5.datetime') as fake_dt:
+            fake_dt.now.return_value = fixed_now
+            fake_dt.strptime.side_effect = lambda *a, **kw: datetime.strptime(*a, **kw)
+            locked = self.client.inspect_locked_order()
+        self.assertEqual(locked['order_id'], 'timeout-order')
+        self.assertEqual((locked['amount'], locked['credit_amount'], locked['cancellable'], locked['closed']),
+                         ('30.00', '39.00', False, True))
+        self.session.records = [{**self.session.record, 'orderId': 'stale-order', 'status': '24', 'createTime': '2026-11-20 12:00:00'}]
+        with patch('coupon_cashier_h5.datetime') as fake_dt:
+            fake_dt.now.return_value = fixed_now
+            fake_dt.strptime.side_effect = lambda *a, **kw: datetime.strptime(*a, **kw)
+            self.assertIsNone(self.client.inspect_locked_order())
 
     def test_request_crypto_and_sign_match_the_official_h4_function_offline(self):
         sources = Path(__file__).resolve().parents[1]/'analysis'/'coupons-cache'

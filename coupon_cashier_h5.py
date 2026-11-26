@@ -1,6 +1,6 @@
-"""Official H5 continuation of an existing, unpaid recharge order.
+"""Official H5 continuation, inspection and cancellation of recharge orders.
 
-Only userAuth, orderListQuery, orderDetailQuery and orderGoPay are supported.
+Only userAuth, orderListQuery, orderDetailQuery, orderGoPay and orderCancel are supported.
 APP cookies and the H5 bearer token remain in this request's memory.
 """
 import base64
@@ -65,10 +65,21 @@ def _amount(value):
     return result
 
 
+def _order_time(value):
+    text = str(value or '').strip()
+    for pattern in ('%Y-%m-%d %H:%M:%S', '%Y%m%d%H%M%S'):
+        try:
+            return datetime.strptime(text, pattern).replace(tzinfo=SHANGHAI)
+        except ValueError:
+            continue
+    return None
+
+
 class CouponCashierH5:
-    def __init__(self, credentials_provider, *, session_factory=None):
+    def __init__(self, credentials_provider, *, session_factory=None, credential_cache=None):
         self.credentials = credentials_provider
         self.session_factory = session_factory or (lambda: requests.Session(impersonate='chrome'))
+        self.cache = credential_cache
 
     @contextmanager
     def _session(self):
@@ -92,7 +103,7 @@ class CouponCashierH5:
             client.close()
 
     @staticmethod
-    def _request(flow, path, body, *, auth=False):
+    def _request(flow, path, body, *, auth=False, allow_empty_data=False):
         flow.current()
         stamp = str(int(time.time()*1000))
         nonce = ''.join(secrets.choice('0123456789') for _ in range(8))
@@ -118,6 +129,8 @@ class CouponCashierH5:
                                         timeout=(10, 25), allow_redirects=False)
         except requests.RequestsError as error:
             raise CouponCashierError('连接官方订单服务失败，请稍后重新查询；没有付款。', 'CASHIER_NETWORK') from error
+        if response.status_code == 401 and not auth:
+            raise CouponCashierError('官方订单会话已失效。', 'CASHIER_SESSION_EXPIRED', 401)
         if response.status_code != 200:
             raise CouponCashierError('官方订单服务暂未返回有效结果。', 'CASHIER_HTTP')
         try:
@@ -136,17 +149,53 @@ class CouponCashierH5:
             raise error
         data = result.get('data')
         if not isinstance(data, dict):
+            if allow_empty_data and data in (None, ''):
+                return {}
             raise CouponCashierError('官方未返回有效订单数据。', 'CASHIER_FORMAT')
         return data
 
-    def _details(self, flow, order_id, expected_amount):
+    def _authenticate(self, flow):
         auth = self._request(flow, AUTH_PATH, {}, auth=True)
         user = auth.get('userInfo') or {}
         if user.get('uid') != flow.snapshot['phone']:
             raise CouponCashierError('官方订单认证的账号不一致，本次已停止。', 'ACCOUNT_MISMATCH', 409)
         if not isinstance(user.get('token'), str) or not user['token']:
             raise CouponCashierError('官方未返回订单会话凭据，请重新验证账号。', 'CASHIER_AUTH_FAILED', 401)
-        flow.bearer = user['token']
+        return user['token']
+
+    def _with_bearer(self, flow, action):
+        if self.cache is None:
+            flow.bearer = self._authenticate(flow)
+            return action()
+
+        def initialize():
+            bearer = self._authenticate(flow)
+            flow.client.headers['Authorization'] = bearer
+            return bearer
+
+        flow.bearer = self.cache.connect('coupon-order-h5', flow.snapshot, flow.client, initialize,
+                                         headers=('Authorization',))
+        try:
+            result = action()
+        except CouponCashierError as error:
+            if error.code != 'CASHIER_SESSION_EXPIRED':
+                raise
+            self.cache.recover(flow.client)
+            flow.bearer = flow.client.headers['Authorization']
+            try:
+                result = action()
+            except CouponCashierError as retry_error:
+                if retry_error.code == 'CASHIER_SESSION_EXPIRED':
+                    self.cache.invalidate(flow.client)
+                raise
+        self.cache.sync(flow.client)
+        return result
+
+    def _details(self, flow, order_id, expected_amount):
+        _, detail, summary = self._with_bearer(flow, lambda: self._read_order(flow, order_id, expected_amount))
+        return detail, summary
+
+    def _list_orders(self, flow):
         phone = flow.snapshot['phone']
         province = str((flow.snapshot.get('profile') or {}).get('provinceCode') or '')
         today = datetime.now(SHANGHAI).date()
@@ -158,9 +207,15 @@ class CouponCashierH5:
             'provcode': province, 'systemId': '1001',
             'filterType': '', 'page': {'currentPage': 1, 'pageSize': 20}, 'filterPayType': '',
             'tab': '1', 'subBizType': ['101'], 'yzdOrderFlag': True})
-        record = next((row for row in orders.get('busiDataResp', []) if str(row.get('orderId')) == order_id), None)
-        if record is None:
-            raise CouponCashierError('当前账号最近订单中未找到此订单，请到 APP 查看。', 'CASHIER_ORDER_NOT_FOUND', 404)
+        rows = orders.get('busiDataResp', [])
+        if not isinstance(rows, list):
+            raise CouponCashierError('官方未返回有效订单列表。', 'CASHIER_FORMAT')
+        return rows
+
+    def _read_record_detail(self, flow, record, expected_amount):
+        phone = flow.snapshot['phone']
+        province = str((flow.snapshot.get('profile') or {}).get('provinceCode') or '')
+        order_id = str(record.get('orderId') or '')
         first = (record.get('orderItems') or [{}])[0]
         metadata = {'orderId': order_id, 'orderItemId': first.get('orderItemId') or '',
                     'customerId': record.get('customerId') or '', 'orderType': record.get('orderType') or '',
@@ -179,10 +234,17 @@ class CouponCashierH5:
         amount = _amount(detail.get('chargeChoseFee'))
         if status == '17' and expected_amount is not None and amount != expected_amount:
             raise CouponCashierError('官方订单应付金额与预约金额不一致，本次没有进入收银台。', 'CASHIER_AMOUNT_MISMATCH', 409)
-        return detail, {'order_id': order_id, 'amount': format(amount, '.2f'),
-                        'account_masked': phone[:3]+'****'+phone[-4:], 'status': status,
-                        'status_description': str(detail.get('statusDesc') or '官方状态 '+status),
-                        'payable': status == '17', 'closed': status in ('24', '25', '77', '3')}
+        return record, detail, {'order_id': order_id, 'amount': format(amount, '.2f'),
+                                'account_masked': phone[:3]+'****'+phone[-4:], 'status': status,
+                                'status_description': str(detail.get('statusDesc') or '官方状态 '+status),
+                                'payable': status == '17', 'closed': status in ('24', '25', '77', '3')}
+
+    def _read_order(self, flow, order_id, expected_amount):
+        rows = self._list_orders(flow)
+        record = next((row for row in rows if str(row.get('orderId')) == order_id), None)
+        if record is None:
+            raise CouponCashierError('当前账号最近订单中未找到此订单，请到 APP 查看。', 'CASHIER_ORDER_NOT_FOUND', 404)
+        return self._read_record_detail(flow, record, expected_amount)
 
     @staticmethod
     def _selection(order_id, expected_amount):
@@ -195,6 +257,66 @@ class CouponCashierH5:
         with self._session() as flow:
             _, summary = self._details(flow, order_id, expected)
             return summary
+
+    def inspect_locked_order(self, *, order_id='', window_hours=48):
+        if not isinstance(order_id, str) or len(order_id) > 128:
+            raise CouponCashierError('订单筛选无效。', 'INVALID_ORDER', 400)
+        with self._session() as flow:
+            def read_candidate():
+                rows = [row for row in self._list_orders(flow) if str(row.get('orderType')) == '004']
+                record = next((row for row in rows if order_id and str(row.get('orderId')) == order_id), None)
+                if record is None:
+                    record = next((row for row in rows if str(row.get('status')) == '17'), None)
+                if record is None:
+                    cutoff = datetime.now(SHANGHAI) - timedelta(hours=window_hours)
+                    for row in rows:
+                        if str(row.get('status')) == '10':
+                            continue
+                        created = _order_time(row.get('createTime') or row.get('orderTime'))
+                        if created is not None and created >= cutoff:
+                            record = row
+                            break
+                if record is None:
+                    return None
+                _, detail, summary = self._read_record_detail(flow, record, None)
+                credit = _amount(detail.get('chargeFee') or detail.get('charge') or detail.get('chargeChoseFee'))
+                return {**summary, 'credit_amount': format(credit, '.2f'),
+                        'created_at_text': str(detail.get('createTime') or record.get('createTime') or ''),
+                        'cancellable': summary['payable']}
+
+            return self._with_bearer(flow, read_candidate)
+
+    def cancel_order(self, order_id, expected_amount=None):
+        expected = self._selection(order_id, expected_amount)
+        with self._session() as flow:
+            record, _, summary = self._with_bearer(flow, lambda: self._read_order(flow, order_id, expected))
+            if summary['closed']:
+                return {**summary, 'already_closed': True}
+            if not summary['payable']:
+                error = CouponCashierError('订单当前状态：'+summary['status_description']+'，不能取消。',
+                                           'CASHIER_ORDER_NOT_CANCELLABLE', 409)
+                error.order_summary = dict(summary)
+                raise error
+            phone = flow.snapshot['phone']
+            province = str((flow.snapshot.get('profile') or {}).get('provinceCode') or '')
+            try:
+                self._request(flow, ORDER_BASE+'orderCancel', {
+                    'cellNum': phone, 'orderId': order_id, 'customerId': record.get('customerId') or '',
+                    'orderType': '004', 'systemId': '1001', 'provcode': province}, allow_empty_data=True)
+            except CouponCashierError as error:
+                if error.code in ('CASHIER_NETWORK', 'CASHIER_HTTP', 'CASHIER_FORMAT'):
+                    raise CouponCashierError('取消订单请求结果待核实，请点击“核对官方订单状态”确认，本次不会自动重发。',
+                                             'CASHIER_CANCEL_UNKNOWN', 502) from error
+                raise
+            _, _, verified = self._read_order(flow, order_id, None)
+            if self.cache is not None:
+                self.cache.sync(flow.client)
+            if not verified['closed']:
+                error = CouponCashierError('取消请求已提交，官方当前状态：'+verified['status_description']+'，请稍后核对订单状态。',
+                                           'CASHIER_CANCEL_UNCONFIRMED', 409)
+                error.order_summary = dict(verified)
+                raise error
+            return {**verified, 'already_closed': False}
 
     def continue_payment(self, order_id, expected_amount=None):
         expected = self._selection(order_id, expected_amount)

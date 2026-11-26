@@ -20,7 +20,7 @@
     <div id="coupons-accounts" class="coupons-accounts" role="group" aria-label="卡券使用账号"></div>
   </section>
   <p id="coupons-feedback" class="coupons-feedback" role="status" hidden></p>
-  <section id="coupons-pending" class="coupons-account-panel" hidden><div class="coupons-account-heading"><h2>待支付订单</h2><span>继续已有订单，无需重新下单</span></div><div id="coupons-pending-list"></div></section>
+  <section id="coupons-pending" class="coupons-account-panel" hidden><div class="coupons-account-heading"><h2>待支付订单</h2><span>从「待支付订单」打开原订单 · 付款窗口 30 分钟，重新登录或刷新支付链接不会延长窗口；未付且未取消可能占用原券最长 48 小时</span></div><div id="coupons-pending-list"></div></section>
   <section class="coupons-panel" aria-label="卡券列表">
     <div class="coupons-list-heading"><div class="coupons-tabs" role="group" aria-label="卡券状态"><button type="button" class="selected" data-coupons-state="available" aria-pressed="true">可使用</button><button type="button" data-coupons-state="history" aria-pressed="false">卡券历史</button></div><div id="coupons-current-account" class="coupons-current-account">尚未选择账号</div></div>
     <div class="coupons-toolbar"><div class="coupons-filters"><input id="coupons-search" type="search" placeholder="搜索卡券名称" aria-label="搜索已加载卡券" autocomplete="off"><select id="coupons-category" aria-label="筛选卡券类型"><option value="all">全部类型</option><option value="fee">话费券</option><option value="flow">流量券</option><option value="other">其他卡券</option></select><select id="coupons-sort" aria-label="卡券排序" aria-describedby="coupons-order-note"><option value="default">综合排序</option><option value="recent">最近领取</option><option value="oldest">最早领取</option><option value="expiring">即将失效</option></select><span id="coupons-order-note" class="coupons-order-note" hidden>历史按官方顺序展示</span></div><span id="coupons-result-count">选择账号后查看卡券</span></div>
@@ -29,13 +29,13 @@
   </section>
   <p class="coupons-footnote">支持的卡券可兑换话费、流量或用于充值；支付链接和二维码会在订单生成后显示，付款由你手动完成。</p>
 </main>
-<dialog id="coupons-details" aria-labelledby="coupons-details-title"><div class="coupons-dialog-heading"><div><span id="coupons-details-category" class="coupons-detail-category"></span><h2 id="coupons-details-title">卡券详情</h2></div><button id="coupons-details-close" class="close quiet" type="button" aria-label="关闭卡券详情">×</button></div><div class="coupons-details-value"><strong id="coupons-details-amount"></strong><span id="coupons-details-state"></span></div><dl id="coupons-details-meta" class="coupons-details-meta"></dl><section class="coupons-details-description"><h3>使用说明</h3><p id="coupons-details-description"></p></section><p class="coupons-details-note">支持的卡券可从列表操作栏兑换话费或用于充值，付款由你自行完成。</p></dialog>
+<dialog id="coupons-details" aria-labelledby="coupons-details-title"><div class="coupons-dialog-heading"><div><span id="coupons-details-category" class="coupons-detail-category"></span><h2 id="coupons-details-title">卡券详情</h2></div><button id="coupons-details-close" class="close quiet" type="button" aria-label="关闭卡券详情">×</button></div><div class="coupons-details-value"><strong id="coupons-details-amount"></strong><span id="coupons-details-state"></span></div><dl id="coupons-details-meta" class="coupons-details-meta"></dl><section class="coupons-details-description"><h3>使用说明</h3><p id="coupons-details-description"></p></section><p id="coupons-details-note" class="coupons-details-note">支持的卡券可从列表操作栏兑换话费或用于充值，付款由你自行完成。</p></dialog>
 <dialog id="coupons-use" aria-labelledby="coupons-use-title"><form id="coupons-use-form">
   <div class="coupons-dialog-heading"><div><span class="coupons-detail-category">使用卡券</span><h2 id="coupons-use-title">正在准备…</h2></div><button id="coupons-use-close" class="close quiet" type="button" aria-label="关闭用券窗口">×</button></div>
   <dl id="coupons-use-meta" class="coupons-details-meta"></dl>
   <section class="coupons-use-description"><h3>官方说明</h3><p id="coupons-use-description">正在读取卡券使用方式，请稍候。</p></section>
   <div id="coupons-use-sms-field" class="coupons-use-field" hidden><label for="coupons-use-code">短信验证码</label><div class="coupons-use-sms-row"><input id="coupons-use-code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="输入短信验证码"><button id="coupons-use-sms" class="secondary" type="button">获取验证码</button></div></div>
-  <div id="coupons-use-charge-field" class="coupons-use-field" hidden><label>最优充值方案</label><input id="coupons-use-charge" type="hidden"><p id="coupons-use-best" class="coupons-best-plan"></p><p class="coupons-use-note">按官方规则选择优惠比例最高、实付更少的方案，生成订单后获取官方支付链接。</p></div>
+  <div id="coupons-use-charge-field" class="coupons-use-field" hidden><label>最优充值方案</label><input id="coupons-use-charge" type="hidden"><p id="coupons-use-best" class="coupons-best-plan"></p><p class="coupons-use-note">按官方规则选择优惠比例最高、实付更少的方案。付款窗口为 30 分钟，重新登录或刷新支付链接不会延长窗口；未付款且未取消的订单可能占用原券最长 48 小时。</p></div>
   <p id="coupons-use-message" class="coupons-use-message" role="status" hidden></p>
   <section id="coupons-use-verification" class="coupons-use-field" hidden><h3>请完成官方安全验证</h3><p class="coupons-use-note">完成验证后会自动继续，无需再次点击。</p><div id="coupons-use-captcha"></div></section>
   <p id="coupons-use-error" class="coupons-feedback coupons-use-error" role="alert" hidden></p>
@@ -54,7 +54,19 @@
       </div>
     </div>
   </section>
-  <button id="coupons-use-get-payment" class="secondary" type="button" hidden>获取支付链接</button>
+  <div class="coupons-order-tools">
+    <button id="coupons-use-get-payment" class="secondary" type="button" hidden>获取支付链接</button>
+    <button id="coupons-payment-status" class="secondary" type="button" hidden>核对官方订单状态</button>
+    <button id="coupons-order-cancel" class="secondary coupons-danger-outline" type="button" hidden>取消订单</button>
+  </div>
+  <section id="coupons-order-cancel-box" class="coupons-use-field coupons-cancel-confirm" aria-labelledby="coupons-order-cancel-title" hidden>
+    <h3 id="coupons-order-cancel-title">确认取消该未支付订单？</h3>
+    <p class="coupons-use-note">确认后将通过官方接口关闭此充值订单，不可再继续付款；原话费券将按官方规则退回。</p>
+    <div class="coupons-cancel-actions">
+      <button id="coupons-order-cancel-dismiss" class="secondary" type="button">暂不取消</button>
+      <button id="coupons-order-cancel-confirm" class="primary coupons-danger" type="button">确认取消订单</button>
+    </div>
+  </section>
   <div class="coupons-use-actions"><button id="coupons-use-recheck" class="secondary" type="button" hidden>核实上次结果</button><button id="coupons-use-retry" class="secondary" type="button" hidden>重新准备兑换</button><button id="coupons-use-cancel" class="secondary" type="button">取消</button><button id="coupons-use-confirm" class="primary" type="submit" disabled>请稍候</button></div>
 </form></dialog>
 <p id="coupons-toast" class="coupons-toast" role="status" aria-live="polite" hidden></p>

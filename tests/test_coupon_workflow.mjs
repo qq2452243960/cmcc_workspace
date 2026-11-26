@@ -53,6 +53,9 @@ async function fixture(mode,options={}) {
       else if(options.unknownSubmission&&!body.retry)result={state:'unconfirmed',can_retry:true,message:'官方当前仍显示此券可用，请核实上次结果。'};
       else result={operation_id:++prepareCount===1?'operation':'operation-'+prepareCount,kind:card.use_kind,choices:[{value:'30',label:'充值30元'}]};
     }
+    else if(url==='/api/coupons/use/order'&&options.order){
+      result=options.order(body,pending);
+    }
     else if(url==='/api/coupons/use/confirm'||url==='/api/coupons/use/payment') {
       if(options.closedPayment&&url==='/api/coupons/use/payment')result={state:'closed',message:'订单付款窗口已结束'};
       else if(options.failedResultCode&&(!loggedIn||options.repeatError)){
@@ -519,4 +522,73 @@ test('coupon name labels combine strict recharge value with a 72-hour expiry win
   assert.deepEqual(tags('exchange-later'),['值得兑']);
   assert.equal(calls.filter(call=>call.url.startsWith('/api/coupons?')).length,1);
   assert.ok(calls.every(call=>!call.body));
+});
+
+test('checking official order status updates the selected order without recreating payment',async()=>{
+  const { get,calls }=await fixture('payment',{readyPayment:true,order:body=>{
+    assert.deepEqual(body,{login_id:'account',order_id:'existing-order',action:'status'});
+    return {state:'order_status',payable:false,message:'官方订单状态：充值成功。'};
+  }});
+  assert.equal(get('coupons-payment-panel').hidden,false);
+  await get('coupons-payment-status').click();
+  assert.equal(get('coupons-use-message').textContent,'官方订单状态：充值成功。');
+  assert.equal(get('coupons-payment-panel').hidden,true);
+  assert.equal(get('coupons-use-get-payment').hidden,true);
+  assert.ok(calls.filter(call=>call.url.includes('/use/')).every(call=>call.body.order_id==='existing-order'));
+  assert.ok(!calls.some(call=>call.url.endsWith('/use/confirm')));
+});
+
+test('cancelling a pending order requires explicit confirmation, closes the modal and refreshes coupons',async()=>{
+  const pending=[{order_id:'existing-order',coupon_name:'9元话费加赠券',amount:'30.00'}];
+  const {get,calls}=await fixture('payment',{readyPayment:true,pendingOrders:pending,order:(body,rows)=>{
+    assert.deepEqual(body,{login_id:'account',order_id:'existing-order',action:'cancel'});
+    rows.length=0;
+    return {state:'closed',cancelled:true,order_id:'existing-order',message:'订单已取消（官方状态：已取消）'};
+  }});
+  assert.equal(get('coupons-order-cancel').hidden,false);
+  assert.equal(get('coupons-order-cancel-box').hidden,true);
+  await get('coupons-order-cancel').click();
+  assert.equal(get('coupons-order-cancel').hidden,true);
+  assert.equal(get('coupons-order-cancel-box').hidden,false);
+  await get('coupons-order-cancel-dismiss').click();
+  assert.equal(get('coupons-order-cancel-box').hidden,true);
+  assert.equal(calls.filter(c=>c.url==='/api/coupons/use/order').length,0);
+  await get('coupons-order-cancel').click();
+  await get('coupons-order-cancel-confirm').click();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.filter(c=>c.url==='/api/coupons/use/order').length,1);
+  assert.equal(get('coupons-use').open,false);
+  assert.equal(get('coupons-pending').hidden,true);
+  assert.match(get('coupons-toast').textContent,/已取消订单/);
+  assert.equal(calls.filter(c=>c.url.startsWith('/api/coupons?')).length,2);
+});
+
+test('locked fee coupon checks official order status without exposing payment links and permits cancelling unpaid orders',async()=>{
+  let cancellable=false;
+  const lockedCard={id:'locked-fee-coupon-000001',name:'9元话费加赠券',category:'fee',status:'官方状态 9',amount:'9',unit:'元'};
+  const env=await fixture('counts',{onlyCounts:true,itemsByAccount:{account:[lockedCard]},order:body=>{
+    if(body.action==='locked'){
+      return {
+        state:'locked_status',order_id:'688404602031823714',amount:'30.00',credit_amount:'39.00',
+        created_at_text:'2026-11-26 15:30:02',status_description:cancellable?'待支付':'超时未付撤销',
+        cancellable,message:cancellable?'官方订单仍为待支付':'官方订单状态：超时未付撤销。未付款且未主动取消的订单可能占用原券最长 48 小时。',
+      };
+    }
+    return {state:'closed',cancelled:true,order_id:body.order_id,message:'订单已取消'};
+  }});
+  const findButton=(node,label)=>node.textContent===label?node:node.children.map(child=>findButton(child,label)).find(Boolean);
+  await findButton(env.get('coupons-list'),'核对原订单').click();
+  assert.equal(env.get('coupons-use').open,true);
+  assert.match(renderedText(env.get('coupons-use-meta')),/688404602031823714.*超时未付撤销/);
+  assert.match(env.get('coupons-use-message').textContent,/48 小时/);
+  assert.equal(env.get('coupons-use-get-payment').hidden,true);
+  assert.equal(env.get('coupons-order-cancel').hidden,true);
+  cancellable=true;
+  await env.get('coupons-payment-status').click();
+  assert.equal(env.get('coupons-order-cancel').hidden,false);
+  await env.get('coupons-order-cancel').click();
+  await env.get('coupons-order-cancel-confirm').click();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(env.get('coupons-use').open,false);
+  assert.equal(env.calls.some(c=>c.url==='/api/coupons/use/payment'||c.url==='/api/coupons/use/confirm'),false);
 });

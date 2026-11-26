@@ -36,3 +36,13 @@
 .coupons-tag-redeem{color:#2e6caa;background:#eff5fc;border-color:#dae8f7}
 .coupons-tag-expiring{color:#b45d29;background:#fff5e9;border-color:#f4e0c7}
 @media(max-width:1100px){.coupons-columns{grid-template-columns:minmax(0,1fr)}.coupons-column-right{border-inline-start:0;border-top:1px solid var(--ws-line)}}
+
+.coupons-status.locked{color:#b45d29;background:#fff5e9}
+.coupons-order-tools{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:14px}
+.coupons-order-tools:empty{display:none}
+.workspace-app button.coupons-danger-outline{color:#c0454f;border-color:#f0cfd2;background:#fff8f8}
+.workspace-app button.coupons-danger-outline:hover:not(:disabled){border-color:#e3a8ae;background:#ffefef}
+.coupons-cancel-confirm{padding:16px 18px;border:1px solid #f2d5d8;border-radius:8px;background:#fff8f8}
+.coupons-cancel-confirm h3{margin:0;font-size:14px;color:#a53942}
+.coupons-cancel-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:12px}
+.workspace-app button.coupons-danger{background:#c8434e;border-color:#c8434e;color:#fff}

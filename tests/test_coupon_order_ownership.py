@@ -169,3 +169,66 @@ class PendingOrderOwnershipTests(unittest.TestCase):
                 self.manager.payment('original-account', 'fixture-order', captcha_token='old-token')
             self.assertEqual(caught.exception.code, 'PAYMENT_CAPTCHA_EXPIRED')
             gateway.assert_not_called()
+
+    def test_cancel_order_closes_bound_pending_order_and_blocks_cross_account_access(self):
+        self.manager.bind_pending('original-account', [self.coupon])
+        self.manager.data[self.key].update(
+            charge_amount='30.00',
+            payment={'payment_url': 'https://mclient.alipay.com/cashierRoutePay.htm?awid=fixture'},
+        )
+        with patch('coupon_use.CouponCashierH5') as cashier:
+            with self.assertRaises(CouponUseError) as denied:
+                self.manager.cancel_order('another-account', 'fixture-order')
+            self.assertEqual(denied.exception.code, 'ORDER_NOT_FOUND')
+            cashier.assert_not_called()
+            cashier.return_value.cancel_order.return_value = {
+                'order_id': 'fixture-order', 'status': '3', 'status_description': '已取消',
+                'payable': False, 'closed': True, 'already_closed': False,
+            }
+            result = self.manager.cancel_order('original-account', 'fixture-order')
+            cashier.return_value.cancel_order.assert_called_once_with('fixture-order')
+        self.assertEqual((result['state'], result['cancelled']), ('closed', True))
+        self.assertEqual(self.manager.pending('original-account'), [])
+        row = self.manager.data[self.key]
+        self.assertEqual((row['state'], row['closed_reason']), ('closed', 'order_cancelled'))
+        self.assertNotIn('payment', row)
+
+    def test_order_status_clears_cached_payment_when_no_longer_payable_and_blocks_other_accounts(self):
+        self.manager.bind_pending('original-account', [self.coupon])
+        self.manager.data[self.key].update(
+            charge_amount='30.00',
+            payment={'payment_url': 'https://mclient.alipay.com/cashierRoutePay.htm?awid=fixture'},
+        )
+        with patch('coupon_use.CouponCashierH5') as cashier:
+            with self.assertRaises(CouponUseError) as denied:
+                self.manager.order_status('another-account', 'fixture-order')
+            self.assertEqual(denied.exception.code, 'ORDER_NOT_FOUND')
+            cashier.assert_not_called()
+            cashier.return_value.inspect_order.return_value = {
+                'payable': False, 'closed': False, 'status_description': '充值成功',
+            }
+            status = self.manager.order_status('original-account', 'fixture-order')
+        self.assertEqual(status, {'state': 'order_status', 'payable': False, 'message': '官方订单状态：充值成功。'})
+        self.assertNotIn('payment', self.manager.data[self.key])
+        self.assertEqual(self.manager.pending('original-account')[0]['status_message'], status['message'])
+        self.assertEqual(self.manager.payment('original-account', 'fixture-order'), status)
+
+    def test_inspect_locked_coupon_allows_cancelling_unpaid_order_without_reopening_payment(self):
+        manager = CouponUseManager(lambda _: {'phone': '13800000000', 'credential_revision': 1})
+        with patch('coupon_use.CouponCashierH5') as cashier:
+            cashier.return_value.inspect_locked_order.return_value = {
+                'order_id': 'app-unpaid-order', 'amount': '30.00', 'credit_amount': '39.00',
+                'created_at_text': '2026-11-26 16:00:00', 'status': '17', 'status_description': '待支付',
+                'payable': True, 'closed': False, 'cancellable': True,
+            }
+            inspected = manager.inspect_locked_coupon('original-account', self.coupon['id'])
+            self.assertEqual((inspected['state'], inspected['cancellable'], inspected['order_id']),
+                             ('locked_status', True, 'app-unpaid-order'))
+            self.assertNotIn('payment_url', inspected)
+            self.assertEqual(manager.pending('original-account'), [])
+            cashier.return_value.cancel_order.return_value = {
+                'order_id': 'app-unpaid-order', 'status': '3', 'status_description': '已取消',
+                'payable': False, 'closed': True, 'already_closed': False,
+            }
+            cancelled = manager.cancel_order('original-account', 'app-unpaid-order')
+            self.assertTrue(cancelled['cancelled'])

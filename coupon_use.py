@@ -25,6 +25,7 @@ from http_transport import requests
 from coupon_client import (CouponClient, CouponError, ORIGIN, ENTRY, _cbc_encrypt,
                            _item, _payload, _unpack, RECHARGE_CARD_TYPES, COUPON_PROTOCOLS)
 from coupon_alipay import CouponAlipay, CouponAlipayError
+from coupon_cashier_h5 import CouponCashierH5
 from app_login import AppLoginSession
 from coupon_reminders import CouponReminders
 
@@ -149,6 +150,7 @@ class CouponUseManager:
         self.app_session_recover = app_session_recover
         self.lock, self.operations = RLock(), {}
         self.payment_challenges = {}
+        self.locked_orders = {}
         self.data = (storage.load_coupon_use_data() if storage is not None else None) or {}
         self.reminders = CouponReminders(storage)
         if any(record['state'] == 'submitted' for record in self.data.values()):
@@ -184,7 +186,7 @@ class CouponUseManager:
                     row['payment_expires_at'] = deadline
                     if expired:
                         row.update(state='closed',closed_at=now,closed_reason='payment_window_ended',
-                            result={'state':'closed','message':'此订单的 30 分钟付款窗口已结束，已移出待支付列表；支付和到账结果以官方订单记录为准。'})
+                            result={'state':'closed','message':'此订单的 30 分钟付款窗口已结束，已移出待支付列表；未付款且未取消的订单可能占用原券最长 48 小时，支付和到账结果以官方订单记录为准。'})
                         row.pop('payment',None)
                         self.payment_challenges.pop((row.get('login_id'),row.get('order_id')),None)
             if updated is not None:self._save(updated)
@@ -359,23 +361,143 @@ class CouponUseManager:
         with self.lock:
             return [dict(order_id=record['order_id'], coupon_name=record.get('coupon_name', ''),
                          coupon_id=record.get('coupon_id', ''), amount=record.get('charge_amount'),
+                         status_message=(record.get('payment_status') or {}).get('message'),
                          created_at=record.get('created_at'),expires_at=record.get('payment_expires_at'),
                          expires_in=max(0,record['payment_expires_at']-time.time()) if record.get('payment_expires_at') is not None else None)
                     for record in self.data.values()
                     if record.get('login_id') == login_id and record['state'] == 'payment_required']
 
-    def payment(self, login_id, order_id, *, refresh=False, captcha_token=''):
-        if (not isinstance(login_id, str) or not isinstance(order_id, str) or not isinstance(refresh, bool)
-                or not isinstance(captcha_token, str) or len(captcha_token) > 4096):
-            raise CouponUseError('请选择本机已生成的待支付订单。', 'INVALID_ORDER', 400)
+    def _payment_order(self, login_id, order_id):
         self._expire_pending()
         with self.lock:
             record = next((deepcopy(row) for row in self.data.values()
                            if row.get('login_id') == login_id and row.get('order_id') == order_id), None)
-        if record is not None and record['state'] == 'closed':
-            return deepcopy(record['result'])
-        if record is None or record['state'] != 'payment_required':
+        if record is None or record['state'] not in ('payment_required', 'closed'):
             raise CouponUseError('未找到此账号的待支付订单，请刷新卡券列表。', 'ORDER_NOT_FOUND', 404)
+        return record
+
+    def order_status(self, login_id, order_id):
+        if not isinstance(login_id, str) or not login_id or not isinstance(order_id, str) or not 1 <= len(order_id) <= 128:
+            raise CouponUseError('请选择待核对的充值订单。', 'INVALID_ORDER', 400)
+        record = self._payment_order(login_id, order_id)
+        snapshot = self.payment_credentials(login_id)
+        if snapshot is None:
+            raise CouponUseError('账号已退出，请重新添加账号。', 'APP_LOGIN_REQUIRED', 401)
+        summary = CouponCashierH5(lambda: {**snapshot, 'id': login_id},
+                                  credential_cache=self.credential_cache).inspect_order(order_id)
+        description = re.sub(r'1[3-9]\d{9}', lambda m: m[0][:3]+'****'+m[0][-4:], summary['status_description'])[:100]
+        result = {'state': 'closed' if summary['closed'] else 'order_status',
+                  'payable': summary['payable'], 'message': '官方订单状态：'+description+'。'}
+        if result['state'] == 'closed' or not result['payable'] or record.get('payment_status'):
+            self._record_payment(login_id, order_id, result)
+        return result
+
+    def _record_payment(self, login_id, order_id, official_result):
+        with self.lock:
+            updated = deepcopy(self.data)
+            for row in updated.values():
+                if row.get('order_id') != order_id or row.get('login_id') != login_id or row['state'] != 'payment_required':
+                    continue
+                if official_result.get('payable') is True:
+                    row.pop('payment_status', None)
+                else:
+                    row.pop('payment', None)
+                    self.payment_challenges.pop((login_id, order_id), None)
+                    if official_result['state'] == 'closed':
+                        row.pop('payment_status', None)
+                        row.update(state='closed', result=official_result, closed_at=time.time(),
+                                   closed_reason='provider_closed')
+                    else:
+                        row['payment_status'] = official_result
+                self._save(updated)
+                return
+
+    def inspect_locked_coupon(self, login_id, coupon_id):
+        if not isinstance(login_id, str) or not login_id or not isinstance(coupon_id, str) or not re.fullmatch(r'[0-9a-f]{24}', coupon_id):
+            raise CouponUseError('请选择账号及已锁定的话费券。', 'INVALID_SELECTION', 400)
+        self._expire_pending()
+        key = hashlib.sha256(_json([login_id, coupon_id]).encode()).hexdigest()
+        with self.lock:
+            record = deepcopy(self.data.get(key))
+            if record and record['state'] == 'payment_required':
+                return {'state': 'payment_required', 'order': {'order_id': record['order_id'],
+                        'coupon_name': record.get('coupon_name', ''), 'amount': record.get('charge_amount'),
+                        'status_message': (record.get('payment_status') or {}).get('message')}}
+            hint = (record or {}).get('order_id') or next(
+                (row.get('order_id') for row in reversed(list(self.data.values()))
+                 if row.get('coupon_id') == coupon_id and row.get('order_id')), '')
+        snapshot = self.credentials(login_id)
+        order = CouponCashierH5(lambda: snapshot, credential_cache=self.credential_cache).inspect_locked_order(order_id=hint)
+        if order is None:
+            return {'state': 'locked_status', 'cancellable': False,
+                    'message': '最近 48 小时充值订单中未找到关联记录。未付款且未取消的订单可能占用原券最长 48 小时；若刚取消或超时未付，请等待官方自动退回。'}
+        masked = snapshot['phone'][:3]+'****'+snapshot['phone'][-4:]
+        description = re.sub(r'1[3-9]\d{9}', masked, order['status_description'])[:100]
+        if order['cancellable']:
+            with self.lock:
+                self.locked_orders[(login_id, order['order_id'])] = time.monotonic() + 600
+            message = '官方订单当前仍为“'+description+'”，正在占用此话费券。本地 30 分钟付款窗口已结束时不可延长或重新获取支付链接；如需释放原券，可点击下方“取消订单”。'
+        elif order['closed']:
+            if order['status'] == '24':
+                message = '官方订单状态：'+description+'。此订单因超过 30 分钟未付款由系统自动撤销（非有效期内手动取消），中国移动卡券中心不会即时解锁，需等待官方后台对账自动退回（最长 48 小时），本地无法强制解除服务端锁定。'
+            else:
+                message = '官方订单状态：'+description+'。该订单已关闭，无需重复取消；若原券尚未同步解锁，中国移动后台最长在 48 小时内自动退回。'
+        else:
+            message = '官方订单状态：'+description+'。当前不可取消，请以官方订单处理结果为准。'
+        return {'state': 'locked_status', 'order_id': order['order_id'], 'amount': order['amount'],
+                'credit_amount': order['credit_amount'], 'created_at_text': order['created_at_text'],
+                'status_description': description, 'cancellable': order['cancellable'], 'message': message}
+
+    def cancel_order(self, login_id, order_id):
+        if not isinstance(login_id, str) or not login_id or not isinstance(order_id, str) or not 1 <= len(order_id) <= 128:
+            raise CouponUseError('请选择待取消的充值订单。', 'INVALID_ORDER', 400)
+        self._expire_pending()
+        now = time.monotonic()
+        with self.lock:
+            for item_key, expires in list(self.locked_orders.items()):
+                if expires <= now:
+                    self.locked_orders.pop(item_key, None)
+            record = next((deepcopy(row) for row in self.data.values()
+                           if row.get('login_id') == login_id and row.get('order_id') == order_id), None)
+            locked_allowed = (login_id, order_id) in self.locked_orders
+        if (record is None or record['state'] not in ('payment_required', 'closed')) and not locked_allowed:
+            raise CouponUseError('未找到此账号可取消的充值订单，请先刷新或核对原订单。', 'ORDER_NOT_FOUND', 404)
+        snapshot = self.payment_credentials(login_id)
+        if snapshot is None:
+            raise CouponUseError('账号已退出，请重新添加账号。', 'APP_LOGIN_REQUIRED', 401)
+        summary = CouponCashierH5(lambda: {**snapshot, 'id': login_id},
+                                  credential_cache=self.credential_cache).cancel_order(order_id)
+        description = re.sub(r'1[3-9]\d{9}', lambda m: m[0][:3]+'****'+m[0][-4:], summary['status_description'])[:100]
+        cancelled = not summary.get('already_closed')
+        message = ('订单已取消（官方状态：'+description+'），已移出待支付列表；若卡券尚未即时恢复，官方系统最长在 48 小时内自动退回。'
+                   if cancelled else
+                   '官方订单已关闭（'+description+'），无需重复取消；若原券仍显示锁定，官方系统最长在 48 小时内自动退回。')
+        result = {'state': 'closed', 'cancelled': cancelled, 'order_id': order_id, 'message': message}
+        with self.lock:
+            self.locked_orders.pop((login_id, order_id), None)
+            self.payment_challenges.pop((login_id, order_id), None)
+            updated = deepcopy(self.data)
+            changed = False
+            for row in updated.values():
+                if row.get('login_id') == login_id and row.get('order_id') == order_id and row['state'] == 'payment_required':
+                    row.pop('payment', None)
+                    row.pop('payment_status', None)
+                    row.update(state='closed', result=result, closed_at=time.time(),
+                               closed_reason='order_cancelled' if cancelled else 'provider_closed')
+                    changed = True
+            if changed:
+                self._save(updated)
+        return result
+
+    def payment(self, login_id, order_id, *, refresh=False, captcha_token=''):
+        if (not isinstance(login_id, str) or not isinstance(order_id, str) or not isinstance(refresh, bool)
+                or not isinstance(captcha_token, str) or len(captcha_token) > 4096):
+            raise CouponUseError('请选择本机已生成的待支付订单。', 'INVALID_ORDER', 400)
+        record = self._payment_order(login_id, order_id)
+        if record['state'] == 'closed':
+            return record['result']
+        if record.get('payment_status'):
+            return record['payment_status']
         with self.lock:
             challenge = self.payment_challenges.get((login_id, order_id))
         if challenge is not None:
@@ -424,14 +546,7 @@ class CouponUseManager:
             if not getattr(error, 'safe', {}).get('closed'):
                 raise
             result = {'state': 'closed', 'message': '此订单已超时关闭，请刷新卡券后重新生成订单。'}
-            with self.lock:
-                updated = deepcopy(self.data)
-                for row in updated.values():
-                    if row.get('order_id') == order_id and row.get('login_id') == login_id:
-                        row.update(state='closed',result=result,closed_at=time.time(),closed_reason='provider_closed')
-                        row.pop('payment',None)
-                self.payment_challenges.pop((login_id,order_id),None)
-                self._save(updated)
+            self._record_payment(login_id, order_id, result)
             return result
         if payment.get('payment_type') != 'alipay_web':
             raise CouponUseError('该订单返回的支付宝通道暂不支持直接打开，请在 APP 继续支付。', 'PAYMENT_ROUTE_UNSUPPORTED', 409)
@@ -442,7 +557,8 @@ class CouponUseManager:
             self.payment_challenges.pop((login_id, order_id), None)
             updated = deepcopy(self.data)
             for row in updated.values():
-                if row.get('order_id') == order_id and row.get('login_id') == login_id:
+                if (row.get('order_id') == order_id and row.get('login_id') == login_id
+                        and row['state'] == 'payment_required' and not row.get('payment_status')):
                     row.update(payment=result, charge_amount=result['amount'])
             self._save(updated)
         return result
@@ -637,7 +753,8 @@ class CouponUseManager:
                     updated[key].update(login_id=login_id, coupon_id=coupon_id)
                     self._save(updated)
                 return {'state': 'payment_required', 'order': {'order_id': record['order_id'],
-                        'coupon_name': record.get('coupon_name', ''), 'amount': record.get('charge_amount')}}
+                        'coupon_name': record.get('coupon_name', ''), 'amount': record.get('charge_amount'),
+                        'status_message': (record.get('payment_status') or {}).get('message')}}
             if record is None or record['state'] not in ('submitted', 'unknown', 'accepted'):
                 self._check_submission(key)
             existing = next((item for item in reversed(self.operations.values())
@@ -719,7 +836,8 @@ class CouponUseManager:
                 'description': str(row.get('stallInfo') or ''),
                 'requires_sms': operation.requires_sms,
                 'choices': [{'value': choice['value'], 'label': choice['label']} for choice in operation.choices],
-                'message': '确认后提交兑换申请，无需支付费用。' if operation.kind != 'recharge' else '确认后生成待支付充值订单，并显示官方支付入口。'}
+                'message': ('确认后提交兑换申请，无需支付费用。' if operation.kind != 'recharge' else
+                            '确认后生成待支付充值订单，并显示官方支付入口。付款窗口为 30 分钟，重新登录或刷新支付链接不会延长窗口；未付款且未取消的订单可能占用原券最长 48 小时。')}
             if retry_of:
                 operation.preview['message'] = '官方当前显示此券可用，上次结果仍未确认。点击“确认兑换”才会重新提交；本次不会自动重试。'
             with self.lock:

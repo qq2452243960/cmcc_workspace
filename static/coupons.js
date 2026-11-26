@@ -9,7 +9,9 @@
   let accounts = [], loginId = '', state = 'available', availableSort = 'default', items = [], page = 0, total = null, hasMore = false, loading = false, refreshing = false, queryFailed = false, requestVersion = 0;
   let useOperation = null, useBusy = false, useConfirming = false, useSubmitted = false, useGeneration = 0;
   let captchaToken = '', captchaRequired = false;
-  let pendingOrders = [], paymentOrder = '';
+  let pendingOrders = [], paymentOrder = '', lockedOrderId = '', lockedMode = false, confirmCancelOpen = false;
+  let orderPayable = true;
+  const activeCancelOrder = () => (paymentOrder && orderPayable) ? paymentOrder : lockedOrderId;
   let useItem = null, relogin = null, useRecheck = null;
   const loginRequiredCodes = ['ALIPAY_RELOGIN_REQUIRED','APP_LOGIN_REQUIRED','APP_SESSION_EXPIRED','COUPON_LOGIN_REQUIRED','500003','531022'];
   let exchangeRiskToken = '', riskSdk = null;
@@ -179,10 +181,12 @@
       }
       name.append(heading,node('small','coupons-source',item.source||'来源未提供'));
       const value=node('td','coupons-value',amountText(item));
-      const status=node('td'),statusBadge=node('span','coupons-status '+(item.status==='available'||(!item.status&&state==='available')?'available':'history'),statusText(item));status.append(statusBadge);
+      const statusClass=item.status==='available'||(!item.status&&state==='available')?'available':item.status==='官方状态 9'?'locked':'history';
+      const status=node('td'),statusBadge=node('span','coupons-status '+statusClass,statusText(item));status.append(statusBadge);
       const action=node('td'),actions=node('div','coupons-row-actions'),details=node('button','quiet','详情');details.type='button';details.setAttribute('aria-label',`查看${item.name}详情`);details.addEventListener('click',()=>openDetails(item));
       const pending=pendingOrders.find(order=>order.coupon_id===item.id);
-      if(pending||useNames[item.use_kind]){const label=pending?'继续支付':useNames[item.use_kind];const use=node('button','secondary coupons-use-button',label);use.type='button';use.setAttribute('aria-label',`${label}：${item.name}`);use.addEventListener('click',()=>pending?openPayment(pending):openUse(item));actions.append(use);}
+      const lockedFee=!pending&&state==='available'&&item.category==='fee'&&item.status==='官方状态 9';
+      if(pending||useNames[item.use_kind]||lockedFee){const label=pending?(pending.status_message?'核对订单':'继续支付'):lockedFee?'核对原订单':useNames[item.use_kind];const use=node('button','secondary coupons-use-button',label);use.type='button';use.setAttribute('aria-label',`${label}：${item.name}`);use.addEventListener('click',()=>pending?openPayment(pending):lockedFee?openLockedOrder(item):openUse(item));actions.append(use);}
       actions.append(details);action.append(actions);
       row.append(name,value,node('td','coupons-time',dateText(item.expires_at)),status,action);
       groupedRows[item.category in categories?item.category:'other'].push(row);
@@ -215,7 +219,8 @@
     $('coupons-pending-list').replaceChildren(...pendingOrders.map(order=>{
       const line=node('div','coupons-pending-order'),label=node('div');
       label.append(node('strong','',order.coupon_name||'充值订单'),node('small','',`订单 ${order.order_id}${order.amount?' · 实付 '+order.amount+' 元':''}`));
-      const button=node('button','secondary','继续支付');button.type='button';button.addEventListener('click',()=>openPayment(order));
+      if(order.status_message)label.append(node('small','',order.status_message));
+      const button=node('button','secondary',order.status_message?'核对订单':'继续支付');button.type='button';button.addEventListener('click',()=>openPayment(order));
       line.append(label,button);return line;
     }));
   }
@@ -263,7 +268,9 @@
     $('coupons-details-amount').textContent=amountText(item);$('coupons-details-state').textContent=statusText(item);
     const meta=[];
     for(const [name,value] of [['所属账号',accounts.find(account=>account.id===loginId)?.phone_masked],['卡券来源',item.source],['有效期至',dateText(item.expires_at)]])meta.push(node('dt','',name),node('dd','',value||'—'));
-    $('coupons-details-meta').replaceChildren(...meta);$('coupons-details-description').textContent=item.description||'官方暂未提供详细使用说明，请在中国移动 APP 中查看。';$('coupons-details').showModal();
+    $('coupons-details-meta').replaceChildren(...meta);$('coupons-details-description').textContent=item.description||'官方暂未提供详细使用说明，请在中国移动 APP 中查看。';
+    $('coupons-details-note').textContent=item.category==='fee'&&item.status==='官方状态 9'?'此话费券当前已锁定／占用：未付款且未取消的订单可能占用原券最长 48 小时，可从列表点击“核对原订单”查看或取消未付订单。':'支持的卡券可从列表操作栏兑换话费或用于充值，付款由你自行完成。';
+    $('coupons-details').showModal();
   }
 
   function renderUseControls(){
@@ -283,7 +290,18 @@
     $('coupons-use-cancel').disabled=useConfirming;
     $('coupons-use-cancel').textContent=terminal?'关闭':'取消';
     $('coupons-use-get-payment').disabled=useBusy||(captchaRequired&&!captchaToken);
-    $('coupons-use-get-payment').hidden=needsLogin||!paymentOrder;
+    const showPayment=!needsLogin&&Boolean(paymentOrder);
+    const cancellableOrder=!needsLogin?activeCancelOrder():'';
+    $('coupons-payment-status').hidden=needsLogin||(!paymentOrder&&!lockedMode);
+    $('coupons-payment-status').disabled=useBusy;
+    $('coupons-payment-status').textContent=lockedMode?'重新核对原订单':'核对官方订单状态';
+    if(!cancellableOrder)confirmCancelOpen=false;
+    $('coupons-order-cancel').hidden=!cancellableOrder||confirmCancelOpen;
+    $('coupons-order-cancel').disabled=useBusy;
+    $('coupons-order-cancel-box').hidden=!cancellableOrder||!confirmCancelOpen;
+    $('coupons-order-cancel-dismiss').disabled=useBusy;
+    $('coupons-order-cancel-confirm').disabled=useBusy;
+    $('coupons-use-get-payment').hidden=!showPayment||!orderPayable;
     $('coupons-use-relogin').hidden=!needsLogin;
     $('coupons-relogin-open').disabled=Boolean(relogin?.busy);
   }
@@ -295,7 +313,10 @@
     exchangeRiskToken='';
     $('coupons-use-relogin').hidden=true;
     captchaToken='';captchaRequired=false;$('coupons-use-verification').hidden=true;$('coupons-use-captcha').replaceChildren();
-    paymentOrder='';$('coupons-payment-qr').hidden=true;$('coupons-payment-qr').removeAttribute('src');$('coupons-use-get-payment').hidden=true;
+    paymentOrder='';lockedOrderId='';lockedMode=false;confirmCancelOpen=false;
+    $('coupons-payment-qr').hidden=true;$('coupons-payment-qr').removeAttribute('src');$('coupons-use-get-payment').hidden=true;
+    $('coupons-order-cancel').hidden=true;$('coupons-order-cancel-box').hidden=true;
+    orderPayable=true;$('coupons-payment-status').hidden=true;
     $('coupons-payment-panel').hidden=true;$('coupons-payment-url').value='';$('coupons-copy-payment').textContent='复制支付链接';
     $('coupons-use').classList.remove('coupons-payment-mode');
     $('coupons-use-form').reset();$('coupons-use-payment').hidden=true;$('coupons-use-payment').removeAttribute('href');
@@ -315,11 +336,11 @@
     await prepareUse(item,generation,accountId);
   }
 
-  function showUseSuccess(message){
+  function showUseSuccess(message,prefix='兑换成功'){
     useConfirming=false;useSubmitted=true;closeUse();
     const toast=$('coupons-toast');
     clearTimeout(successToastTimer);toast.classList.remove('fading');
-    toast.textContent='兑换成功 · '+message;toast.hidden=false;
+    toast.textContent=prefix+' · '+message;toast.hidden=false;
     successToastTimer=setTimeout(()=>{toast.classList.add('fading');successToastTimer=setTimeout(()=>{toast.hidden=true;},250);},2750);
   }
 
@@ -450,12 +471,7 @@
         return;
       }
       captchaRequired=false;$('coupons-use-verification').hidden=true;$('coupons-use-captcha').replaceChildren();
-      if(result.state==='closed'){
-        const closedOrder=paymentOrder;paymentOrder='';$('coupons-use-message').textContent=result.message;
-        setPendingOrders(pendingOrders.filter(order=>order.order_id!==closedOrder));render();
-        $('coupons-use-payment').hidden=true;$('coupons-use-payment').removeAttribute('href');
-        $('coupons-payment-url').value='';$('coupons-payment-qr').hidden=true;$('coupons-payment-qr').removeAttribute('src');$('coupons-payment-panel').hidden=true;return;
-      }
+      if(result.state==='closed'||result.state==='order_status'){showOrderStatus(result);return;}
       $('coupons-use-message').textContent=`实付 ${result.amount} 元 · 订单 ${result.order_id}，请在支付宝核对后付款。`;
       $('coupons-use-payment').href=result.payment_url;$('coupons-use-payment').hidden=false;
       $('coupons-use-payment').textContent='打开网页付款';
@@ -473,6 +489,43 @@
     }finally{if(generation===useGeneration){useBusy=false;renderUseControls();}}
   }
 
+  function showOrderStatus(result){
+    orderPayable=result.payable===true;
+    if(!orderPayable){
+      captchaRequired=false;captchaToken='';
+      $('coupons-payment-panel').hidden=true;$('coupons-payment-url').value='';
+      $('coupons-use-payment').hidden=true;$('coupons-use-payment').removeAttribute('href');
+      $('coupons-payment-qr').hidden=true;$('coupons-payment-qr').removeAttribute('src');
+      $('coupons-use-verification').hidden=true;$('coupons-use-captcha').replaceChildren();
+    }
+    if(result.state==='closed'){
+      setPendingOrders(pendingOrders.filter(order=>order.order_id!==paymentOrder));
+      paymentOrder='';
+    }else{
+      setPendingOrders(pendingOrders.map(order=>order.order_id===paymentOrder
+        ? {...order,status_message:orderPayable?'':result.message}:order));
+    }
+    $('coupons-use-message').textContent=result.message;
+    render();
+  }
+
+  async function loadOrderStatus(){
+    if(useBusy||!paymentOrder)return;
+    const generation=useGeneration;
+    useBusy=true;renderUseControls();$('coupons-use-error').hidden=true;
+    $('coupons-use-message').hidden=false;$('coupons-use-message').textContent='正在核对官方订单状态…';
+    try{
+      const result=await api('/api/coupons/use/order',{login_id:loginId,order_id:paymentOrder,action:'status'});
+      if(generation!==useGeneration)return;
+      showOrderStatus(result);
+    }catch(error){
+      if(generation!==useGeneration)return;
+      if(loginRequiredCodes.includes(error.code)){requireSharedLogin('status');return;}
+      $('coupons-use-message').textContent='待支付订单已保留。';
+      $('coupons-use-error').textContent=error.message;$('coupons-use-error').hidden=false;
+    }finally{if(generation===useGeneration){useBusy=false;renderUseControls();}}
+  }
+
   function requireSharedLogin(resume){
     const first=!relogin;
     if(first)relogin={accountId:loginId,generation:useGeneration,busy:false};
@@ -483,7 +536,7 @@
     }
     captchaRequired=false;captchaToken='';$('coupons-use-verification').hidden=true;$('coupons-use-captcha').replaceChildren();
     $('coupons-use-error').hidden=true;$('coupons-payment-panel').hidden=true;$('coupons-payment-url').value='';
-    $('coupons-use-message').textContent=paymentOrder?'订单已保留。登录成功后自动获取这笔订单的支付宝链接。':'登录成功后重新读取此券，核对后再确认用券。';
+    $('coupons-use-message').textContent=paymentOrder?(resume==='payment'?'订单已保留。登录成功后自动获取这笔订单的支付宝链接。':'订单已保留。登录成功后继续当前操作。'):'登录成功后重新读取此券，核对后再确认用券。';
     $('coupons-use-message').hidden=false;
     $('coupons-relogin-message').textContent=first?'请在账号管理恢复当前账号登录。':'官方仍要求验证，请在官方 APP 核对账号状态。';
     renderUseControls();
@@ -500,6 +553,13 @@
       context.required=false;
       renderUseControls();
       if(context.resume==='payment')await loadPayment(context.generation,true);
+      else if(context.resume==='status')await loadOrderStatus();
+      else if(context.resume==='locked')await loadLockedOrder(context.generation);
+      else if(context.resume==='cancel'){
+        confirmCancelOpen=true;
+        $('coupons-use-message').textContent='登录已恢复，请再次确认是否取消此订单。';$('coupons-use-message').hidden=false;
+        renderUseControls();
+      }
       else{
         useSubmitted=false;useBusy=true;renderUseControls();
         await prepareUse(useItem,context.generation,context.accountId);
@@ -516,12 +576,78 @@
     closeUse();paymentOrder=order.order_id;useSubmitted=true;
     $('coupons-use').classList.add('coupons-payment-mode');$('coupons-use-title').textContent='继续支付';
     $('coupons-use-meta').replaceChildren(node('dt','','使用账号'),node('dd','',accounts.find(a=>a.id===loginId)?.phone_masked||''),node('dt','','卡券名称'),node('dd','',order.coupon_name||'充值订单'),node('dt','','订单号'),node('dd','',order.order_id));
-    $('coupons-use-description').textContent='继续已有订单，付款由你在官方支付页确认。';
+    $('coupons-use-description').textContent='从「待支付订单」打开原订单。付款窗口为 30 分钟，重新登录或刷新支付链接不会延长窗口；未付款且未取消的订单可能占用原券最长 48 小时。';
     $('coupons-use-sms-field').hidden=true;$('coupons-use-charge-field').hidden=true;
     $('coupons-use-get-payment').textContent='获取支付链接';
-    renderUseControls();$('coupons-use').showModal();await loadPayment();
+    orderPayable=!order.status_message;
+    renderUseControls();$('coupons-use').showModal();
+    if(orderPayable)await loadPayment();
+    else await loadOrderStatus();
+  }
+  async function openLockedOrder(item){
+    if(useConfirming)return;
+    closeUse();useItem=item;lockedMode=true;useSubmitted=true;
+    $('coupons-use-title').textContent='核对原订单';
+    $('coupons-use-meta').replaceChildren(node('dt','','使用账号'),node('dd','',accounts.find(a=>a.id===loginId)?.phone_masked||'—'),node('dt','','卡券名称'),node('dd','',item.name),node('dt','','卡券状态'),node('dd','','已锁定／占用'));
+    $('coupons-use-description').textContent='从「待支付订单」打开原订单。付款窗口为 30 分钟，重新登录或刷新支付链接不会延长窗口。未付款且未取消的订单可能占用原券最长 48 小时。';
+    $('coupons-use-sms-field').hidden=true;$('coupons-use-charge-field').hidden=true;
+    renderUseControls();$('coupons-use').showModal();
+    await loadLockedOrder();
+  }
+  async function loadLockedOrder(generation=useGeneration){
+    if(!useItem)return;
+    useBusy=true;confirmCancelOpen=false;renderUseControls();$('coupons-use-error').hidden=true;
+    $('coupons-use-message').textContent='正在向官方订单服务核对关联充值订单…';$('coupons-use-message').hidden=false;
+    try{
+      const result=await api('/api/coupons/use/order',{login_id:loginId,coupon_id:useItem.id,action:'locked'});
+      if(generation!==useGeneration)return;
+      if(result.state==='payment_required'){
+        await openPayment({...result.order,coupon_name:result.order.coupon_name||useItem.name});
+        return;
+      }
+      lockedOrderId=result.cancellable?result.order_id||'':'';
+      const meta=[['使用账号',accounts.find(a=>a.id===loginId)?.phone_masked||'—'],['卡券名称',useItem.name],['卡券状态','已锁定／占用']];
+      if(result.order_id){
+        meta.push(['关联订单',result.order_id]);
+        if(result.amount)meta.push(['订单金额',result.credit_amount&&result.credit_amount!==result.amount?`面额 ${result.amount} 元（到账 ${result.credit_amount} 元）`:`${result.amount} 元`]);
+        if(result.created_at_text)meta.push(['下单时间',result.created_at_text]);
+        if(result.status_description)meta.push(['官方状态',result.status_description]);
+      }
+      $('coupons-use-meta').replaceChildren(...meta.flatMap(([k,v])=>[node('dt','',k),node('dd','',v||'—')]));
+      $('coupons-use-message').textContent=result.message;$('coupons-use-message').hidden=false;
+    }catch(error){
+      if(generation!==useGeneration)return;
+      if(loginRequiredCodes.includes(error.code)){requireSharedLogin('locked');return;}
+      $('coupons-use-error').textContent=error.message;$('coupons-use-error').hidden=false;
+      $('coupons-use-message').textContent='本次未能读取官方订单，请稍后点击“重新核对原订单”再试。';
+    }finally{if(generation===useGeneration){useBusy=false;renderUseControls();}}
+  }
+  async function cancelActiveOrder(){
+    const orderId=activeCancelOrder();
+    if(useBusy||!orderId)return;
+    const generation=useGeneration;
+    useBusy=true;renderUseControls();$('coupons-use-error').hidden=true;
+    $('coupons-use-message').textContent='正在向官方提交取消订单并核对结果…';$('coupons-use-message').hidden=false;
+    try{
+      const result=await api('/api/coupons/use/order',{login_id:loginId,order_id:orderId,action:'cancel'});
+      if(generation!==useGeneration)return;
+      confirmCancelOpen=false;lockedOrderId='';
+      setPendingOrders(pendingOrders.filter(order=>order.order_id!==orderId));
+      if(result.cancelled){showUseSuccess(result.message,'已取消订单');return;}
+      showOrderStatus(result);
+    }catch(error){
+      if(generation!==useGeneration)return;
+      confirmCancelOpen=false;
+      if(loginRequiredCodes.includes(error.code)){requireSharedLogin('cancel');return;}
+      $('coupons-use-error').textContent=error.message;$('coupons-use-error').hidden=false;
+      $('coupons-use-message').textContent='订单尚未确认取消，请先核对官方订单状态。';
+    }finally{if(generation===useGeneration){useBusy=false;renderUseControls();}}
   }
   $('coupons-use-get-payment').addEventListener('click',()=>{if(!useBusy&&paymentOrder)loadPayment(useGeneration,true);});
+  $('coupons-payment-status').addEventListener('click',()=>lockedMode?loadLockedOrder():loadOrderStatus());
+  $('coupons-order-cancel').addEventListener('click',()=>{if(!useBusy&&activeCancelOrder()){confirmCancelOpen=true;renderUseControls();}});
+  $('coupons-order-cancel-dismiss').addEventListener('click',()=>{if(!useBusy){confirmCancelOpen=false;renderUseControls();}});
+  $('coupons-order-cancel-confirm').addEventListener('click',cancelActiveOrder);
   $('coupons-copy-payment').addEventListener('click',async()=>{
     const field=$('coupons-payment-url');
     field.focus();field.select();

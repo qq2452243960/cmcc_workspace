@@ -11,6 +11,7 @@ import {
   useState,
 } from 'react';
 import type { ComponentType, ErrorInfo, LazyExoticComponent, ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import type { FeatureItem } from '../api/types';
 import { getInitialPageContext, setRuntimePageContext } from '../core/meta';
@@ -257,6 +258,28 @@ interface LocationState {
   scrollTop: boolean;
 }
 
+function focusMainRegion(): void {
+  const main = document.getElementById('workspace-main');
+  if (!main) return;
+  main.focus({ preventScroll: true });
+}
+
+function prefersReducedMotion(): boolean {
+  return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+}
+
+function hasActiveOverlay(): boolean {
+  const overlays = document.querySelectorAll<HTMLElement>(
+    '.ant-drawer-open, .ant-drawer-mask, .ant-modal-mask',
+  );
+  for (const el of overlays) {
+    if (el.offsetParent !== null || window.getComputedStyle(el).display !== 'none') {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface WorkspaceAppProps {
   initialRouteKey: string;
   initialComponent: ComponentType;
@@ -272,6 +295,7 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
       : null,
   );
   const featuresRef = useRef<FeatureItem[]>([]);
+  const navSeqRef = useRef(0);
 
   const makeLocation = (
     routeKey: string,
@@ -305,6 +329,68 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
   const committedRef = useRef(committed);
   committedRef.current = committed;
 
+  const commitNavigation = useCallback(
+    (spec: SpaRouteSpec, nextLoc: LocationState, skipViewTransition = false) => {
+      const seq = ++navSeqRef.current;
+      const canViewTransition =
+        !skipViewTransition
+        && typeof document.startViewTransition === 'function'
+        && !prefersReducedMotion()
+        && !hasActiveOverlay();
+
+      if (!canViewTransition) {
+        startTransition(() => {
+          setCommitted(nextLoc);
+        });
+        window.requestAnimationFrame(() => {
+          if (navSeqRef.current === seq) focusMainRegion();
+        });
+        return;
+      }
+
+      const commitWithTransition = () => {
+        if (navSeqRef.current !== seq) return;
+        if (hasActiveOverlay()) {
+          startTransition(() => {
+            setCommitted(nextLoc);
+          });
+          window.requestAnimationFrame(() => {
+            if (navSeqRef.current === seq) focusMainRegion();
+          });
+          return;
+        }
+        const transition = document.startViewTransition!(() => {
+          flushSync(() => {
+            setCommitted(nextLoc);
+          });
+        });
+        void transition.finished.finally(() => {
+          if (navSeqRef.current === seq) focusMainRegion();
+        });
+      };
+
+      if (resolvedComponents.has(spec.routeKey)) {
+        commitWithTransition();
+        return;
+      }
+
+      void spec
+        .loader()
+        .then((mod) => {
+          resolvedComponents.set(spec.routeKey, mod.default);
+          commitWithTransition();
+        })
+        .catch(() => {
+          if (navSeqRef.current === seq) {
+            startTransition(() => {
+              setCommitted(nextLoc);
+            });
+          }
+        });
+    },
+    [],
+  );
+
   const resolveEligibleRoute = useCallback((pathname: string): SpaRouteSpec | null => {
     const spec = ROUTE_BY_PATH.get(pathname);
     if (!spec) return null;
@@ -318,7 +404,7 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
   }, []);
 
   const navigate = useCallback(
-    (rawUrl: string): boolean => {
+    (rawUrl: string, options?: { skipViewTransition?: boolean }): boolean => {
       let target: URL;
       try {
         target = new URL(rawUrl, window.location.origin);
@@ -347,12 +433,10 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
       setNavTarget({ routeKey: spec.routeKey, pathname: normalizedPath });
 
       const nextLoc = makeLocation(spec.routeKey, normalizedPath, target.search, target.hash, true);
-      startTransition(() => {
-        setCommitted(nextLoc);
-      });
+      commitNavigation(spec, nextLoc, Boolean(options?.skipViewTransition));
       return true;
     },
-    [resolveEligibleRoute],
+    [commitNavigation, resolveEligibleRoute],
   );
 
   useEffect(() => {
@@ -380,7 +464,8 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
       const hrefAttr = anchor.getAttribute('href');
       if (!hrefAttr || hrefAttr.startsWith('#') || hrefAttr.startsWith('javascript:')) return;
 
-      if (navigate(anchor.href)) {
+      const skipViewTransition = Boolean(anchor.closest('.ant-drawer, .ant-modal'));
+      if (navigate(anchor.href, { skipViewTransition })) {
         event.preventDefault();
       }
     };
@@ -400,9 +485,7 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
         window.location.hash,
         false,
       );
-      startTransition(() => {
-        setCommitted(nextLoc);
-      });
+      commitNavigation(spec, nextLoc);
     };
 
     document.addEventListener('click', onDocumentClick);
@@ -411,7 +494,7 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
       document.removeEventListener('click', onDocumentClick);
       window.removeEventListener('popstate', onPopState);
     };
-  }, [navigate, resolveEligibleRoute]);
+  }, [commitNavigation, navigate, resolveEligibleRoute]);
 
   useLayoutEffect(() => {
     if (committed.scrollTop) {

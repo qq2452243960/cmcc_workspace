@@ -480,15 +480,19 @@ export function LingxiTasksPage() {
     <WorkspaceShell title="定时发送" parentTitle="灵犀对话">
       <Flex vertical gap={16}>
         {/* Page Heading */}
-        <Flex align="center" justify="space-between" wrap gap={12}>
-          <div>
-            <Title level={3} style={{ margin: 0 }}>
+        <section className="ws-page-hero">
+          <Flex vertical gap={4} style={{ minWidth: 0 }}>
+            <Title
+              level={1}
+              className="ws-heading-balance"
+              style={{ margin: 0, fontSize: '1.375rem', lineHeight: 1.3 }}
+            >
               灵犀定时发送
             </Title>
-            <Text type="secondary">
+            <Text type="secondary" className="ws-prose-pretty" style={{ fontSize: '0.875rem' }}>
               按北京时间精确到秒预约发送，多轮回复独立存档。
             </Text>
-          </div>
+          </Flex>
           <Space wrap>
             <Tag variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
               并发 {settings.concurrency} · 进行中 {settings.running} · 排队 {settings.queued}
@@ -507,7 +511,7 @@ export function LingxiTasksPage() {
               新建任务
             </Button>
           </Space>
-        </Flex>
+        </section>
 
         {warning && <Alert type="warning" showIcon title={warning} />}
         {loadError && <Alert type="error" showIcon title={loadError} />}
@@ -528,22 +532,24 @@ export function LingxiTasksPage() {
             <Card size="small">
               <Flex vertical gap={12}>
                 <Flex align="center" justify="space-between" wrap gap={10}>
-                  <Segmented<TaskGroup>
-                    aria-label="任务分组筛选"
-                    value={groupFilter}
-                    onChange={(value) => {
-                      setGroupFilter(value);
-                      setStateFilter('');
-                    }}
-                    options={[
-                      { value: 'all', label: `全部 (${groupCounts.all})` },
-                      { value: 'waiting', label: `待执行 (${groupCounts.waiting})` },
-                      { value: 'active', label: `执行中 (${groupCounts.active})` },
-                      { value: 'ended', label: `已结束 (${groupCounts.ended})` },
-                    ]}
-                  />
+                  <div className="ws-segmented-scroll">
+                    <Segmented<TaskGroup>
+                      aria-label="任务分组筛选"
+                      value={groupFilter}
+                      onChange={(value) => {
+                        setGroupFilter(value);
+                        setStateFilter('');
+                      }}
+                      options={[
+                        { value: 'all', label: `全部 (${groupCounts.all})` },
+                        { value: 'waiting', label: `待执行 (${groupCounts.waiting})` },
+                        { value: 'active', label: `执行中 (${groupCounts.active})` },
+                        { value: 'ended', label: `已结束 (${groupCounts.ended})` },
+                      ]}
+                    />
+                  </div>
 
-                  <Space wrap>
+                  <Space wrap style={{ maxWidth: '100%' }}>
                     <Input
                       allowClear
                       prefix={<SearchOutlined />}
@@ -551,7 +557,7 @@ export function LingxiTasksPage() {
                       aria-label="搜索任务"
                       value={searchQuery}
                       onChange={(event) => setSearchQuery(event.target.value)}
-                      style={{ width: 240 }}
+                      style={{ width: 'min(240px, 100%)' }}
                     />
                     <Select
                       aria-label="具体任务状态"

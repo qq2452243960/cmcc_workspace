@@ -1,10 +1,14 @@
 import {
+  AppstoreOutlined,
   ArrowDownOutlined,
   ArrowUpOutlined,
   CloudDownloadOutlined,
   DeleteOutlined,
   ExportOutlined,
+  GlobalOutlined,
+  LockOutlined,
   ReloadOutlined,
+  SafetyCertificateOutlined,
   UploadOutlined,
 } from '@ant-design/icons';
 import {
@@ -22,6 +26,7 @@ import {
   Tabs,
   Tag,
   Typography,
+  theme as antdTheme,
 } from 'antd';
 import type { TableColumnsType } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -89,6 +94,7 @@ function initialTabFromHash(): string {
 }
 
 export function PlatformsPage() {
+  const { token } = antdTheme.useToken();
   const pageContext = getPageContext();
   const [activeTab, setActiveTab] = useState(initialTabFromHash);
 
@@ -675,18 +681,31 @@ export function PlatformsPage() {
       ? `所选地址暂不可用，已关联的网卡恢复后会自动更新：${missingCustomAddrs.join('、')}`
       : '');
 
+  const activePlatformCount = useMemo(
+    () => rows.filter((r) => r.state !== 'deleted').length,
+    [rows],
+  );
+  const enabledPlatformCount = useMemo(
+    () => rows.filter((r) => r.state === 'running' && r.enabled !== false).length,
+    [rows],
+  );
+
   return (
     <WorkspaceShell title="平台管理">
       <Flex vertical gap={16}>
-        <Flex align="center" justify="space-between" wrap gap={12}>
-          <div>
-            <Title level={4} style={{ margin: 0 }}>
+        <section className="ws-page-hero">
+          <Flex vertical gap={4} style={{ minWidth: 0 }}>
+            <Title
+              level={1}
+              className="ws-heading-balance"
+              style={{ margin: 0, fontSize: '1.375rem', lineHeight: 1.3 }}
+            >
               平台管理
             </Title>
-            <Text type="secondary">
-              管理功能开关与排序、活动包、网络监听、访问密码与版本更新。
+            <Text type="secondary" className="ws-prose-pretty" style={{ fontSize: '0.875rem' }}>
+              管理功能开关与排序、活动包导入导出、网络监听、访问密码与版本更新。
             </Text>
-          </div>
+          </Flex>
           <Button
             icon={<ReloadOutlined />}
             onClick={() => {
@@ -698,7 +717,67 @@ export function PlatformsPage() {
           >
             刷新
           </Button>
-        </Flex>
+        </section>
+
+        <div className="ws-platform-stats">
+          <div className="ws-platform-stat">
+            <span
+              aria-hidden="true"
+              className="ws-kpi-icon"
+              style={{ background: token.colorPrimaryBg, color: token.colorPrimary }}
+            >
+              <AppstoreOutlined />
+            </span>
+            <Flex vertical gap={2} style={{ minWidth: 0 }}>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                已启用模块
+              </Text>
+              <Text strong className="tabular-nums" style={{ fontSize: 18, lineHeight: 1.3 }}>
+                {enabledPlatformCount} / {activePlatformCount}
+              </Text>
+            </Flex>
+          </div>
+          <div className="ws-platform-stat">
+            <span
+              aria-hidden="true"
+              className="ws-kpi-icon"
+              style={{ background: token.colorSuccessBg, color: token.colorSuccess }}
+            >
+              <GlobalOutlined />
+            </span>
+            <Flex vertical gap={2} style={{ minWidth: 0 }}>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                服务监听端口
+              </Text>
+              <Text strong className="tabular-nums ws-clamp-1" style={{ fontSize: 16, lineHeight: 1.35 }}>
+                {network
+                  ? `:${network.port} · ${(network.active ?? network.settings).ipv4 || (network.active ?? network.settings).ipv6 ? '局域网可达' : '仅本机'}`
+                  : '读取中…'}
+              </Text>
+            </Flex>
+          </div>
+          <div className="ws-platform-stat">
+            <span
+              aria-hidden="true"
+              className="ws-kpi-icon"
+              style={{
+                background: updates?.available ? token.colorWarningBg : token.colorInfoBg,
+                color: updates?.available ? token.colorWarning : token.colorInfo,
+              }}
+            >
+              <SafetyCertificateOutlined />
+            </span>
+            <Flex vertical gap={2} style={{ minWidth: 0 }}>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                访问保护与版本
+              </Text>
+              <Text strong className="tabular-nums ws-clamp-1" style={{ fontSize: 16, lineHeight: 1.35 }}>
+                {updates ? `v${updates.current_version}` : '—'}
+                {accessStatus ? ` · ${accessStatus.configured ? '已设密码' : '未设密码'}` : ''}
+              </Text>
+            </Flex>
+          </div>
+        </div>
 
         <Card size="small">
           <Tabs
@@ -707,7 +786,8 @@ export function PlatformsPage() {
             items={[
               {
                 key: 'features',
-                label: `功能与活动包 (${rows.filter((r) => r.state !== 'deleted').length})`,
+                icon: <AppstoreOutlined />,
+                label: `功能与活动包 (${activePlatformCount})`,
                 children: (
                   <Flex vertical gap={12}>
                     <Flex align="center" justify="space-between" wrap gap={8}>
@@ -768,9 +848,10 @@ export function PlatformsPage() {
               },
               {
                 key: 'network',
+                icon: <GlobalOutlined />,
                 label: '网络监听',
                 children: (
-                  <Flex vertical gap={14} style={{ maxWidth: 720 }}>
+                  <Flex vertical gap={14} style={{ maxWidth: 740 }}>
                     <Text type="secondary">
                       {!network
                         ? '正在读取监听状态…'
@@ -786,6 +867,7 @@ export function PlatformsPage() {
                         <Switch
                           checked={netIpv4}
                           disabled={netSaving || !network?.managed}
+                          aria-label="IPv4 对外监听"
                           onChange={(checked) => {
                             setNetDirty(true);
                             setNetIpv4(checked);
@@ -797,6 +879,7 @@ export function PlatformsPage() {
                         <Switch
                           checked={netIpv6}
                           disabled={netSaving || !network?.managed}
+                          aria-label="IPv6 对外监听"
                           onChange={(checked) => {
                             setNetDirty(true);
                             setNetIpv6(checked);
@@ -807,8 +890,11 @@ export function PlatformsPage() {
                     </Flex>
 
                     <Flex align="center" gap={12} wrap>
-                      <Text>服务端口</Text>
+                      <label htmlFor="network-port-input">
+                        <Text>服务端口</Text>
+                      </label>
                       <InputNumber
+                        id="network-port-input"
                         min={1}
                         max={65535}
                         precision={0}
@@ -967,17 +1053,26 @@ export function PlatformsPage() {
               },
               {
                 key: 'access',
+                icon: <LockOutlined />,
                 label: '访问密码',
                 children: (
-                  <Flex vertical gap={12} style={{ maxWidth: 460 }}>
-                    <Text type="secondary">
+                  <Flex vertical gap={14} style={{ maxWidth: 460 }}>
+                    <Text type="secondary" className="ws-prose-pretty">
                       本机和远程访问均需密码登录，登录状态最长保留 7 天。修改后其他设备需重新登录。
                     </Text>
 
                     {accessStatus?.configured && (
                       <div>
-                        <Text style={{ display: 'block', marginBottom: 4 }}>当前访问密码</Text>
+                        <label
+                          htmlFor="access-current-password"
+                          style={{ display: 'block', marginBottom: 4 }}
+                        >
+                          <Text strong style={{ fontSize: 13 }}>
+                            当前访问密码
+                          </Text>
+                        </label>
                         <Input.Password
+                          id="access-current-password"
                           maxLength={128}
                           autoComplete="current-password"
                           value={currentPassword}
@@ -987,10 +1082,16 @@ export function PlatformsPage() {
                     )}
 
                     <div>
-                      <Text style={{ display: 'block', marginBottom: 4 }}>
-                        {accessStatus?.configured ? '新访问密码（至少 8 位）' : '访问密码（至少 8 位）'}
-                      </Text>
+                      <label
+                        htmlFor="access-new-password"
+                        style={{ display: 'block', marginBottom: 4 }}
+                      >
+                        <Text strong style={{ fontSize: 13 }}>
+                          {accessStatus?.configured ? '新访问密码（至少 8 位）' : '访问密码（至少 8 位）'}
+                        </Text>
+                      </label>
                       <Input.Password
+                        id="access-new-password"
                         maxLength={128}
                         autoComplete="new-password"
                         value={newPassword}
@@ -999,8 +1100,16 @@ export function PlatformsPage() {
                     </div>
 
                     <div>
-                      <Text style={{ display: 'block', marginBottom: 4 }}>确认新密码</Text>
+                      <label
+                        htmlFor="access-confirm-password"
+                        style={{ display: 'block', marginBottom: 4 }}
+                      >
+                        <Text strong style={{ fontSize: 13 }}>
+                          确认新密码
+                        </Text>
+                      </label>
                       <Input.Password
+                        id="access-confirm-password"
                         maxLength={128}
                         autoComplete="new-password"
                         value={confirmPassword}
@@ -1033,6 +1142,7 @@ export function PlatformsPage() {
               },
               {
                 key: 'updates',
+                icon: <CloudDownloadOutlined />,
                 label: '版本更新',
                 children: (
                   <Flex vertical gap={12} style={{ maxWidth: 640 }}>

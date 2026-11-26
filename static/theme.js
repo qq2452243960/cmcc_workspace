@@ -5,11 +5,27 @@
   const root = document.documentElement;
   const systemTheme = matchMedia('(prefers-color-scheme: dark)');
 
+  function readStorage(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  function writeStorage(key, value) {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // Ignore storage quota / privacy mode errors.
+    }
+  }
+
   function applySidebar(value) {
     if (value === '1') root.dataset.sidebar = 'collapsed';
     else delete root.dataset.sidebar;
   }
-  applySidebar(localStorage.getItem(sidebarKey));
+  applySidebar(readStorage(sidebarKey));
   const choices = [
     ['dark', '深色', '<path d="M20.9 13.3A9 9 0 0 1 10.7 3.1a9 9 0 1 0 10.2 10.2Z"/>'],
     ['system', '跟随系统', '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/>'],
@@ -18,6 +34,12 @@
   let preference;
   let switcher;
   let transitionTimer;
+
+  function syncColorSchemeMeta(mode) {
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (!meta) return;
+    meta.setAttribute('content', mode === 'system' ? 'light dark' : mode);
+  }
 
   function apply(value, animate = false) {
     preference = choices.some(([mode]) => mode === value) ? value : 'light';
@@ -29,10 +51,11 @@
       transitionTimer = setTimeout(() => root.classList.remove('workspace-theme-changing'), 260);
     }
     root.dataset.theme = theme;
+    syncColorSchemeMeta(preference);
     if (switcher) switcher.querySelector(`input[value="${preference}"]`).checked = true;
   }
 
-  apply(localStorage.getItem(storageKey));
+  apply(readStorage(storageKey));
   systemTheme.addEventListener('change', () => {
     if (preference === 'system') apply(preference, true);
   });
@@ -54,7 +77,7 @@
     switcher.querySelector(`input[value="${preference}"]`).checked = true;
     switcher.addEventListener('change', event => {
       apply(event.target.value, true);
-      localStorage.setItem(storageKey, preference);
+      writeStorage(storageKey, preference);
     });
     if (host.classList.contains('workspace-nav-footer')) host.prepend(switcher);
     else host.append(switcher);

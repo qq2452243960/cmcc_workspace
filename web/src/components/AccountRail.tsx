@@ -1,11 +1,21 @@
-import { ExclamationCircleOutlined, SearchOutlined, UserOutlined } from '@ant-design/icons';
-import { Badge, Button, Card, Empty, Flex, Grid, Input, Select, Typography } from 'antd';
+import {
+  AppstoreOutlined,
+  ExclamationCircleOutlined,
+  MobileOutlined,
+  SearchOutlined,
+} from '@ant-design/icons';
+import { Badge, Button, Card, Empty, Flex, Grid, Input, Select, Tag, Typography, theme as antdTheme } from 'antd';
 import { useMemo, useState } from 'react';
 import { buildAccountManagerUrl } from '../shell/events';
 import { AccountStatusTag } from './StatusBadge';
 
 const { Text } = Typography;
 const { useBreakpoint } = Grid;
+
+function getPhoneTail(phoneMasked?: string): string {
+  const match = (phoneMasked ?? '').match(/(\d{2})$/);
+  return match ? match[1]! : '';
+}
 
 export interface AccountRailItem {
   id: string;
@@ -40,6 +50,7 @@ export function AccountRail({
   searchable = true,
   emptyText = '暂无共享账号',
 }: AccountRailProps) {
+  const { token } = antdTheme.useToken();
   const screens = useBreakpoint();
   const isCompact = screens.lg === false;
   const [query, setQuery] = useState('');
@@ -71,7 +82,8 @@ export function AccountRail({
             {title}
           </Text>
           <Select
-            style={{ flex: 1, minWidth: 180 }}
+            aria-label={title}
+            style={{ flex: 1, minWidth: 110 }}
             value={selectedId}
             onChange={onSelect}
             options={options}
@@ -92,12 +104,12 @@ export function AccountRail({
       className="ws-account-rail-card"
       title={
         <Flex align="center" justify="space-between" gap={8}>
-          <span>
-            {title}{' '}
-            <Text type="secondary" className="tabular-nums" style={{ fontSize: 12 }}>
-              ({items.length})
-            </Text>
-          </span>
+          <Flex align="center" gap={6}>
+            <span>{title}</span>
+            <Tag variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
+              {items.length}
+            </Tag>
+          </Flex>
           <Button size="small" type="link" href={buildAccountManagerUrl()} style={{ paddingInline: 0 }}>
             管理
           </Button>
@@ -110,94 +122,132 @@ export function AccountRail({
           <Input
             size="small"
             allowClear
-            prefix={<SearchOutlined />}
+            prefix={<SearchOutlined style={{ color: token.colorTextTertiary }} />}
             placeholder="搜索账号或尾号"
+            aria-label="搜索账号或尾号"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
         )}
 
-        <Flex vertical gap={4} style={{ maxHeight: 'calc(100dvh - 220px)', overflowY: 'auto' }}>
-          {allowAll && (
-            <Button
-              type={selectedId === '' ? 'primary' : 'text'}
-              variant={selectedId === '' ? 'filled' : 'text'}
-              color={selectedId === '' ? 'primary' : 'default'}
-              block
-              onClick={() => onSelect('')}
-              style={{ justifyContent: 'space-between', height: 'auto', padding: '7px 10px' }}
-            >
-              <span>{allLabel}</span>
-              {allCount !== undefined && (
-                <Text type="secondary" className="tabular-nums" style={{ fontSize: 12 }}>
-                  {allCount}
-                </Text>
-              )}
-            </Button>
-          )}
+        <div
+          className="ws-scroll-area ws-scroll-shadows"
+          style={{ maxHeight: 'calc(100dvh - 220px)', overflowY: 'auto' }}
+        >
+          <Flex vertical gap={4}>
+            {allowAll && (
+              <button
+                type="button"
+                className="ws-rail-item"
+                data-selected={selectedId === ''}
+                aria-current={selectedId === '' ? 'true' : undefined}
+                onClick={() => onSelect('')}
+              >
+                <Flex align="center" gap={8} style={{ minWidth: 0, flex: 1 }}>
+                  <span
+                    aria-hidden="true"
+                    className="ws-rail-avatar"
+                    style={{
+                      background:
+                        selectedId === '' ? token.colorPrimaryBg : token.colorFillTertiary,
+                      color:
+                        selectedId === '' ? token.colorPrimary : token.colorTextSecondary,
+                    }}
+                  >
+                    <AppstoreOutlined />
+                  </span>
+                  <Text strong={selectedId === ''} style={{ fontSize: 13 }}>
+                    {allLabel}
+                  </Text>
+                </Flex>
+                {allCount !== undefined && (
+                  <Tag variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
+                    {allCount}
+                  </Tag>
+                )}
+              </button>
+            )}
 
-          {filtered.length === 0 ? (
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={emptyText} />
-          ) : (
-            filtered.map((item) => {
-              const selected = selectedId === item.id;
-              const needsLogin = item.status === 'login_required' || item.status === 'missing';
-              return (
-                <Button
-                  key={item.id}
-                  type={selected ? 'primary' : 'text'}
-                  variant={selected ? 'filled' : 'text'}
-                  color={selected ? 'primary' : 'default'}
-                  block
-                  onClick={() => onSelect(item.id)}
-                  style={{
-                    height: 'auto',
-                    padding: '7px 10px',
-                    textAlign: 'left',
-                    justifyContent: 'space-between',
-                  }}
-                >
-                  <Flex align="center" gap={8} style={{ minWidth: 0, flex: 1 }}>
-                    {needsLogin ? (
-                      <ExclamationCircleOutlined style={{ color: '#df6168', flexShrink: 0 }} />
-                    ) : (
-                      <UserOutlined style={{ opacity: 0.65, flexShrink: 0 }} />
-                    )}
-                    <Flex vertical style={{ minWidth: 0, flex: 1 }}>
-                      <Text strong={selected} className="ws-clamp-1" style={{ fontSize: 13 }}>
-                        {item.name}
-                      </Text>
-                      {item.phoneMasked && item.phoneMasked !== item.name && (
-                        <Text type="secondary" className="tabular-nums" style={{ fontSize: 11 }}>
-                          {item.phoneMasked}
+            {filtered.length === 0 ? (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={emptyText} />
+            ) : (
+              filtered.map((item) => {
+                const selected = selectedId === item.id;
+                const needsLogin = item.status === 'login_required' || item.status === 'missing';
+                const isActive = item.status === 'active';
+                const tail = getPhoneTail(item.phoneMasked);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="ws-rail-item"
+                    data-selected={selected}
+                    aria-current={selected ? 'true' : undefined}
+                    onClick={() => onSelect(item.id)}
+                  >
+                    <Flex align="center" gap={8} style={{ minWidth: 0, flex: 1 }}>
+                      <span
+                        aria-hidden="true"
+                        className="ws-rail-avatar tabular-nums"
+                        style={{
+                          background: needsLogin
+                            ? token.colorErrorBg
+                            : selected
+                              ? token.colorPrimaryBg
+                              : isActive
+                                ? token.colorSuccessBg
+                                : token.colorWarningBg,
+                          color: needsLogin
+                            ? token.colorError
+                            : selected
+                              ? token.colorPrimary
+                              : isActive
+                                ? token.colorSuccess
+                                : token.colorWarning,
+                        }}
+                      >
+                        {needsLogin ? <ExclamationCircleOutlined /> : tail || <MobileOutlined />}
+                      </span>
+                      <Flex vertical style={{ minWidth: 0, flex: 1 }}>
+                        <Text strong={selected} className="ws-clamp-1" style={{ fontSize: 13, lineHeight: 1.35 }}>
+                          {item.name}
                         </Text>
-                      )}
-                      {needsLogin && (
-                        <div style={{ marginTop: 2 }}>
-                          <AccountStatusTag status={item.status} />
-                        </div>
-                      )}
+                        {item.phoneMasked && item.phoneMasked !== item.name && (
+                          <Text
+                            type="secondary"
+                            className="tabular-nums"
+                            style={{ fontSize: 11, lineHeight: 1.35 }}
+                          >
+                            {item.phoneMasked}
+                          </Text>
+                        )}
+                        {needsLogin && (
+                          <div style={{ marginTop: 3 }}>
+                            <AccountStatusTag status={item.status} />
+                          </div>
+                        )}
+                      </Flex>
                     </Flex>
-                  </Flex>
-                  {item.badgeCount !== undefined && item.badgeCount > 0 && (
-                    <Badge
-                      count={item.badgeCount}
-                      size="small"
-                      className="tabular-nums"
-                      color={
-                        item.badgeTone === 'error'
-                          ? '#df6168'
-                          : item.badgeTone === 'success'
-                            ? '#0eae79'
-                            : '#1764ff'
-                      }
-                    />
-                  )}
-                </Button>
-              );
-            })
-          )}
-        </Flex>
+                    {item.badgeCount !== undefined && item.badgeCount > 0 && (
+                      <Badge
+                        count={item.badgeCount}
+                        size="small"
+                        className="tabular-nums"
+                        color={
+                          item.badgeTone === 'error'
+                            ? '#dc4c58'
+                            : item.badgeTone === 'success'
+                              ? '#0ea371'
+                              : '#1764ff'
+                        }
+                      />
+                    )}
+                  </button>
+                );
+              })
+            )}
+          </Flex>
+        </div>
       </Flex>
     </Card>
   );

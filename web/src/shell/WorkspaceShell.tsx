@@ -1,4 +1,5 @@
 import {
+  CheckCircleOutlined,
   CloseOutlined,
   DesktopOutlined,
   GlobalOutlined,
@@ -7,6 +8,7 @@ import {
   MenuOutlined,
   MenuUnfoldOutlined,
   MoonOutlined,
+  SafetyCertificateOutlined,
   SunOutlined,
   TeamOutlined,
 } from '@ant-design/icons';
@@ -111,21 +113,21 @@ function writeCachedIssues(value: NavigationIssuesResponse): void {
 const SIDEBAR_DARK_THEME: ThemeConfig = {
   algorithm: antdTheme.darkAlgorithm,
   token: {
-    colorBgContainer: '#101c2d',
-    colorBgElevated: '#152338',
-    colorText: '#edf3fb',
-    colorTextSecondary: '#b4c2d4',
-    colorBorder: 'rgba(237, 243, 251, 0.14)',
+    colorBgContainer: '#0d1726',
+    colorBgElevated: '#132033',
+    colorText: '#f1f5fc',
+    colorTextSecondary: '#b4c4d8',
+    colorBorder: 'rgba(226, 236, 250, 0.14)',
   },
   components: {
     Segmented: {
-      trackBg: '#0e1826',
+      trackBg: 'rgba(6, 12, 22, 0.72)',
       trackPadding: 2,
-      itemColor: '#9fb2c9',
-      itemHoverColor: '#edf3fb',
-      itemHoverBg: 'rgba(120, 148, 181, 0.16)',
-      itemSelectedBg: '#253852',
-      itemSelectedColor: '#edf3fb',
+      itemColor: '#9fb3cb',
+      itemHoverColor: '#f1f5fc',
+      itemHoverBg: 'rgba(130, 160, 198, 0.16)',
+      itemSelectedBg: '#223654',
+      itemSelectedColor: '#ffffff',
     },
   },
 };
@@ -411,21 +413,7 @@ function WorkspaceShellFrame({
 
   const renderSidebarBody = (collapsed = false, onNavigate?: () => void) => {
     const brandBadge = (
-      <span
-        aria-hidden="true"
-        style={{
-          width: 28,
-          height: 28,
-          borderRadius: 7,
-          background: 'linear-gradient(135deg, #398cff 0%, #84beff 100%)',
-          display: 'inline-grid',
-          placeItems: 'center',
-          color: '#0f1928',
-          fontWeight: 800,
-          fontSize: 15,
-          flexShrink: 0,
-        }}
-      >
+      <span aria-hidden="true" className="ws-brand-mark">
         灵
       </span>
     );
@@ -440,7 +428,7 @@ function WorkspaceShellFrame({
           alignItems: 'center',
           justifyContent: collapsed ? 'center' : 'flex-start',
           gap: 10,
-          color: '#edf3fb',
+          color: 'var(--ws-sider-ink)',
           textDecoration: 'none',
           minWidth: 0,
           flex: 1,
@@ -449,10 +437,12 @@ function WorkspaceShellFrame({
         {brandBadge}
         {!collapsed && (
           <Flex vertical style={{ minWidth: 0 }}>
-            <Text strong style={{ color: '#edf3fb', fontSize: 16, lineHeight: '20px' }}>
+            <Text strong style={{ color: 'var(--ws-sider-ink)', fontSize: 15.5, lineHeight: 1.3 }}>
               本地工具台
             </Text>
-            <Text style={{ color: '#91a3bb', fontSize: 11, lineHeight: '15px' }}>账号与任务</Text>
+            <Text style={{ color: 'var(--ws-sider-muted)', fontSize: 11, lineHeight: 1.35 }}>
+              账号与自动化管理
+            </Text>
           </Flex>
         )}
       </a>
@@ -465,7 +455,8 @@ function WorkspaceShellFrame({
           justify={collapsed ? 'center' : 'space-between'}
           gap={8}
           style={{
-            padding: collapsed ? '14px 0 10px' : '14px 12px 10px 16px',
+            padding: collapsed ? '14px 0 12px' : '14px 12px 12px 16px',
+            borderBottom: '1px solid var(--ws-sider-border)',
             flexShrink: 0,
           }}
         >
@@ -483,18 +474,23 @@ function WorkspaceShellFrame({
               icon={<CloseOutlined />}
               aria-label="关闭导航"
               onClick={onNavigate}
-              style={{ color: '#91a3bb', flexShrink: 0 }}
+              style={{ color: 'var(--ws-sider-muted)', flexShrink: 0 }}
             />
           )}
         </Flex>
 
-        <div
-          className={collapsed ? 'ws-sider-scroll ws-sider-scroll-collapsed' : 'ws-sider-scroll'}
+        <nav
+          aria-label="主功能"
+          className={
+            collapsed
+              ? 'ws-sider-scroll ws-sider-scroll-collapsed ws-scroll-shadows'
+              : 'ws-sider-scroll ws-scroll-shadows'
+          }
           style={{
             flex: 1,
             minHeight: 0,
             overflowY: 'auto',
-            padding: collapsed ? 0 : '0 8px',
+            padding: collapsed ? '8px 0' : '8px 8px',
           }}
         >
           <NavigationMenu
@@ -504,16 +500,10 @@ function WorkspaceShellFrame({
             collapsed={collapsed}
             onNavigate={onNavigate}
           />
-        </div>
+        </nav>
 
         <ConfigProvider theme={SIDEBAR_DARK_THEME}>
-          <div
-            style={{
-              padding: collapsed ? '8px 0 10px' : '8px 12px 10px',
-              borderTop: '1px solid var(--ws-sider-border)',
-              flexShrink: 0,
-            }}
-          >
+          <div className="ws-sider-footer-panel" data-collapsed={collapsed}>
             {collapsed ? (
               <Flex vertical align="center" gap={6}>
                 <Popover
@@ -521,7 +511,7 @@ function WorkspaceShellFrame({
                   trigger="click"
                   title="界面主题"
                   content={
-                    <div style={{ width: 196 }}>
+                    <div style={{ width: 204 }}>
                       <ThemeSegmented block size="small" />
                     </div>
                   }
@@ -532,7 +522,7 @@ function WorkspaceShellFrame({
                     icon={themeIcon}
                     aria-label="切换界面主题"
                     title="界面主题"
-                    style={{ color: '#b4c2d4' }}
+                    style={{ color: '#b4c4d8', minWidth: 32, minHeight: 32 }}
                   />
                 </Popover>
                 <Popover
@@ -540,15 +530,18 @@ function WorkspaceShellFrame({
                   trigger="click"
                   title="访问地址与服务状态"
                   content={
-                    <div style={{ width: 216 }}>
-                      <Flex vertical gap={6}>
+                    <div style={{ width: 224 }}>
+                      <Flex vertical gap={8}>
                         <NetworkEndpoints />
                         <Divider style={{ margin: '2px 0', borderColor: 'var(--ws-sider-border)' }} />
                         <Flex align="center" justify="space-between" gap={8}>
-                          <Text style={{ fontSize: 11, color: '#edf3fb' }} className="ws-clamp-1">
-                            {window.location.host}
-                          </Text>
-                          <Text style={{ fontSize: 11, color: '#91a3bb', flexShrink: 0 }}>
+                          <Flex align="center" gap={6} style={{ minWidth: 0 }}>
+                            <span aria-hidden="true" className="ws-live-dot" />
+                            <Text style={{ fontSize: 11, color: '#f1f5fc' }} className="ws-clamp-1">
+                              {window.location.host}
+                            </Text>
+                          </Flex>
+                          <Text style={{ fontSize: 11, color: 'var(--ws-sider-muted)', flexShrink: 0 }}>
                             {isLocalHost ? '本机运行' : '远程访问'}
                           </Text>
                         </Flex>
@@ -562,7 +555,7 @@ function WorkspaceShellFrame({
                     icon={<GlobalOutlined />}
                     aria-label="访问地址与服务状态"
                     title="访问地址与服务状态"
-                    style={{ color: '#b4c2d4' }}
+                    style={{ color: '#b4c4d8', minWidth: 32, minHeight: 32 }}
                   />
                 </Popover>
                 <Tooltip title="退出" placement="right">
@@ -573,35 +566,49 @@ function WorkspaceShellFrame({
                     icon={<LogoutOutlined />}
                     aria-label="退出"
                     onClick={() => void handleLogout()}
-                    style={{ color: '#b4c2d4' }}
+                    style={{ color: '#b4c4d8', minWidth: 32, minHeight: 32 }}
                   />
                 </Tooltip>
               </Flex>
             ) : (
-              <Flex vertical gap={6}>
+              <Flex vertical gap={8}>
                 <ThemeSegmented block size="small" />
                 <NetworkEndpoints />
-                <Divider style={{ margin: '2px 0', borderColor: 'var(--ws-sider-border)' }} />
-                <Flex align="center" justify="space-between" gap={8}>
-                  <Flex vertical style={{ minWidth: 0 }}>
-                    <Text style={{ fontSize: 11, color: '#edf3fb', lineHeight: '15px' }} className="ws-clamp-1">
-                      {window.location.host}
-                    </Text>
-                    <Text style={{ fontSize: 11, color: '#91a3bb', lineHeight: '14px' }}>
-                      {isLocalHost ? '本机运行' : '远程访问'}
-                    </Text>
+                <div className="ws-sider-host-card">
+                  <Flex align="center" justify="space-between" gap={8}>
+                    <Flex vertical style={{ minWidth: 0 }}>
+                      <Flex align="center" gap={6} style={{ minWidth: 0 }}>
+                        <span aria-hidden="true" className="ws-live-dot" />
+                        <Text
+                          style={{ fontSize: 11.5, color: 'var(--ws-sider-ink)', lineHeight: 1.35 }}
+                          className="ws-clamp-1 tabular-nums"
+                        >
+                          {window.location.host}
+                        </Text>
+                      </Flex>
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          color: 'var(--ws-sider-muted)',
+                          lineHeight: 1.35,
+                          paddingInlineStart: 13,
+                        }}
+                      >
+                        {isLocalHost ? '本机运行' : '远程访问'}
+                      </Text>
+                    </Flex>
+                    <Button
+                      size="small"
+                      type="text"
+                      loading={loggingOut}
+                      icon={<LogoutOutlined />}
+                      onClick={() => void handleLogout()}
+                      style={{ color: '#b4c4d8', flexShrink: 0 }}
+                    >
+                      退出
+                    </Button>
                   </Flex>
-                  <Button
-                    size="small"
-                    type="text"
-                    loading={loggingOut}
-                    icon={<LogoutOutlined />}
-                    onClick={() => void handleLogout()}
-                    style={{ color: '#b4c2d4', flexShrink: 0 }}
-                  >
-                    退出
-                  </Button>
-                </Flex>
+                </div>
               </Flex>
             )}
           </div>
@@ -610,16 +617,23 @@ function WorkspaceShellFrame({
     );
   };
 
-  const breadcrumbItems = isCompact
-    ? [...(parentTitle ? [{ title: parentTitle }] : []), { title }]
-    : [
-        { title: <a href="/">工作空间</a> },
-        ...(parentTitle ? [{ title: parentTitle }] : []),
-        { title },
-      ];
+  const isNarrowPhone = screens.sm === false;
+  const breadcrumbItems = isNarrowPhone
+    ? [{ title }]
+    : isCompact
+      ? [...(parentTitle ? [{ title: parentTitle }] : []), { title }]
+      : [
+          { title: <a href="/">工作空间</a> },
+          ...(parentTitle ? [{ title: parentTitle }] : []),
+          { title },
+        ];
 
   return (
     <Layout hasSider={!isCompact} style={{ minHeight: '100dvh' }}>
+      <a href="#workspace-main" className="ws-skip-link ws-visually-hidden">
+        跳至主要内容
+      </a>
+
       {!isCompact && (
         <Sider
           width={224}
@@ -628,6 +642,7 @@ function WorkspaceShellFrame({
           collapsed={siderCollapsed}
           trigger={null}
           theme="dark"
+          className="ws-sider-surface ws-shell-sider-vt"
           style={{
             position: 'sticky',
             top: 0,
@@ -654,67 +669,71 @@ function WorkspaceShellFrame({
         </Drawer>
       )}
 
-      <Layout style={{ minWidth: 0 }}>
-        <Header
-          style={{
-            position: 'sticky',
-            top: 0,
-            zIndex: 20,
-            padding: isCompact ? '0 16px 0 12px' : '0 24px 0 14px',
-            borderBottom: '1px solid var(--ws-line)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-          }}
-        >
-          <Flex align="center" gap={8} style={{ minWidth: 0, flex: 1, overflow: 'hidden' }}>
-            {isCompact ? (
-              <Button
-                type="text"
-                icon={<MenuOutlined />}
-                aria-label="展开导航"
-                onClick={() => setDrawerOpen(true)}
-                style={{ flexShrink: 0 }}
-              />
-            ) : (
-              <Tooltip title={siderCollapsed ? '展开侧边栏' : '收起侧边栏'}>
+      <Layout className="ws-shell-main-col">
+        <div className="ws-shell-header-wrap">
+          <Header
+            className="ws-shell-header"
+            style={{
+              padding: isCompact ? '0 14px 0 10px' : '0 24px 0 14px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <Flex align="center" gap={8} style={{ minWidth: 0, flex: 1, overflow: 'hidden' }}>
+              {isCompact ? (
                 <Button
                   type="text"
-                  icon={siderCollapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
-                  aria-label={siderCollapsed ? '展开侧边栏' : '收起侧边栏'}
-                  aria-expanded={!siderCollapsed}
-                  onClick={toggleSiderCollapsed}
+                  icon={<MenuOutlined />}
+                  aria-label="展开导航"
+                  onClick={() => setDrawerOpen(true)}
                   style={{ flexShrink: 0 }}
                 />
-              </Tooltip>
-            )}
-            <Breadcrumb items={breadcrumbItems} style={{ minWidth: 0 }} />
-          </Flex>
+              ) : (
+                <Tooltip title={siderCollapsed ? '展开侧边栏' : '收起侧边栏'}>
+                  <Button
+                    type="text"
+                    icon={siderCollapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+                    aria-label={siderCollapsed ? '展开侧边栏' : '收起侧边栏'}
+                    aria-expanded={!siderCollapsed}
+                    onClick={toggleSiderCollapsed}
+                    style={{ flexShrink: 0 }}
+                  />
+                </Tooltip>
+              )}
+              <Breadcrumb aria-label="当前位置" items={breadcrumbItems} style={{ minWidth: 0 }} />
+            </Flex>
 
-          <Space size={8} style={{ flexShrink: 0 }}>
-            {!isCompact && (
-              <Tag color="success" variant="filled" style={{ marginInlineEnd: 0 }}>
-                {isLocalHost ? '本地运行' : '远程已鉴权'}
-              </Tag>
-            )}
-            <UpdateNotifier />
-            <Badge
-              count={accountIssueCount}
-              size="small"
-              color="#df6168"
-              offset={[-2, 2]}
-              className="tabular-nums"
-            >
-              <Button icon={<TeamOutlined />} href={buildAccountManagerUrl()}>
-                {isCompact ? '账号' : '共享账号'}
-              </Button>
-            </Badge>
-          </Space>
-        </Header>
+            <Space size={8} style={{ flexShrink: 0 }}>
+              {!isCompact && (
+                <Tag
+                  color="success"
+                  variant="filled"
+                  icon={isLocalHost ? <CheckCircleOutlined /> : <SafetyCertificateOutlined />}
+                  style={{ marginInlineEnd: 0 }}
+                >
+                  {isLocalHost ? '本地运行' : '远程已鉴权'}
+                </Tag>
+              )}
+              <UpdateNotifier />
+              <Badge
+                count={accountIssueCount}
+                size="small"
+                color="#dc4c58"
+                offset={[-2, 2]}
+                className="tabular-nums"
+              >
+                <Button icon={<TeamOutlined />} href={buildAccountManagerUrl()}>
+                  {isCompact ? '账号' : '共享账号'}
+                </Button>
+              </Badge>
+            </Space>
+          </Header>
+        </div>
 
-        <Content style={{ minWidth: 0 }}>
-          <div className="ws-page-container">{children}</div>
+        <Content id="workspace-main" tabIndex={-1} style={{ minWidth: 0 }}>
+          <div className="ws-page-container ws-page-stage">{children}</div>
         </Content>
       </Layout>
     </Layout>

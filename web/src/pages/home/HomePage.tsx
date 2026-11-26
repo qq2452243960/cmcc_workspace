@@ -9,8 +9,10 @@ import {
   FileSearchOutlined,
   GiftOutlined,
   MessageOutlined,
+  MobileOutlined,
   PlusOutlined,
   ReloadOutlined,
+  SafetyCertificateOutlined,
   StarOutlined,
   TeamOutlined,
   WalletOutlined,
@@ -20,20 +22,18 @@ import {
   Badge,
   Button,
   Card,
-  Col,
   Empty,
   Flex,
-  Row,
   Space,
-  Statistic,
   Table,
   Tag,
   Tooltip,
   Typography,
+  theme as antdTheme,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { fetchLingxiTaskDetail, fetchLingxiTasks } from '../../api/lingxi';
 import type { LingxiTask } from '../../api/lingxi';
 import { fetchLogins, fetchRechargeSummary } from '../../api/shell';
@@ -45,6 +45,7 @@ import type {
 } from '../../api/types';
 import { ExecutionDrawer } from '../../components/ExecutionDrawer';
 import { AccountStatusTag, TaskStateTag } from '../../components/StatusBadge';
+import { useThemeContext } from '../../core/providers';
 import { WORKSPACE_EVENTS, buildAccountManagerUrl, subscribeWindowEvents } from '../../shell/events';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { useVisibilityPoll } from '../../shell/hooks/useVisibilityPoll';
@@ -64,10 +65,13 @@ const RECHARGE_ACTIVE_STATES = new Set([
   'settling',
 ]);
 
+type FeatureTone = 'primary' | 'success' | 'warning' | 'info' | 'purple' | 'cyan';
+
 interface FeatureCardMeta {
   description: string;
   icon: ReactNode;
   issueKey?: string;
+  tone: FeatureTone;
 }
 
 const FEATURE_META: Record<string, FeatureCardMeta> = {
@@ -75,55 +79,73 @@ const FEATURE_META: Record<string, FeatureCardMeta> = {
     description: '即时多账号交流，或预约定时发送定制内容并独立记录每次回复。',
     icon: <MessageOutlined />,
     issueKey: '/lingxi/tasks',
+    tone: 'primary',
   },
   'star-day': {
     description: '全球通每日自动签到，选择本月权益并预约 10:00 抢购。',
     icon: <StarOutlined />,
     issueKey: '/star-day',
+    tone: 'warning',
   },
   'net-age': {
     description: '集中查看网龄惊喜礼、每月权益、AI 权益与生日礼。',
     icon: <CalendarOutlined />,
     issueKey: '/net-age',
+    tone: 'cyan',
   },
   recharge: {
     description: '每周三 07:55 自动准备全部有效账号，08:00 自动领取与连续打卡。',
     icon: <ClockCircleOutlined />,
     issueKey: '/recharge/',
+    tone: 'warning',
   },
   checkin: {
     description: '每日自动签到、AI 豆任务兑换、组团签到与 12 点秒杀管理。',
     icon: <CheckSquareOutlined />,
     issueKey: '/checkin',
+    tone: 'success',
   },
   'monthly-coupon': {
     description: '每月直接领券，自动跟进浏览与三天打卡领取额外话费券。',
     icon: <GiftOutlined />,
     issueKey: '/monthly-coupon',
+    tone: 'purple',
   },
   coupons: {
     description: '查看各账号可用话费/流量卡券、折扣折算、到期提醒与待支付订单。',
     icon: <WalletOutlined />,
     issueKey: '/coupons',
+    tone: 'primary',
   },
   'mobile-rights': {
     description: '查询并领取本月权益订单、新青年瑞幸与待领 AI 豆。',
     icon: <CrownOutlined />,
     issueKey: '/mobile-rights',
+    tone: 'warning',
   },
   'member-benefits': {
     description: '按账号核对已订会员与全网随心系权益余额并引导领取。',
     icon: <CrownOutlined />,
     issueKey: '/member-benefits',
+    tone: 'purple',
   },
   bills: {
     description: '按月查看账单费用构成、套餐余量进度与已订业务明细。',
     icon: <FileSearchOutlined />,
     issueKey: '/information',
+    tone: 'info',
   },
 };
 
+function getPhoneTail(phoneMasked?: string): string {
+  const match = (phoneMasked ?? '').match(/(\d{2})$/);
+  return match ? match[1]! : '';
+}
+
 export function HomePage() {
+  const { token } = antdTheme.useToken();
+  const { resolvedTheme } = useThemeContext();
+  const isDark = resolvedTheme === 'dark';
   const [accounts, setAccounts] = useState<AccountPublic[]>([]);
   const [accountsWarning, setAccountsWarning] = useState('');
   const [tasks, setTasks] = useState<LingxiTask[] | null>(null);
@@ -255,11 +277,37 @@ export function HomePage() {
     [features],
   );
 
+  const enabledFeatureCount = useMemo(
+    () => visibleFeatures.filter((item) => item.enabled).length,
+    [visibleFeatures],
+  );
+
+  const accentPurple = isDark ? '#a088ff' : '#6e4ef2';
+  const accentCyan = isDark ? '#3bc4d6' : '#0d8a9c';
+
+  const tonePalette = useMemo<Record<FeatureTone, { bg: string; color: string }>>(
+    () => ({
+      primary: { bg: token.colorPrimaryBg, color: token.colorPrimaryText },
+      success: { bg: token.colorSuccessBg, color: token.colorSuccess },
+      warning: { bg: token.colorWarningBg, color: token.colorWarning },
+      info: { bg: token.colorInfoBg, color: token.colorInfo },
+      purple: {
+        bg: `color-mix(in oklab, ${accentPurple} 16%, transparent)`,
+        color: accentPurple,
+      },
+      cyan: {
+        bg: `color-mix(in oklab, ${accentCyan} 16%, transparent)`,
+        color: accentCyan,
+      },
+    }),
+    [accentCyan, accentPurple, token],
+  );
+
   const taskColumns: ColumnsType<LingxiTask> = [
     {
       title: '执行账号 / 内容',
       key: 'account_content',
-      width: 156,
+      width: 164,
       render: (_, job) => (
         <Flex vertical gap={2} style={{ minWidth: 0 }}>
           <Text strong className="ws-clamp-1">
@@ -276,7 +324,7 @@ export function HomePage() {
     {
       title: '北京时间',
       key: 'time',
-      width: 148,
+      width: 152,
       render: (_, job) => (
         <Text className="tabular-nums ws-nowrap" style={{ fontSize: 12 }}>
           {formatBeijingTime(job.enabled ? job.next_run_at : job.run_at)}
@@ -287,7 +335,7 @@ export function HomePage() {
       title: '状态',
       dataIndex: 'state',
       key: 'state',
-      width: 84,
+      width: 96,
       render: (state: string) => <TaskStateTag state={state} />,
     },
     {
@@ -300,23 +348,79 @@ export function HomePage() {
             <Tooltip title={text}>
               <Text
                 type="secondary"
-                className="ws-clamp-2"
+                className="ws-clamp-2 ws-prose-pretty"
                 style={{ fontSize: 12, flex: 1, minWidth: 0, wordBreak: 'break-word' }}
               >
                 {text}
               </Text>
             </Tooltip>
-            <Button
-              size="small"
-              type="text"
-              aria-label={`查看 ${job.account_name} 回复`}
-              icon={<EyeOutlined />}
-              onClick={() => void openTaskPreview(job.id)}
-              style={{ flexShrink: 0 }}
-            />
+            <Tooltip title="查看回复详情">
+              <Button
+                size="small"
+                type="text"
+                aria-label={`查看 ${job.account_name} 回复`}
+                icon={<EyeOutlined />}
+                onClick={() => void openTaskPreview(job.id)}
+                style={{ flexShrink: 0 }}
+              />
+            </Tooltip>
           </Flex>
         );
       },
+    },
+  ];
+
+  const kpiCards = [
+    {
+      key: 'accounts',
+      label: '共享账号（有效 / 总数）',
+      value: `${activeAccountCount} / ${accounts.length}`,
+      caption:
+        loginRequiredAccounts.length > 0
+          ? `${loginRequiredAccounts.length} 个账号待验证`
+          : '所有功能共用登录态',
+      icon: <TeamOutlined />,
+      accent: loginRequiredAccounts.length > 0 ? token.colorWarning : token.colorPrimary,
+      iconBg: loginRequiredAccounts.length > 0 ? token.colorWarningBg : token.colorPrimaryBg,
+      iconColor: loginRequiredAccounts.length > 0 ? token.colorWarning : token.colorPrimary,
+      valueColor: undefined,
+    },
+    {
+      key: 'lingxi',
+      label: '灵犀待执行',
+      value: lingxiWaitingCount ?? '—',
+      caption: lingxiActiveCount > 0 ? `正在执行 ${lingxiActiveCount} 项` : '按北京时间精准触发',
+      icon: <ClockCircleOutlined />,
+      accent: token.colorSuccess,
+      iconBg: token.colorSuccessBg,
+      iconColor: token.colorSuccess,
+      valueColor: undefined,
+    },
+    {
+      key: 'recharge',
+      label: '周三充值日待执行',
+      value: rechargeWaitingCount ?? '—',
+      caption: rechargeUnavailable
+        ? '功能已关闭或未连接'
+        : `每周三 ${recharge?.prepare_time ?? '07:55'} 准备 / ${recharge?.run_time ?? '08:00'} 领取`,
+      icon: <CalendarOutlined />,
+      accent: accentPurple,
+      iconBg: `color-mix(in oklab, ${accentPurple} 16%, transparent)`,
+      iconColor: accentPurple,
+      valueColor: undefined,
+    },
+    {
+      key: 'issues',
+      label: '待处理异常',
+      value: totalIssues,
+      caption: issues?.coupon_reminders?.total
+        ? `另有 ${issues.coupon_reminders.total} 张优惠话费券待用`
+        : '本地只读状态实时汇总',
+      icon: <ExclamationCircleOutlined />,
+      accent: totalIssues > 0 ? token.colorError : token.colorSuccess,
+      iconBg: totalIssues > 0 ? token.colorErrorBg : token.colorFillTertiary,
+      iconColor: totalIssues > 0 ? token.colorError : token.colorTextTertiary,
+      valueColor: totalIssues > 0 ? token.colorError : undefined,
     },
   ];
 
@@ -326,17 +430,28 @@ export function HomePage() {
       onFeaturesChange={setFeatures}
       onIssuesChange={setIssues}
     >
-      <Flex vertical gap={16}>
-        {/* Header */}
-        <Flex align="center" justify="space-between" wrap gap={12}>
-          <div>
-            <Title level={3} style={{ margin: 0 }}>
-              工作台
-            </Title>
-            <Text type="secondary">
-              账号、对话与定时任务一处掌握 · <span className="tabular-nums">{beijingDate}</span>
+      <Flex vertical gap={18}>
+        {/* Hero Header */}
+        <section className="ws-page-hero">
+          <Flex vertical gap={6} style={{ minWidth: 0 }}>
+            <Flex align="center" gap={10} wrap>
+              <Title
+                level={1}
+                className="ws-heading-balance"
+                style={{ margin: 0, fontSize: '1.375rem', lineHeight: 1.3 }}
+              >
+                工作台
+              </Title>
+              <span className="ws-hero-date-pill tabular-nums">
+                <CalendarOutlined aria-hidden="true" style={{ color: token.colorPrimary }} />
+                <span>{beijingDate}</span>
+              </span>
+            </Flex>
+            <Text type="secondary" className="ws-prose-pretty" style={{ fontSize: '0.875rem' }}>
+              账号、对话与定时任务一处掌握，所有有效凭据在本地加密复用。
             </Text>
-          </div>
+          </Flex>
+
           <Space wrap>
             <Button icon={<ReloadOutlined />} onClick={() => void refreshDashboard()}>
               刷新
@@ -345,7 +460,7 @@ export function HomePage() {
               新建定时发送
             </Button>
           </Space>
-        </Flex>
+        </section>
 
         {/* Priority Attention Alerts */}
         {accountsWarning && <Alert type="warning" showIcon title={accountsWarning} />}
@@ -371,160 +486,153 @@ export function HomePage() {
           />
         )}
 
-        {/* KPI Cards */}
-        <Row gutter={[12, 12]}>
-          <Col xs={12} md={6}>
-            <Card size="small" style={{ height: '100%' }}>
-              <Statistic
-                title="共享账号（有效 / 总数）"
-                value={`${activeAccountCount} / ${accounts.length}`}
-                prefix={<TeamOutlined />}
-                styles={{ content: { fontVariantNumeric: 'tabular-nums' } }}
-              />
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {loginRequiredAccounts.length > 0
-                  ? `${loginRequiredAccounts.length} 个账号待验证`
-                  : '所有功能共用登录态'}
-              </Text>
-            </Card>
-          </Col>
-          <Col xs={12} md={6}>
-            <Card size="small" style={{ height: '100%' }}>
-              <Statistic
-                title="灵犀待执行"
-                value={lingxiWaitingCount ?? '—'}
-                prefix={<ClockCircleOutlined />}
-                styles={{ content: { fontVariantNumeric: 'tabular-nums' } }}
-              />
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {lingxiActiveCount > 0 ? `正在执行 ${lingxiActiveCount} 项` : '按北京时间精准触发'}
-              </Text>
-            </Card>
-          </Col>
-          <Col xs={12} md={6}>
-            <Card size="small" style={{ height: '100%' }}>
-              <Statistic
-                title="周三充值日待执行"
-                value={rechargeWaitingCount ?? '—'}
-                prefix={<CalendarOutlined />}
-                styles={{ content: { fontVariantNumeric: 'tabular-nums' } }}
-              />
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {rechargeUnavailable
-                  ? '功能已关闭或未连接'
-                  : `每周三 ${recharge?.prepare_time ?? '07:55'} 准备 / ${recharge?.run_time ?? '08:00'} 领取`}
-              </Text>
-            </Card>
-          </Col>
-          <Col xs={12} md={6}>
-            <Card size="small" style={{ height: '100%' }}>
-              <Statistic
-                title="待处理异常"
-                value={totalIssues}
-                prefix={<ExclamationCircleOutlined />}
-                styles={{
-                  content: {
-                    fontVariantNumeric: 'tabular-nums',
-                    color: totalIssues > 0 ? 'var(--ant-color-error, #df6168)' : undefined,
-                  },
-                }}
-              />
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {issues?.coupon_reminders?.total
-                  ? `另有 ${issues.coupon_reminders.total} 张优惠话费券待用`
-                  : '本地只读状态实时汇总'}
-              </Text>
-            </Card>
-          </Col>
-        </Row>
+        {/* KPI Cards (container-query responsive) */}
+        <div className="ws-kpi-grid-wrap">
+          <div className="ws-kpi-grid">
+            {kpiCards.map((item) => (
+              <div
+                key={item.key}
+                className="ws-kpi-card"
+                style={{ '--kpi-accent': item.accent } as CSSProperties}
+              >
+                <Flex align="flex-start" justify="space-between" gap={8}>
+                  <Flex vertical gap={4} style={{ minWidth: 0 }}>
+                    <Text type="secondary" className="ws-kpi-label">
+                      {item.label}
+                    </Text>
+                    <span
+                      className="ws-kpi-value tabular-nums"
+                      style={item.valueColor ? { color: item.valueColor } : undefined}
+                    >
+                      {item.value}
+                    </span>
+                  </Flex>
+                  <span
+                    aria-hidden="true"
+                    className="ws-kpi-icon"
+                    style={{ background: item.iconBg, color: item.iconColor }}
+                  >
+                    {item.icon}
+                  </span>
+                </Flex>
+                <Text type="secondary" className="ws-clamp-1" style={{ fontSize: 12 }}>
+                  {item.caption}
+                </Text>
+              </div>
+            ))}
+          </div>
+        </div>
 
         {/* Dynamic Feature Entry Grid */}
         {visibleFeatures.length > 0 && (
-          <div className="ws-home-grid" aria-label="功能入口">
-            {visibleFeatures.map((feature) => {
-              const meta = FEATURE_META[feature.id] ?? {
-                description: feature.temporary ? '限时活动包，点击查看进度与自动设置。' : '点击进入对应业务功能。',
-                icon: <GiftOutlined />,
-                issueKey: feature.home,
-              };
-              const issueKey = meta.issueKey ?? feature.home;
-              const issueCount = issues?.counts?.[issueKey] ?? 0;
-              const couponCount =
-                feature.id === 'coupons' ? issues?.coupon_reminders?.total ?? 0 : 0;
-              const isBenefitBadge =
-                feature.id === 'member-benefits' || feature.id === 'net-age';
+          <Flex vertical gap={10}>
+            <Flex align="center" justify="space-between" gap={8} wrap>
+              <Flex align="center" gap={8}>
+                <Title level={2} style={{ margin: 0, fontSize: '0.9375rem', lineHeight: 1.4 }}>
+                  快捷功能入口
+                </Title>
+                <Tag color="blue" variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
+                  {enabledFeatureCount} / {visibleFeatures.length} 已启用
+                </Tag>
+              </Flex>
+              <Link href="/platforms" style={{ fontSize: 12.5 }}>
+                功能排序与开关 →
+              </Link>
+            </Flex>
 
-              return (
-                <a
-                  key={feature.id}
-                  href={feature.home}
-                  style={{ textDecoration: 'none', display: 'block', minWidth: 0 }}
-                >
-                  <Card
-                    size="small"
-                    hoverable
-                    style={{
-                      height: '100%',
-                      opacity: feature.enabled ? 1 : 0.65,
-                    }}
-                  >
-                    <Flex vertical gap={6} style={{ height: '100%' }}>
-                      <Flex align="center" justify="space-between" gap={8} style={{ minWidth: 0 }}>
-                        <Flex align="center" gap={8} style={{ minWidth: 0, flex: 1 }}>
-                          <span style={{ color: 'var(--ws-blue)', fontSize: 16, flexShrink: 0 }}>
-                            {meta.icon}
-                          </span>
-                          <Text strong className="ws-clamp-1">
-                            {feature.title}
-                          </Text>
+            <div className="ws-home-grid-wrap">
+              <div className="ws-home-grid" aria-label="功能入口">
+                {visibleFeatures.map((feature) => {
+                  const meta = FEATURE_META[feature.id] ?? {
+                    description: feature.temporary
+                      ? '限时活动包，点击查看进度与自动设置。'
+                      : '点击进入对应业务功能。',
+                    icon: <GiftOutlined />,
+                    issueKey: feature.home,
+                    tone: 'purple' as FeatureTone,
+                  };
+                  const palette = tonePalette[meta.tone];
+                  const issueKey = meta.issueKey ?? feature.home;
+                  const issueCount = issues?.counts?.[issueKey] ?? 0;
+                  const couponCount =
+                    feature.id === 'coupons' ? issues?.coupon_reminders?.total ?? 0 : 0;
+                  const isBenefitBadge =
+                    feature.id === 'member-benefits' || feature.id === 'net-age';
+
+                  return (
+                    <a key={feature.id} href={feature.home} className="ws-feature-link">
+                      <div className="ws-feature-tile" data-disabled={!feature.enabled}>
+                        <Flex align="center" justify="space-between" gap={8} style={{ minWidth: 0 }}>
+                          <Flex align="center" gap={10} style={{ minWidth: 0, flex: 1 }}>
+                            <span
+                              aria-hidden="true"
+                              className="ws-feature-icon"
+                              style={{ background: palette.bg, color: palette.color }}
+                            >
+                              {meta.icon}
+                            </span>
+                            <Text strong className="ws-clamp-1" style={{ fontSize: 14 }}>
+                              {feature.title}
+                            </Text>
+                          </Flex>
+                          <Flex align="center" gap={5} style={{ flexShrink: 0 }}>
+                            {!feature.enabled && (
+                              <Tag variant="filled" style={{ marginInlineEnd: 0 }}>
+                                已关闭
+                              </Tag>
+                            )}
+                            {feature.temporary && feature.enabled && (
+                              <Tag color="warning" variant="filled" style={{ marginInlineEnd: 0 }}>
+                                限时
+                              </Tag>
+                            )}
+                            {couponCount > 0 && (
+                              <Badge
+                                count={couponCount}
+                                color="#1764ff"
+                                size="small"
+                                className="tabular-nums"
+                              />
+                            )}
+                            {issueCount > 0 && (
+                              <Badge
+                                count={issueCount}
+                                color={isBenefitBadge ? '#0ea371' : '#dc4c58'}
+                                size="small"
+                                className="tabular-nums"
+                              />
+                            )}
+                            <ArrowRightOutlined aria-hidden="true" className="ws-feature-arrow" />
+                          </Flex>
                         </Flex>
-                        <Flex align="center" gap={4} style={{ flexShrink: 0 }}>
-                          {!feature.enabled && (
-                            <Tag variant="filled" style={{ marginInlineEnd: 0 }}>
-                              已关闭
-                            </Tag>
-                          )}
-                          {feature.temporary && feature.enabled && (
-                            <Tag color="orange" variant="filled" style={{ marginInlineEnd: 0 }}>
-                              限时
-                            </Tag>
-                          )}
-                          {couponCount > 0 && (
-                            <Badge count={couponCount} color="#1764ff" size="small" className="tabular-nums" />
-                          )}
-                          {issueCount > 0 && (
-                            <Badge
-                              count={issueCount}
-                              color={isBenefitBadge ? '#0eae79' : '#df6168'}
-                              size="small"
-                              className="tabular-nums"
-                            />
-                          )}
-                          <ArrowRightOutlined style={{ fontSize: 12, opacity: 0.45 }} />
-                        </Flex>
-                      </Flex>
-                      <Text type="secondary" className="ws-clamp-2" style={{ fontSize: 12 }}>
-                        {meta.description}
-                      </Text>
-                    </Flex>
-                  </Card>
-                </a>
-              );
-            })}
-          </div>
+                        <Text
+                          type="secondary"
+                          className="ws-clamp-2 ws-prose-pretty"
+                          style={{ fontSize: 12.5, lineHeight: 1.55 }}
+                        >
+                          {meta.description}
+                        </Text>
+                      </div>
+                    </a>
+                  );
+                })}
+              </div>
+            </div>
+          </Flex>
         )}
 
-        {/* Bottom Panels: Recent Lingxi Tasks & Shared Account Pool */}
-        <div className="ws-home-panels">
+        {/* Bottom Panels: Recent Lingxi Tasks & Shared Account Pool (deferred below-the-fold) */}
+        <div className="ws-home-panels ws-deferred-section">
           <Card
             size="small"
             title={
               <Flex align="center" gap={8}>
+                <ClockCircleOutlined aria-hidden="true" style={{ color: token.colorPrimary }} />
                 <span>最近定时发送</span>
                 {tasks && (
-                  <Text type="secondary" className="tabular-nums" style={{ fontSize: 12 }}>
+                  <Tag variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
                     {tasks.length} 项任务
-                  </Text>
+                  </Tag>
                 )}
               </Flex>
             }
@@ -580,8 +688,9 @@ export function HomePage() {
             size="small"
             title={
               <Flex align="center" gap={8}>
+                <TeamOutlined aria-hidden="true" style={{ color: token.colorPrimary }} />
                 <span>共享账号池</span>
-                <Tag variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
+                <Tag color="blue" variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
                   {accounts.length}
                 </Tag>
               </Flex>
@@ -603,63 +712,87 @@ export function HomePage() {
                 description="暂无共享账号，点击右上角「管理」添加"
               />
             ) : (
-              <Flex vertical gap={8} style={{ maxHeight: 420, overflowY: 'auto' }}>
-                {sortedAccounts.map((account) => {
-                  const needsRelogin = account.status === 'login_required';
-                  return (
-                    <Flex
-                      key={account.id}
-                      align="center"
-                      justify="space-between"
-                      gap={8}
-                      style={{
-                        padding: '8px 10px',
-                        borderRadius: 6,
-                        background: 'var(--theme-raised)',
-                      }}
-                    >
-                      <Flex vertical gap={2} style={{ minWidth: 0, flex: 1 }}>
-                        <Flex align="center" gap={6} wrap>
-                          <Text strong className="ws-clamp-1">
-                            {account.name || account.phone_masked}
-                          </Text>
-                          {account.name && (
-                            <Text type="secondary" className="tabular-nums" style={{ fontSize: 12 }}>
-                              {account.phone_masked}
-                            </Text>
-                          )}
-                        </Flex>
-                        {account.message && (
-                          <Tooltip title={account.message}>
-                            <Text type="secondary" className="ws-clamp-1" style={{ fontSize: 11 }}>
-                              {account.message}
-                            </Text>
-                          </Tooltip>
-                        )}
-                      </Flex>
-                      <Space size={6} style={{ flexShrink: 0 }}>
-                        <AccountStatusTag status={account.status} />
-                        {needsRelogin && (
-                          <Button
-                            size="small"
-                            danger
-                            href={buildAccountManagerUrl({ reloginId: account.id })}
+              <div
+                className="ws-scroll-area ws-scroll-shadows"
+                style={{ maxHeight: 420, overflowY: 'auto' }}
+              >
+                <Flex vertical gap={8}>
+                  {sortedAccounts.map((account) => {
+                    const needsRelogin = account.status === 'login_required';
+                    const isActive = account.status === 'active';
+                    const tail = getPhoneTail(account.phone_masked);
+                    return (
+                      <div key={account.id} className="ws-home-account-row">
+                        <Flex align="center" gap={10} style={{ minWidth: 0, flex: 1 }}>
+                          <span
+                            aria-hidden="true"
+                            className="ws-rail-avatar tabular-nums"
+                            style={{
+                              background: needsRelogin
+                                ? token.colorErrorBg
+                                : isActive
+                                  ? token.colorSuccessBg
+                                  : token.colorWarningBg,
+                              color: needsRelogin
+                                ? token.colorError
+                                : isActive
+                                  ? token.colorSuccess
+                                  : token.colorWarning,
+                            }}
                           >
-                            重登
-                          </Button>
-                        )}
-                      </Space>
-                    </Flex>
-                  );
-                })}
-              </Flex>
+                            {tail || <MobileOutlined />}
+                          </span>
+                          <Flex vertical gap={2} style={{ minWidth: 0, flex: 1 }}>
+                            <Flex align="center" gap={6} wrap>
+                              <Text strong className="ws-clamp-1">
+                                {account.name || account.phone_masked}
+                              </Text>
+                              {account.name && (
+                                <Text
+                                  type="secondary"
+                                  className="tabular-nums"
+                                  style={{ fontSize: 12 }}
+                                >
+                                  {account.phone_masked}
+                                </Text>
+                              )}
+                            </Flex>
+                            {account.message && (
+                              <Tooltip title={account.message}>
+                                <Text type="secondary" className="ws-clamp-1" style={{ fontSize: 11.5 }}>
+                                  {account.message}
+                                </Text>
+                              </Tooltip>
+                            )}
+                          </Flex>
+                        </Flex>
+                        <Space size={6} style={{ flexShrink: 0 }}>
+                          <AccountStatusTag status={account.status} />
+                          {needsRelogin && (
+                            <Button
+                              size="small"
+                              danger
+                              href={buildAccountManagerUrl({ reloginId: account.id })}
+                            >
+                              重登
+                            </Button>
+                          )}
+                        </Space>
+                      </div>
+                    );
+                  })}
+                </Flex>
+              </div>
             )}
           </Card>
         </div>
 
-        <Text type="secondary" style={{ fontSize: 12, textAlign: 'center' }}>
-          账号凭据加密保存在本机统一数据目录 · 请保持本地服务运行
-        </Text>
+        <Flex align="center" justify="center" gap={6}>
+          <SafetyCertificateOutlined aria-hidden="true" style={{ color: token.colorSuccess, fontSize: 13 }} />
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            账号凭据加密保存在本机统一数据目录 · 请保持本地服务运行
+          </Text>
+        </Flex>
       </Flex>
 
       <ExecutionDrawer

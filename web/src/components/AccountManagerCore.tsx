@@ -1,29 +1,45 @@
 import {
   ArrowLeftOutlined,
+  CheckCircleFilled,
+  CheckCircleOutlined,
   CheckOutlined,
+  ClockCircleOutlined,
+  CloseOutlined,
   DeleteOutlined,
+  EditOutlined,
+  ExclamationCircleOutlined,
+  InfoCircleOutlined,
   KeyOutlined,
+  LoginOutlined,
+  MobileOutlined,
   ReloadOutlined,
+  SafetyCertificateOutlined,
+  SafetyOutlined,
+  SearchOutlined,
   SyncOutlined,
+  TagOutlined,
+  TeamOutlined,
+  UserAddOutlined,
 } from '@ant-design/icons';
 import {
   Alert,
   Button,
   Card,
-  Col,
   Empty,
   Flex,
   Grid,
   Input,
   Popconfirm,
-  Row,
+  Segmented,
   Space,
-  Table,
+  Spin,
   Tag,
+  Tooltip,
   Typography,
+  theme as antdTheme,
 } from 'antd';
-import type { TableColumnsType } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
 import {
   checkLogin,
   extractAccountError,
@@ -48,10 +64,12 @@ import { useVisibilityPoll } from '../shell/hooks/useVisibilityPoll';
 import { LoginCaptchaFrame } from './LoginCaptchaFrame';
 import { AccountStatusTag } from './StatusBadge';
 
-const { Paragraph, Text, Title } = Typography;
+const { Text, Title } = Typography;
 
 const PHONE_RE = /^1[3-9]\d{9}$/;
 const CODE_RE = /^\d{6}$/;
+
+type PoolFilter = 'all' | 'active' | 'attention';
 
 interface SmsAttempt {
   requestId: string;
@@ -75,11 +93,28 @@ export interface AccountManagerCoreProps {
   onReloginCancel?: (id: string) => void;
 }
 
-function formatCreatedAt(value?: string | number): string {
-  if (value === undefined || value === null || value === '') return '—';
+function formatCreatedAt(value?: string | number | null): string {
+  if (value === undefined || value === null || value === '' || value === 0) return '—';
   const ms = typeof value === 'number' ? value * 1000 : Date.parse(value);
-  if (!Number.isFinite(ms)) return String(value);
-  return new Date(ms).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+  if (!Number.isFinite(ms) || ms <= 0) return String(value);
+  return new Date(ms).toLocaleString('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function isAttentionStatus(status: string): boolean {
+  return status === 'login_required' || status === 'retry' || status === 'missing';
+}
+
+function getPhoneTail(phoneMasked: string): string {
+  const match = phoneMasked.match(/(\d{2})$/);
+  return match ? match[1]! : '';
 }
 
 export function AccountManagerCore({
@@ -91,14 +126,20 @@ export function AccountManagerCore({
   onLoginSuccess,
   onReloginCancel,
 }: AccountManagerCoreProps) {
+  const { token } = antdTheme.useToken();
   const screens = Grid.useBreakpoint();
   const isCompact = screens.md === false;
   const [accounts, setAccounts] = useState<AccountPublic[]>([]);
+  const [storageMode, setStorageMode] = useState<string>('sqlite');
   const [storageWarning, setStorageWarning] = useState('');
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
+  const [checkingId, setCheckingId] = useState('');
   const [focusedId, setFocusedId] = useState('');
+  const [editingId, setEditingId] = useState('');
   const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
+  const [poolFilter, setPoolFilter] = useState<PoolFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [reloginTarget, setReloginTarget] = useState<AccountPublic | null>(null);
   const [phone, setPhone] = useState('');
   const [remark, setRemark] = useState('');
@@ -111,6 +152,8 @@ export function AccountManagerCore({
   const [now, setNow] = useState(() => Date.now());
 
   const editingRemarkRef = useRef(false);
+  const editingIdRef = useRef('');
+  editingIdRef.current = editingId;
   const workingRef = useRef(false);
   workingRef.current = working;
   const visibleRef = useRef(visible);
@@ -119,6 +162,7 @@ export function AccountManagerCore({
   onLoginRef.current = onLoginSuccess;
   const onReloginCancelRef = useRef(onReloginCancel);
   onReloginCancelRef.current = onReloginCancel;
+  const loginCardRef = useRef<HTMLDivElement | null>(null);
 
   const smsKey = reloginTarget ? `id:${reloginTarget.id}` : phone.trim();
   const currentAttempt = attempts[smsKey];
@@ -137,11 +181,12 @@ export function AccountManagerCore({
     try {
       const data = await fetchLogins();
       setAccounts(data.accounts);
+      setStorageMode(data.storage || 'sqlite');
       setStorageWarning(data.warning || '');
       setNameDrafts((prev) => {
         const next: Record<string, string> = {};
         for (const item of data.accounts) {
-          next[item.id] = prev[item.id] ?? item.name ?? '';
+          next[item.id] = editingIdRef.current === item.id ? (prev[item.id] ?? item.name ?? '') : (item.name ?? '');
         }
         return next;
       });
@@ -182,6 +227,7 @@ export function AccountManagerCore({
         const data = await fetchLogins();
         if (!active) return;
         setAccounts(data.accounts);
+        setStorageMode(data.storage || 'sqlite');
         setStorageWarning(data.warning || '');
         setLoading(false);
         const found = data.accounts.find((item) => item.id === reloginRequest.id);
@@ -214,6 +260,7 @@ export function AccountManagerCore({
         const data = await fetchLogins();
         if (!active) return;
         setAccounts(data.accounts);
+        setStorageMode(data.storage || 'sqlite');
         setStorageWarning(data.warning || '');
         setLoading(false);
         const found = data.accounts.find((item) => item.id === focusRequest.id);
@@ -499,14 +546,14 @@ export function AccountManagerCore({
   );
 
   const handleCaptchaSuccess = useCallback(
-    (token: string, challengeId: string) => {
+    (tokenValue: string, challengeId: string) => {
       const key = reloginTarget ? `id:${reloginTarget.id}` : phone.trim();
       setAttempts((map) => {
         const prev = map[key];
         if (!prev) return map;
         return { ...map, [key]: { ...prev, captchaConsumed: true } };
       });
-      void submitWithOptionalCaptcha({ risk_token: token, challenge_id: challengeId });
+      void submitWithOptionalCaptcha({ risk_token: tokenValue, challenge_id: challengeId });
     },
     [reloginTarget, phone, submitWithOptionalCaptcha],
   );
@@ -528,11 +575,25 @@ export function AccountManagerCore({
     if (prevId) onReloginCancelRef.current?.(prevId);
   }, [reloginTarget]);
 
+  const startEditRemark = useCallback((record: AccountPublic) => {
+    editingRemarkRef.current = true;
+    setEditingId(record.id);
+    setNameDrafts((prev) => ({ ...prev, [record.id]: record.name ?? '' }));
+  }, []);
+
+  const cancelEditRemark = useCallback((record: AccountPublic) => {
+    editingRemarkRef.current = false;
+    setEditingId('');
+    setNameDrafts((prev) => ({ ...prev, [record.id]: record.name ?? '' }));
+  }, []);
+
   const handleRename = useCallback(
     (record: AccountPublic) => {
       const nextName = (nameDrafts[record.id] ?? '').trim();
       void runAction(async () => {
         const res = await renameLogin(record.id, nextName);
+        editingRemarkRef.current = false;
+        setEditingId('');
         setFeedback({ type: 'success', text: res.message || '账号备注已保存。' });
         publishAccountsChanged();
         await refreshPool();
@@ -544,10 +605,15 @@ export function AccountManagerCore({
   const handleCheck = useCallback(
     (record: AccountPublic) => {
       void runAction(async () => {
-        const res = await checkLogin(record.id);
-        setFeedback({ type: 'success', text: res.message || '登录态有效，关联活动会话已恢复。' });
-        publishAccountsChanged();
-        await refreshPool();
+        setCheckingId(record.id);
+        try {
+          const res = await checkLogin(record.id);
+          setFeedback({ type: 'success', text: res.message || '登录态有效，关联活动会话已恢复。' });
+          publishAccountsChanged();
+          await refreshPool();
+        } finally {
+          setCheckingId('');
+        }
       });
     },
     [runAction, refreshPool],
@@ -562,12 +628,50 @@ export function AccountManagerCore({
           text: res.message || '该账号已退出，关联会话已清除。',
         });
         if (reloginTarget?.id === record.id) setReloginTarget(null);
+        if (editingIdRef.current === record.id) {
+          editingRemarkRef.current = false;
+          setEditingId('');
+        }
         publishAccountsChanged();
         await refreshPool();
       });
     },
     [reloginTarget, runAction, refreshPool],
   );
+
+  const selectRelogin = useCallback((record: AccountPublic) => {
+    setReloginTarget(record);
+    setFocusedId(record.id);
+    setCode('');
+    setFeedback({
+      type: 'info',
+      text: `已切换到重新登录 ${record.name || record.phone_masked}，点击“获取验证码”继续。`,
+    });
+    if (window.innerWidth <= 1080) {
+      loginCardRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, []);
+
+  const activeCount = useMemo(
+    () => accounts.filter((item) => item.status === 'active').length,
+    [accounts],
+  );
+  const attentionCount = useMemo(
+    () => accounts.filter((item) => isAttentionStatus(item.status)).length,
+    [accounts],
+  );
+
+  const filteredAccounts = useMemo(() => {
+    const needle = searchQuery.trim().toLocaleLowerCase();
+    return accounts.filter((item) => {
+      if (poolFilter === 'active' && item.status !== 'active') return false;
+      if (poolFilter === 'attention' && !isAttentionStatus(item.status)) return false;
+      if (!needle) return true;
+      return `${item.name} ${item.phone_masked} ${item.message ?? ''}`
+        .toLocaleLowerCase()
+        .includes(needle);
+    });
+  }, [accounts, poolFilter, searchQuery]);
 
   const waitSeconds = currentAttempt ? Math.max(0, Math.ceil((currentAttempt.readyAt - now) / 1000)) : 0;
   const attemptExpired = !(currentAttempt && currentAttempt.expiresAt > now);
@@ -582,6 +686,8 @@ export function AccountManagerCore({
   const canContinueCaptcha = Boolean(
     sliderBlocked && currentAttempt?.challenge && !currentAttempt.captchaConsumed && currentAttempt.paused,
   );
+  const phoneReady = PHONE_RE.test(phone.trim());
+  const canSendHighlight = !working && waitSeconds === 0 && (Boolean(reloginTarget) || phoneReady);
 
   const submitLabel = currentAttempt?.loginComplete
     ? '继续完成登录'
@@ -591,169 +697,275 @@ export function AccountManagerCore({
         ? '确认重新登录'
         : '登录并加入账号池';
 
-  const columns: TableColumnsType<AccountPublic> = useMemo(
-    () => [
-      {
-        title: '账号 / 加入时间',
-        key: 'phone',
-        width: 134,
-        render: (_, record) => (
-          <Flex vertical gap={2}>
-            <Text strong className="tabular-nums ws-nowrap">
-              {record.phone_masked}
-            </Text>
-            <Text type="secondary" style={{ fontSize: 11 }} className="tabular-nums ws-nowrap">
-              {formatCreatedAt(record.created_at)}
-            </Text>
-          </Flex>
-        ),
-      },
-      {
-        title: '备注',
-        key: 'name',
-        width: 152,
-        render: (_, record) => (
-          <Space.Compact size="small" style={{ width: '100%' }}>
-            <Input
-              maxLength={40}
-              placeholder="添加账号备注"
-              aria-label={`${record.phone_masked}的账号备注`}
-              disabled={working}
-              value={nameDrafts[record.id] ?? record.name ?? ''}
-              onFocus={() => {
-                editingRemarkRef.current = true;
-              }}
-              onBlur={() => {
-                editingRemarkRef.current = false;
-              }}
-              onChange={(event) => {
-                const value = event.target.value;
-                setNameDrafts((prev) => ({ ...prev, [record.id]: value }));
-              }}
-              onPressEnter={() => handleRename(record)}
-            />
-            <Button
-              icon={<CheckOutlined />}
-              disabled={working}
-              aria-label={`保存${record.phone_masked}备注`}
-              onClick={() => handleRename(record)}
-            />
-          </Space.Compact>
-        ),
-      },
-      {
-        title: '状态',
-        dataIndex: 'status',
-        key: 'status',
-        width: 92,
-        render: (status: string) => <AccountStatusTag status={status} />,
-      },
-      {
-        title: '会话信息',
-        dataIndex: 'message',
-        key: 'message',
-        ellipsis: true,
-        render: (msg?: string) => (
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            {msg || '—'}
-          </Text>
-        ),
-      },
-      {
-        title: '操作',
-        key: 'actions',
-        width: 198,
-        render: (_, record) => (
-          <Space size={4} wrap>
-            <Button
-              size="small"
-              icon={<KeyOutlined />}
-              disabled={working}
-              onClick={() => {
-                setReloginTarget(record);
-                setFocusedId(record.id);
-                setCode('');
-                setFeedback({
-                  type: 'info',
-                  text: `已切换到重新登录 ${record.name || record.phone_masked}，点击“获取验证码”继续。`,
-                });
-              }}
-            >
-              重新登录
-            </Button>
-            <Button
-              size="small"
-              icon={<SyncOutlined />}
-              disabled={working}
-              onClick={() => handleCheck(record)}
-            >
-              校验
-            </Button>
-            <Popconfirm
-              title="确认退出该账号？"
-              description="退出将同时清除各功能中的对应会话。"
-              okText="确认退出"
-              cancelText="取消"
-              okButtonProps={{ danger: true }}
-              onConfirm={() => handleLogout(record)}
-            >
-              <Button size="small" danger icon={<DeleteOutlined />} disabled={working}>
-                退出
-              </Button>
-            </Popconfirm>
-          </Space>
-        ),
-      },
-    ],
-    [working, nameDrafts, handleRename, handleCheck, handleLogout],
-  );
+  const getAccountTone = (status: string) => {
+    if (status === 'active') {
+      return {
+        accent: token.colorSuccess,
+        avatarBg: token.colorSuccessBg,
+        avatarBorder: token.colorSuccessBorder,
+        avatarColor: token.colorSuccessText,
+        isError: false,
+      };
+    }
+    if (status === 'login_required' || status === 'missing') {
+      return {
+        accent: token.colorError,
+        avatarBg: token.colorErrorBg,
+        avatarBorder: token.colorErrorBorder,
+        avatarColor: token.colorErrorText,
+        isError: true,
+      };
+    }
+    if (status === 'retry') {
+      return {
+        accent: token.colorWarning,
+        avatarBg: token.colorWarningBg,
+        avatarBorder: token.colorWarningBorder,
+        avatarColor: token.colorWarningText,
+        isError: false,
+      };
+    }
+    if (status === 'restoring') {
+      return {
+        accent: token.colorPrimary,
+        avatarBg: token.colorPrimaryBg,
+        avatarBorder: token.colorPrimaryBorder,
+        avatarColor: token.colorPrimaryText,
+        isError: false,
+      };
+    }
+    return {
+      accent: token.colorTextQuaternary,
+      avatarBg: token.colorFillTertiary,
+      avatarBorder: token.colorBorderSecondary,
+      avatarColor: token.colorTextSecondary,
+      isError: false,
+    };
+  };
+
+  const toggleFilter = (target: PoolFilter) => {
+    setPoolFilter((prev) => (prev === target ? 'all' : target));
+  };
 
   return (
     <Flex vertical gap={16}>
       {!embedded && (
-        <Flex align="center" justify="space-between" wrap gap={12}>
-          <div>
-            <Title level={4} style={{ margin: 0 }}>
-              共享账号管理
-            </Title>
-            <Text type="secondary">
-              在这里完成登录、修改备注和退出，所有功能直接复用此共享账号池。
-            </Text>
-          </div>
-          <Space wrap>
-            {returnUrl && (
-              <Button icon={<ArrowLeftOutlined />} href={returnUrl}>
-                返回原页面
+        <>
+          <Flex align="center" justify="space-between" wrap gap={12}>
+            <Flex align="center" gap={12} style={{ minWidth: 0 }}>
+              <span
+                aria-hidden="true"
+                className="ws-acct-icon-badge"
+                style={{
+                  background: token.colorPrimaryBg,
+                  color: token.colorPrimary,
+                  border: `1px solid ${token.colorPrimaryBorder}`,
+                }}
+              >
+                <TeamOutlined />
+              </span>
+              <div style={{ minWidth: 0 }}>
+                <Title level={3} style={{ margin: 0, lineHeight: '28px' }}>
+                  共享账号管理
+                </Title>
+                <Text type="secondary" style={{ fontSize: 13 }}>
+                  统一管理登录态、备注与会话校验，工作台各业务模块与定时任务直接复用。
+                </Text>
+              </div>
+            </Flex>
+            <Space wrap>
+              {returnUrl && (
+                <Button icon={<ArrowLeftOutlined />} href={returnUrl}>
+                  返回原页面
+                </Button>
+              )}
+              <Button
+                icon={<ReloadOutlined />}
+                loading={loading}
+                onClick={() => void refreshPool()}
+              >
+                刷新列表
               </Button>
-            )}
-            <Button
-              icon={<ReloadOutlined />}
-              loading={loading}
-              onClick={() => void refreshPool()}
+            </Space>
+          </Flex>
+
+          <div className="ws-acct-stats" role="group" aria-label="账号状态概览">
+            <button
+              type="button"
+              className="ws-acct-stat-card"
+              data-active={false}
+              aria-pressed={poolFilter === 'all'}
+              onClick={() => setPoolFilter('all')}
             >
-              刷新列表
-            </Button>
-          </Space>
-        </Flex>
+              <span
+                aria-hidden="true"
+                className="ws-acct-icon-badge"
+                style={{
+                  background: token.colorPrimaryBg,
+                  color: token.colorPrimary,
+                }}
+              >
+                <TeamOutlined />
+              </span>
+              <Flex vertical gap={2} style={{ minWidth: 0 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  共享账号总数
+                </Text>
+                <Flex align="baseline" gap={4}>
+                  <Text strong className="tabular-nums" style={{ fontSize: 22, lineHeight: '26px' }}>
+                    {accounts.length}
+                  </Text>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    个
+                  </Text>
+                </Flex>
+                <Text type="secondary" className="ws-clamp-1 ws-acct-stat-caption" style={{ fontSize: 11.5 }}>
+                  {storageMode === 'memory' ? '仅本次内存会话' : '本机加密保存 · 全功能复用'}
+                </Text>
+              </Flex>
+            </button>
+
+            <button
+              type="button"
+              className="ws-acct-stat-card"
+              data-active={poolFilter === 'active'}
+              aria-pressed={poolFilter === 'active'}
+              onClick={() => toggleFilter('active')}
+            >
+              <span
+                aria-hidden="true"
+                className="ws-acct-icon-badge"
+                style={{
+                  background: token.colorSuccessBg,
+                  color: token.colorSuccess,
+                }}
+              >
+                <CheckCircleOutlined />
+              </span>
+              <Flex vertical gap={2} style={{ minWidth: 0 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  正常可用
+                </Text>
+                <Flex align="baseline" gap={4}>
+                  <Text
+                    strong
+                    className="tabular-nums"
+                    style={{
+                      fontSize: 22,
+                      lineHeight: '26px',
+                      color: activeCount > 0 ? token.colorSuccessText : undefined,
+                    }}
+                  >
+                    {activeCount}
+                  </Text>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    个
+                  </Text>
+                </Flex>
+                <Text type="secondary" className="ws-clamp-1 ws-acct-stat-caption" style={{ fontSize: 11.5 }}>
+                  {accounts.length > 0 && activeCount === accounts.length
+                    ? '全部账号在线，任务正常调度'
+                    : '自动参与每日任务与会话复用'}
+                </Text>
+              </Flex>
+            </button>
+
+            <button
+              type="button"
+              className="ws-acct-stat-card"
+              data-active={poolFilter === 'attention'}
+              aria-pressed={poolFilter === 'attention'}
+              onClick={() => toggleFilter('attention')}
+            >
+              <span
+                aria-hidden="true"
+                className="ws-acct-icon-badge"
+                style={{
+                  background: attentionCount > 0 ? token.colorErrorBg : token.colorFillTertiary,
+                  color: attentionCount > 0 ? token.colorError : token.colorTextTertiary,
+                }}
+              >
+                <ExclamationCircleOutlined />
+              </span>
+              <Flex vertical gap={2} style={{ minWidth: 0 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  需重新验证
+                </Text>
+                <Flex align="baseline" gap={4}>
+                  <Text
+                    strong
+                    className="tabular-nums"
+                    style={{
+                      fontSize: 22,
+                      lineHeight: '26px',
+                      color: attentionCount > 0 ? token.colorErrorText : undefined,
+                    }}
+                  >
+                    {attentionCount}
+                  </Text>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    个
+                  </Text>
+                </Flex>
+                <Text type="secondary" className="ws-clamp-1 ws-acct-stat-caption" style={{ fontSize: 11.5 }}>
+                  {attentionCount > 0 ? '点击账号右侧「重新登录」恢复' : '所有账号会话状态健康'}
+                </Text>
+              </Flex>
+            </button>
+          </div>
+        </>
       )}
 
       {storageWarning && <Alert type="warning" showIcon title={storageWarning} />}
 
-      <Row gutter={[16, 16]} align="top">
-        <Col xs={24} xl={16}>
-          <Card
-            size="small"
-            styles={{ body: { padding: 0 } }}
-            title={
-              <Flex align="center" gap={8}>
-                <span>共享账号池</span>
-                <Tag color="blue" variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
-                  {accounts.length}
+      <div className="ws-acct-main-grid" data-embedded={embedded}>
+        <Card
+          size="small"
+          styles={{
+            header: { padding: '10px 16px' },
+            body: { padding: 0 },
+          }}
+          title={
+            <Flex align="center" gap={8} wrap>
+              <Text strong style={{ fontSize: 14 }}>
+                共享账号池
+              </Text>
+              <Tag color="blue" variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
+                {accounts.length}
+              </Tag>
+              {embedded && attentionCount > 0 && (
+                <Tag color="error" variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
+                  {attentionCount} 个待验证
                 </Tag>
-              </Flex>
-            }
-            extra={
-              embedded ? (
+              )}
+            </Flex>
+          }
+          extra={
+            <Flex align="center" gap={8} wrap>
+              {accounts.length > 4 && (
+                <Input
+                  size="small"
+                  allowClear
+                  prefix={<SearchOutlined style={{ color: token.colorTextTertiary }} />}
+                  placeholder="搜索备注或尾号"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  style={{ width: 164 }}
+                />
+              )}
+              {accounts.length > 0 && (attentionCount > 0 || poolFilter !== 'all') && (
+                <Segmented<PoolFilter>
+                  size="small"
+                  value={poolFilter}
+                  onChange={setPoolFilter}
+                  options={[
+                    { label: `全部 ${accounts.length}`, value: 'all' },
+                    { label: `正常 ${activeCount}`, value: 'active' },
+                    { label: `待验证 ${attentionCount}`, value: 'attention' },
+                  ]}
+                />
+              )}
+              {embedded && (
                 <Button
                   size="small"
                   icon={<ReloadOutlined />}
@@ -762,154 +974,303 @@ export function AccountManagerCore({
                 >
                   刷新
                 </Button>
-              ) : undefined
-            }
-          >
-            {isCompact ? (
-              accounts.length === 0 ? (
-                <div style={{ padding: 20 }}>
-                  <Empty
-                    image={Empty.PRESENTED_IMAGE_SIMPLE}
-                    description="账号池还是空的，请在下方添加第一个账号"
-                  />
-                </div>
-              ) : (
-                <div>
-                  {accounts.map((record) => (
-                    <div
-                      key={record.id}
-                      className="ws-coupon-mobile-item"
-                      style={
-                        record.id === focusedId
-                          ? { background: 'var(--ws-blue-soft)' }
-                          : undefined
-                      }
-                    >
-                      <Flex vertical gap={8}>
-                        <Flex align="center" justify="space-between" gap={8}>
-                          <Flex vertical gap={2} style={{ minWidth: 0 }}>
-                            <Text strong className="tabular-nums">
-                              {record.phone_masked}
-                            </Text>
-                            <Text type="secondary" style={{ fontSize: 11 }} className="tabular-nums">
-                              {formatCreatedAt(record.created_at)}
-                            </Text>
-                          </Flex>
-                          <AccountStatusTag status={record.status} />
-                        </Flex>
-
-                        <Space.Compact size="small" style={{ width: '100%' }}>
-                          <Input
-                            maxLength={40}
-                            placeholder="添加账号备注"
-                            aria-label={`${record.phone_masked}的账号备注`}
-                            disabled={working}
-                            value={nameDrafts[record.id] ?? record.name ?? ''}
-                            onFocus={() => {
-                              editingRemarkRef.current = true;
-                            }}
-                            onBlur={() => {
-                              editingRemarkRef.current = false;
-                            }}
-                            onChange={(event) => {
-                              const value = event.target.value;
-                              setNameDrafts((prev) => ({ ...prev, [record.id]: value }));
-                            }}
-                            onPressEnter={() => handleRename(record)}
-                          />
-                          <Button
-                            icon={<CheckOutlined />}
-                            disabled={working}
-                            aria-label={`保存${record.phone_masked}备注`}
-                            onClick={() => handleRename(record)}
-                          />
-                        </Space.Compact>
-
-                        {record.message && (
-                          <Text type="secondary" style={{ fontSize: 12 }}>
-                            {record.message}
-                          </Text>
-                        )}
-
-                        <Space size={6} wrap>
-                          <Button
-                            size="small"
-                            icon={<KeyOutlined />}
-                            disabled={working}
-                            onClick={() => {
-                              setReloginTarget(record);
-                              setFocusedId(record.id);
-                              setCode('');
-                              setFeedback({
-                                type: 'info',
-                                text: `已切换到重新登录 ${record.name || record.phone_masked}，点击“获取验证码”继续。`,
-                              });
-                            }}
-                          >
-                            重新登录
-                          </Button>
-                          <Button
-                            size="small"
-                            icon={<SyncOutlined />}
-                            disabled={working}
-                            onClick={() => handleCheck(record)}
-                          >
-                            校验
-                          </Button>
-                          <Popconfirm
-                            title="确认退出该账号？"
-                            description="退出将同时清除各功能中的对应会话。"
-                            okText="确认退出"
-                            cancelText="取消"
-                            okButtonProps={{ danger: true }}
-                            onConfirm={() => handleLogout(record)}
-                          >
-                            <Button size="small" danger icon={<DeleteOutlined />} disabled={working}>
-                              退出
-                            </Button>
-                          </Popconfirm>
-                        </Space>
-                      </Flex>
-                    </div>
-                  ))}
-                </div>
-              )
-            ) : (
-              <Table
-                rowKey="id"
-                size="small"
-                tableLayout="fixed"
-                loading={loading}
-                dataSource={accounts}
-                columns={columns}
-                pagination={false}
-                scroll={{ x: 700 }}
-                locale={{
-                  emptyText: (
-                    <Empty
-                      image={Empty.PRESENTED_IMAGE_SIMPLE}
-                      description="账号池还是空的，请在右侧添加第一个账号"
-                    />
-                  ),
-                }}
-                onRow={(record) => ({
-                  style:
-                    record.id === focusedId
-                      ? { background: 'var(--ws-blue-soft)' }
-                      : undefined,
-                })}
+              )}
+            </Flex>
+          }
+        >
+          {loading && accounts.length === 0 ? (
+            <Flex justify="center" style={{ padding: '44px 20px' }}>
+              <Spin description="正在读取共享账号…" />
+            </Flex>
+          ) : accounts.length === 0 ? (
+            <div style={{ padding: '40px 20px' }}>
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description={
+                  <Flex vertical gap={4} align="center">
+                    <Text>账号池还是空的</Text>
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      {isCompact
+                        ? '请在下方添加第一个中国移动账号'
+                        : '请在右侧添加第一个中国移动账号，登录后所有功能自动复用'}
+                    </Text>
+                  </Flex>
+                }
               />
-            )}
-          </Card>
-        </Col>
+            </div>
+          ) : filteredAccounts.length === 0 ? (
+            <div style={{ padding: '32px 20px' }}>
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description="当前筛选条件下没有匹配的账号"
+              >
+                <Button
+                  size="small"
+                  onClick={() => {
+                    setPoolFilter('all');
+                    setSearchQuery('');
+                  }}
+                >
+                  显示全部账号
+                </Button>
+              </Empty>
+            </div>
+          ) : (
+            <div className="ws-acct-list">
+              {filteredAccounts.map((record) => {
+                const tone = getAccountTone(record.status);
+                const isSelectedForRelogin = reloginTarget?.id === record.id;
+                const isFocused = focusedId === record.id;
+                const isEditing = editingId === record.id;
+                const tail = getPhoneTail(record.phone_masked);
+                const hasCheckedAt = Boolean(record.checked_at && Number(record.checked_at) > 0);
+                const showPrimaryRelogin = tone.isError && !isSelectedForRelogin;
 
-        <Col xs={24} xl={8}>
+                const actionButtons = (
+                  <Space size={6} wrap={isCompact}>
+                    <Button
+                      size="small"
+                      color={isSelectedForRelogin || showPrimaryRelogin ? 'primary' : 'default'}
+                      variant={
+                        isSelectedForRelogin
+                          ? 'solid'
+                          : showPrimaryRelogin
+                            ? 'filled'
+                            : 'outlined'
+                      }
+                      icon={<KeyOutlined />}
+                      disabled={working}
+                      onClick={() => selectRelogin(record)}
+                    >
+                      重新登录
+                    </Button>
+                    <Button
+                      size="small"
+                      icon={<SyncOutlined spin={checkingId === record.id} />}
+                      disabled={working}
+                      onClick={() => handleCheck(record)}
+                    >
+                      校验
+                    </Button>
+                    <Popconfirm
+                      title="确认退出该账号？"
+                      description="退出将同时清除各功能中的对应会话。"
+                      okText="确认退出"
+                      cancelText="取消"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => handleLogout(record)}
+                    >
+                      <Button size="small" type="text" danger icon={<DeleteOutlined />} disabled={working}>
+                        退出
+                      </Button>
+                    </Popconfirm>
+                  </Space>
+                );
+
+                return (
+                  <div
+                    key={record.id}
+                    className="ws-acct-item"
+                    data-selected={isSelectedForRelogin}
+                    data-focused={isFocused}
+                    style={
+                      {
+                        '--acct-accent': isSelectedForRelogin ? token.colorPrimary : tone.accent,
+                      } as CSSProperties
+                    }
+                  >
+                    <Flex align="center" justify="space-between" gap={14}>
+                      <Flex align="flex-start" gap={12} style={{ minWidth: 0, flex: 1 }}>
+                        <div className="ws-acct-avatar-wrap">
+                          <span
+                            aria-hidden="true"
+                            className="ws-acct-avatar tabular-nums"
+                            style={{
+                              background: tone.avatarBg,
+                              color: tone.avatarColor,
+                              border: `1px solid ${tone.avatarBorder}`,
+                            }}
+                          >
+                            {tail || <MobileOutlined />}
+                          </span>
+                          <span
+                            aria-hidden="true"
+                            className="ws-acct-status-dot"
+                            style={{ background: tone.accent }}
+                          />
+                        </div>
+
+                        <Flex vertical gap={4} style={{ minWidth: 0, flex: 1 }}>
+                          {isEditing ? (
+                            <Flex align="center" gap={6} wrap>
+                              <Input
+                                size="small"
+                                autoFocus
+                                maxLength={40}
+                                placeholder="输入账号备注，回车保存"
+                                aria-label={`${record.phone_masked}的账号备注`}
+                                disabled={working}
+                                value={nameDrafts[record.id] ?? record.name ?? ''}
+                                style={{ maxWidth: 220 }}
+                                onChange={(event) => {
+                                  const value = event.target.value;
+                                  setNameDrafts((prev) => ({ ...prev, [record.id]: value }));
+                                }}
+                                onPressEnter={() => handleRename(record)}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Escape') {
+                                    cancelEditRemark(record);
+                                  }
+                                }}
+                              />
+                              <Button
+                                size="small"
+                                type="primary"
+                                icon={<CheckOutlined />}
+                                disabled={working}
+                                aria-label={`保存${record.phone_masked}备注`}
+                                onClick={() => handleRename(record)}
+                              />
+                              <Button
+                                size="small"
+                                icon={<CloseOutlined />}
+                                disabled={working}
+                                aria-label="取消编辑备注"
+                                onClick={() => cancelEditRemark(record)}
+                              />
+                            </Flex>
+                          ) : (
+                            <Flex align="center" gap={8} wrap>
+                              {record.name ? (
+                                <>
+                                  <Text strong className="tabular-nums" style={{ fontSize: 15, lineHeight: '22px' }}>
+                                    {record.name}
+                                  </Text>
+                                  <span className="ws-acct-phone-chip tabular-nums">
+                                    {record.phone_masked}
+                                  </span>
+                                </>
+                              ) : (
+                                <Text strong className="tabular-nums" style={{ fontSize: 15, lineHeight: '22px' }}>
+                                  {record.phone_masked}
+                                </Text>
+                              )}
+                              <Tooltip title={record.name ? '修改备注' : '添加备注'}>
+                                <Button
+                                  size="small"
+                                  type="text"
+                                  className="ws-acct-edit-trigger"
+                                  icon={<EditOutlined />}
+                                  disabled={working}
+                                  aria-label={`编辑${record.phone_masked}备注`}
+                                  onClick={() => startEditRemark(record)}
+                                  style={{ color: token.colorTextTertiary }}
+                                >
+                                  {record.name ? undefined : '备注'}
+                                </Button>
+                              </Tooltip>
+                              <AccountStatusTag status={record.status} />
+                            </Flex>
+                          )}
+
+                          {record.message && (
+                            <Tooltip title={record.message}>
+                              <Flex align="center" gap={6} style={{ minWidth: 0 }}>
+                                {tone.isError ? (
+                                  <ExclamationCircleOutlined
+                                    style={{ color: token.colorError, fontSize: 12, flexShrink: 0 }}
+                                  />
+                                ) : record.status === 'active' ? (
+                                  <InfoCircleOutlined
+                                    style={{ color: token.colorTextTertiary, fontSize: 12, flexShrink: 0 }}
+                                  />
+                                ) : (
+                                  <InfoCircleOutlined
+                                    style={{ color: token.colorWarning, fontSize: 12, flexShrink: 0 }}
+                                  />
+                                )}
+                                <Text
+                                  className="ws-clamp-1"
+                                  style={{
+                                    fontSize: 12.5,
+                                    color: tone.isError
+                                      ? token.colorErrorText
+                                      : token.colorTextSecondary,
+                                  }}
+                                >
+                                  {record.message}
+                                </Text>
+                              </Flex>
+                            </Tooltip>
+                          )}
+
+                          <Flex align="center" gap={12} wrap style={{ fontSize: 11.5, color: token.colorTextTertiary }}>
+                            <span className="tabular-nums ws-nowrap">
+                              <ClockCircleOutlined style={{ marginInlineEnd: 4 }} />
+                              加入于 {formatCreatedAt(record.created_at)}
+                            </span>
+                            {hasCheckedAt && (
+                              <span className="tabular-nums ws-nowrap">
+                                最近校验 {formatCreatedAt(record.checked_at)}
+                              </span>
+                            )}
+                          </Flex>
+                        </Flex>
+                      </Flex>
+
+                      {!isCompact && (
+                        <div style={{ flexShrink: 0 }}>{actionButtons}</div>
+                      )}
+                    </Flex>
+
+                    {isCompact && <div className="ws-acct-item-footer">{actionButtons}</div>}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+
+        <div ref={loginCardRef} className={embedded ? undefined : 'ws-acct-login-sticky'}>
           <Card
             size="small"
-            title={
+            style={
               reloginTarget
-                ? `重新登录 · ${reloginTarget.name || reloginTarget.phone_masked}`
-                : '添加登录账号'
+                ? { borderColor: token.colorPrimaryBorder }
+                : undefined
+            }
+            styles={{
+              header: { padding: '12px 16px' },
+              body: { padding: 16 },
+            }}
+            title={
+              <Flex align="center" gap={10}>
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: 30,
+                    height: 30,
+                    borderRadius: 8,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontSize: 15,
+                    background: reloginTarget ? token.colorWarningBg : token.colorPrimaryBg,
+                    color: reloginTarget ? token.colorWarning : token.colorPrimary,
+                    flexShrink: 0,
+                  }}
+                >
+                  {reloginTarget ? <KeyOutlined /> : <UserAddOutlined />}
+                </span>
+                <Flex vertical style={{ minWidth: 0 }}>
+                  <Text strong style={{ fontSize: 14, lineHeight: '20px' }}>
+                    {reloginTarget ? '重新登录账号' : '添加登录账号'}
+                  </Text>
+                  <Text type="secondary" style={{ fontSize: 11.5, fontWeight: 400, lineHeight: '16px' }}>
+                    {reloginTarget ? '短信验证后自动更新全部关联会话' : '已有有效登录将自动复用'}
+                  </Text>
+                </Flex>
+              </Flex>
             }
             extra={
               reloginTarget ? (
@@ -919,18 +1280,52 @@ export function AccountManagerCore({
               ) : undefined
             }
           >
-            <Flex vertical gap={12}>
-              <Text type="secondary" style={{ fontSize: 13 }}>
-                {reloginTarget
-                  ? `验证码将发送至 ${reloginTarget.phone_masked}，只需获取并填写验证码。`
-                  : '已有有效登录会直接复用，不再重复发送验证码。'}
-              </Text>
+            <Flex vertical gap={14}>
+              {reloginTarget && (
+                <div className="ws-acct-relogin-banner">
+                  <Flex align="center" gap={10} style={{ minWidth: 0 }}>
+                    <span
+                      aria-hidden="true"
+                      className="ws-acct-avatar tabular-nums"
+                      style={{
+                        width: 34,
+                        height: 34,
+                        fontSize: 12,
+                        background: token.colorPrimaryBg,
+                        color: token.colorPrimary,
+                        border: `1px solid ${token.colorPrimaryBorder}`,
+                      }}
+                    >
+                      {getPhoneTail(reloginTarget.phone_masked) || <MobileOutlined />}
+                    </span>
+                    <Flex vertical style={{ minWidth: 0 }}>
+                      <Text strong className="ws-clamp-1 tabular-nums" style={{ fontSize: 13 }}>
+                        {reloginTarget.name || reloginTarget.phone_masked}
+                      </Text>
+                      <Text type="secondary" className="tabular-nums" style={{ fontSize: 11.5 }}>
+                        验证码将发送至 {reloginTarget.phone_masked}
+                      </Text>
+                    </Flex>
+                  </Flex>
+                  <AccountStatusTag status={reloginTarget.status} />
+                </div>
+              )}
 
               {!reloginTarget && (
                 <>
                   <div>
-                    <Text style={{ display: 'block', marginBottom: 4 }}>账号备注（可选）</Text>
+                    <Flex align="center" justify="space-between" style={{ marginBottom: 6 }}>
+                      <Text strong style={{ fontSize: 13 }}>
+                        账号备注
+                      </Text>
+                      <Text type="secondary" style={{ fontSize: 11.5 }}>
+                        可选
+                      </Text>
+                    </Flex>
                     <Input
+                      size="large"
+                      allowClear
+                      prefix={<TagOutlined style={{ color: token.colorTextTertiary }} />}
                       maxLength={40}
                       placeholder="例如：常用号码"
                       disabled={working}
@@ -939,8 +1334,19 @@ export function AccountManagerCore({
                     />
                   </div>
                   <div>
-                    <Text style={{ display: 'block', marginBottom: 4 }}>手机号</Text>
+                    <Text strong style={{ display: 'block', fontSize: 13, marginBottom: 6 }}>
+                      手机号
+                    </Text>
                     <Input
+                      size="large"
+                      allowClear
+                      className="tabular-nums"
+                      prefix={<MobileOutlined style={{ color: token.colorTextTertiary }} />}
+                      suffix={
+                        phoneReady ? (
+                          <CheckCircleFilled style={{ color: token.colorSuccess }} />
+                        ) : undefined
+                      }
                       type="tel"
                       inputMode="numeric"
                       autoComplete="tel-national"
@@ -958,9 +1364,14 @@ export function AccountManagerCore({
               )}
 
               <div>
-                <Text style={{ display: 'block', marginBottom: 4 }}>短信验证码</Text>
-                <Space.Compact style={{ width: '100%' }}>
+                <Text strong style={{ display: 'block', fontSize: 13, marginBottom: 6 }}>
+                  短信验证码
+                </Text>
+                <Flex gap={8}>
                   <Input
+                    size="large"
+                    className="tabular-nums"
+                    prefix={<SafetyOutlined style={{ color: token.colorTextTertiary }} />}
                     inputMode="numeric"
                     autoComplete="one-time-code"
                     maxLength={6}
@@ -971,11 +1382,16 @@ export function AccountManagerCore({
                       || Boolean(currentAttempt?.loginComplete)
                     }
                     value={code}
+                    style={{ flex: 1, minWidth: 0 }}
                     onChange={(event) => setCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
                     onPressEnter={() => void submitWithOptionalCaptcha()}
                   />
                   <Button
+                    size="large"
+                    color={canSendHighlight ? 'primary' : 'default'}
+                    variant={canSendHighlight ? 'filled' : 'outlined'}
                     disabled={working || waitSeconds > 0}
+                    style={{ flexShrink: 0, paddingInline: 14 }}
                     onClick={() => void handleSendSms()}
                   >
                     {waitSeconds > 0
@@ -984,7 +1400,7 @@ export function AccountManagerCore({
                         ? '重新发送验证码'
                         : '获取验证码'}
                   </Button>
-                </Space.Compact>
+                </Flex>
               </div>
 
               {sliderBlocked && !showCaptchaFrame && (
@@ -1011,7 +1427,9 @@ export function AccountManagerCore({
 
               <Button
                 type="primary"
+                size="large"
                 block
+                icon={<LoginOutlined />}
                 loading={working}
                 disabled={working || attemptExpired || (sliderBlocked && !canContinueCaptcha)}
                 onClick={() => void submitWithOptionalCaptcha()}
@@ -1023,17 +1441,23 @@ export function AccountManagerCore({
                 <Alert
                   type={feedback.type}
                   showIcon
+                  closable={{ onClose: () => setFeedback(null) }}
                   title={feedback.text}
                 />
               )}
 
-              <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>
-                同一手机号只登录一次；凭据加密保存在本机，验证码不保存，重启后自动恢复会话。
-              </Paragraph>
+              <div className="ws-acct-security-note">
+                <SafetyCertificateOutlined
+                  style={{ color: token.colorSuccess, fontSize: 15, marginTop: 2, flexShrink: 0 }}
+                />
+                <Text type="secondary" style={{ fontSize: 12, lineHeight: '18px' }}>
+                  同一手机号只登录一次；凭据加密保存在本机，验证码不保存，重启后自动恢复会话。
+                </Text>
+              </div>
             </Flex>
           </Card>
-        </Col>
-      </Row>
+        </div>
+      </div>
     </Flex>
   );
 }

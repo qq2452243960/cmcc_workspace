@@ -10,6 +10,7 @@ import './styles/tokens.css';
 export interface WorkspaceThemeContextValue {
   preference: ThemePreference;
   resolvedTheme: ResolvedTheme;
+  systemTheme: ResolvedTheme;
   setPreference: (next: ThemePreference) => void;
 }
 

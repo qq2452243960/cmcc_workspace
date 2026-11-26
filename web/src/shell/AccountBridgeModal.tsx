@@ -1,4 +1,5 @@
-import { Modal } from 'antd';
+import { TeamOutlined } from '@ant-design/icons';
+import { Flex, Modal, Typography, theme as antdTheme } from 'antd';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AccountPublic } from '../api/types';
 import { AccountManagerCore } from '../components/AccountManagerCore';
@@ -26,6 +27,7 @@ export function getAccountBridgeController(): AccountBridgeController | null {
 }
 
 export function AccountBridgeModal() {
+  const { token } = antdTheme.useToken();
   const [open, setOpen] = useState(false);
   const [reloginRequest, setReloginRequest] = useState<{ id: string; seq: number } | null>(null);
   const [focusRequest, setFocusRequest] = useState<{
@@ -134,13 +136,39 @@ export function AccountBridgeModal() {
   return (
     <Modal
       open={open}
-      title="共享账号管理"
+      title={
+        <Flex align="center" gap={10}>
+          <span
+            aria-hidden="true"
+            style={{
+              width: 28,
+              height: 28,
+              borderRadius: 7,
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              background: token.colorPrimaryBg,
+              color: token.colorPrimary,
+              fontSize: 14,
+              flexShrink: 0,
+            }}
+          >
+            <TeamOutlined />
+          </span>
+          <Flex vertical style={{ minWidth: 0 }}>
+            <span style={{ lineHeight: '20px' }}>共享账号管理</span>
+            <Typography.Text type="secondary" style={{ fontSize: 11.5, fontWeight: 400, lineHeight: '16px' }}>
+              登录、校验或退出后将自动同步到各业务页面
+            </Typography.Text>
+          </Flex>
+        </Flex>
+      }
       width="min(1160px, calc(100vw - 24px))"
       footer={null}
       onCancel={handleClose}
       mask={{ closable: true }}
       focusable={{ trap: true, focusTriggerAfterClose: true }}
-      styles={{ body: { paddingTop: 8 } }}
+      styles={{ body: { paddingTop: 12 } }}
     >
       <AccountManagerCore
         embedded

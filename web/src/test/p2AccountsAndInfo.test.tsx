@@ -135,6 +135,85 @@ describe('P2: AccountManagerCore and InformationPage', () => {
     expect(onLoginSuccess).toHaveBeenCalledWith(expect.objectContaining({ id: 'acc-2' }));
   });
 
+  it('AccountManagerCore supports status filtering, inline remark edit, and relogin mode banner', async () => {
+    const renameCalls: Array<Record<string, unknown>> = [];
+    let currentName = '主力号';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url === '/api/logins') {
+        return jsonResponse({
+          accounts: [
+            {
+              id: 'acc-1',
+              name: currentName,
+              phone_masked: '138****0001',
+              logged_in: true,
+              status: 'active',
+              message: '已读取本机登录态，后台自动维护',
+              created_at: 1700000000,
+            },
+            {
+              id: 'acc-2',
+              name: '副卡号',
+              phone_masked: '157****6030',
+              logged_in: false,
+              status: 'login_required',
+              message: '官方要求重新验证账号 (400007)。',
+              created_at: 1700100000,
+            },
+          ],
+          active_id: 'acc-1',
+          storage: 'sqlite',
+          warning: '',
+        });
+      }
+      if (url === '/api/logins/rename') {
+        renameCalls.push(body);
+        currentName = String(body.name ?? '');
+        return jsonResponse({ message: '账号备注已保存。' });
+      }
+      return jsonResponse({});
+    });
+
+    render(
+      <WorkspaceProviders nonce="p2-test-nonce" motion={false}>
+        <AccountManagerCore />
+      </WorkspaceProviders>,
+    );
+
+    expect(await screen.findByText('主力号')).toBeInTheDocument();
+    expect(screen.getByText('副卡号')).toBeInTheDocument();
+
+    // Filter to accounts needing re-verification via overview stat card
+    fireEvent.click(screen.getByRole('button', { name: /需重新验证/ }));
+    expect(screen.queryByText('主力号')).not.toBeInTheDocument();
+    expect(screen.getByText('副卡号')).toBeInTheDocument();
+
+    // Reset filter to all
+    fireEvent.click(screen.getByRole('button', { name: /共享账号总数/ }));
+    expect(screen.getByText('主力号')).toBeInTheDocument();
+
+    // Edit remark inline and save
+    fireEvent.click(screen.getByRole('button', { name: '编辑138****0001备注' }));
+    const remarkInput = screen.getByLabelText('138****0001的账号备注');
+    fireEvent.change(remarkInput, { target: { value: '家庭主号' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存138****0001备注' }));
+    await waitFor(() => expect(renameCalls).toHaveLength(1));
+    expect(renameCalls[0]).toEqual({ id: 'acc-1', name: '家庭主号' });
+    expect(await screen.findByText('家庭主号')).toBeInTheDocument();
+
+    // Switch into relogin mode for the second account (acc-2) and verify banner + cancel
+    const reloginButtons = screen
+      .getAllByRole('button')
+      .filter((btn) => btn.textContent?.trim() === '重新登录');
+    expect(reloginButtons).toHaveLength(2);
+    fireEvent.click(reloginButtons[1]!);
+    expect(await screen.findByText('验证码将发送至 157****6030')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '取消重新登录' }));
+    expect(screen.queryByText('验证码将发送至 157****6030')).not.toBeInTheDocument();
+  });
+
   it('InformationPage renders usage/bills/services and F-05 effective_options selector in cancel modal', async () => {
     const cancelRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
 

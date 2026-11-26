@@ -115,13 +115,13 @@ export function NetworkEndpoints() {
     const display = url.replace(/^https?:\/\//, '').replace(/\/$/, '');
     const copied = copiedUrl === url;
     return (
-      <Flex key={url} align="center" justify="space-between" gap={6} style={{ minHeight: 22 }}>
+      <Flex key={url} align="center" justify="space-between" gap={6} style={{ minHeight: 24 }}>
         <Flex align="center" gap={6} style={{ minWidth: 0, flex: 1 }}>
           <Text
             style={{
               fontSize: 11,
-              color: '#91a3bb',
-              lineHeight: '16px',
+              color: 'var(--ws-sider-muted)',
+              lineHeight: 1.45,
               flexShrink: 0,
               width: 28,
             }}
@@ -134,26 +134,28 @@ export function NetworkEndpoints() {
               target="_blank"
               rel="noopener noreferrer"
               className="ws-clamp-1 tabular-nums"
-              style={{ fontSize: 11, color: '#9cb8d9', lineHeight: '16px', minWidth: 0, flex: 1 }}
+              style={{ fontSize: 11.5, color: '#adc8e8', lineHeight: 1.45, minWidth: 0, flex: 1 }}
             >
               {display}
             </Link>
           </Tooltip>
         </Flex>
-        <Button
-          size="small"
-          type="text"
-          aria-label={`复制 ${label} 访问地址`}
-          icon={copied ? <CheckOutlined /> : <CopyOutlined />}
-          onClick={() => void handleCopy(url)}
-          style={{
-            color: copied ? '#52c49a' : '#b4c2d4',
-            flexShrink: 0,
-            width: 22,
-            height: 22,
-            padding: 0,
-          }}
-        />
+        <Tooltip title={copied ? '已复制' : `复制 ${label} 地址`}>
+          <Button
+            size="small"
+            type="text"
+            aria-label={`复制 ${label} 访问地址`}
+            icon={copied ? <CheckOutlined /> : <CopyOutlined />}
+            onClick={() => void handleCopy(url)}
+            style={{
+              color: copied ? '#47c998' : '#b4c4d8',
+              flexShrink: 0,
+              minWidth: 24,
+              minHeight: 24,
+              padding: 0,
+            }}
+          />
+        </Tooltip>
       </Flex>
     );
   };

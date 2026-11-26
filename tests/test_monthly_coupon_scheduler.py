@@ -306,14 +306,17 @@ class MonthlySchedulerTests(unittest.TestCase):
         parent=self
         class Ineligible:
             def __init__(self,provider,*,entry_url):parent.client_entries.append(entry_url)
+            def inspect(self):raise MonthlyCouponAuthError('当前账号非贵州移动号码，此活动仅支持贵州移动账号','NOT_ELIGIBLE',409)
             def execute(self,**kwargs):raise MonthlyCouponAuthError('不符合资格','NOT_ELIGIBLE',409)
         self.now=self.now.replace(hour=9);self.scheduler.client_factory=Ineligible
         self.scheduler.tick();self.queue.drain()
         for _ in range(5):
             self.now+=timedelta(minutes=5);self.pool[0]['credential_revision']=8
-            self.scheduler.tick();self.scheduler.status();self.queue.drain()
+            self.scheduler.tick();status=self.scheduler.status();self.queue.drain()
         self.assertEqual(len(self.client_entries),1)
         self.assertEqual(self.scheduler.data['accounts']['a']['attempt_count'],1)
+        self.assertEqual(status['accounts'][0]['direct_state'],'not_eligible')
+        self.assertIs(status['accounts'][0]['eligible'],False)
 
     def test_invalid_retry_settings_are_rejected_before_saving(self):
         for field,value in [('retry_interval_minutes',0),('retry_interval_minutes',1.5),

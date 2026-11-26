@@ -18,6 +18,7 @@ ORIGIN = 'https://wap.gz.10086.cn'
 PLATFORM = ORIGIN + '/activityWeb'
 APP_TOKEN_PATH = '/leadeon-abilityopen-biz/BN/obtainToken/getBigNetToken'
 DEFAULT_ENTRY_URL = PLATFORM + '/static/activity/grc/index.html'
+GUIZHOU_PROVINCE_CODES = {'851', '0851'}
 
 
 class MonthlyCouponAuthError(Exception):
@@ -116,6 +117,9 @@ def guizhou_session(credentials_provider,entry_url,*,session_factory=None,creden
             or not re.search(r'(?i)(?:^|;)\s*JSESSIONID=', snapshot['cookie'])
             or not re.fullmatch(r'1[3-9]\d{9}', str(snapshot.get('phone', '')))):
         raise MonthlyCouponAuthError('共享 APP 登录不可用，请在账号管理重新登录', 'APP_LOGIN_REQUIRED', 401)
+    province = str((snapshot.get('profile') or {}).get('provinceCode') or '').strip()
+    if province and province not in GUIZHOU_PROVINCE_CODES:
+        raise MonthlyCouponAuthError('当前账号非贵州移动号码，此活动仅支持贵州移动账号', 'NOT_ELIGIBLE', 409)
 
     client = session_factory() if session_factory else requests.Session(impersonate='chrome')
     client.headers.update({'User-Agent':APP_UA,'Origin':ORIGIN,'Referer':entry_url,

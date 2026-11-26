@@ -10,13 +10,14 @@ from urllib.request import Request as CookieRequest
 
 from workspace.accounts.login import AppLoginError, AppLoginSession
 from workspace.http_transport import requests, RequestException
-from features.monthly_coupon.auth import APP_TOKEN_PATH
+from features.monthly_coupon.auth import APP_TOKEN_PATH, GUIZHOU_PROVINCE_CODES
 from .gateway import page_signature
 from recharge.cmcc import APP_UA
 
 ORIGIN = 'https://wap.gz.10086.cn'
 SCOPE = ORIGIN+'/waps'
 ENTRY = SCOPE+'/static/activity/apRightPlatform/order_list.html?type=10'
+NON_GUIZHOU_MESSAGE = '当前账号非贵州移动号码，权益领取（含新青年瑞幸、AI 豆）仅支持贵州移动账号；其他省份请使用「会员领取」或「我的卡券」。'
 
 
 class MobileRightsError(Exception):
@@ -71,6 +72,9 @@ def response_json(response):
 def wap_session(snapshot, cache, *, app_factory=AppLoginSession.from_credentials, session_factory=None,
                 recover=None, accept_credentials=None):
     """Bootstrap one WAP realm; valid cached WAP sessions ignore APP revisions."""
+    province = str((snapshot.get('profile') or {}).get('provinceCode') or '').strip()
+    if province and province not in GUIZHOU_PROVINCE_CODES:
+        raise MobileRightsError(NON_GUIZHOU_MESSAGE, 'NOT_ELIGIBLE', 409)
     client = session_factory() if session_factory else requests.Session(impersonate='chrome')
     client.headers.update({'User-Agent':APP_UA,'Referer':ENTRY,'Origin':ORIGIN,
                           'Accept':'application/json, text/javascript, */*; q=0.01',
@@ -114,9 +118,12 @@ def wap_session(snapshot, cache, *, app_factory=AppLoginSession.from_credentials
         except RequestException as error:
             raise MobileRightsError('连接移动权益免登服务失败，请稍后重试。','WAP_NETWORK') from error
         if str(value.get('X_RESULTCODE')) != '0':
+            info_text = str(value.get('X_RESULTINFO') or value.get('msg') or '')
+            if any(hint in info_text for hint in ('无法获得对应', '贵州移动', '非贵州')):
+                raise MobileRightsError(NON_GUIZHOU_MESSAGE, 'NOT_ELIGIBLE', 409)
             code=str(value.get('X_RESULTCODE','unknown'))
             safe=code if re.fullmatch(r'[A-Za-z0-9_-]{1,32}',code) else 'unknown'
-            raise MobileRightsError('APP 凭证未能转换为移动权益会话（'+safe+'），请稍后重新连接。','WAP_SSO_FAILED',401,authentication=True)
+            raise MobileRightsError('APP 凭证未能转换为移动权益会话（'+safe+'），请稍后重新连接。','WAP_SSO_FAILED',502)
         nonce=f'{random.random():.16f}'
         info = response_json(client.get(SCOPE+'/componant/initQueryLoginInfo',params={
             'pageName':'order_list.html','channel':'E004','ORDER_URL':ENTRY.split('?',1)[0],

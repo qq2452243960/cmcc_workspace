@@ -289,13 +289,16 @@ class MonthlyCouponScheduler:
                 record.update(query_error=str(error), message=str(error))
                 code = getattr(error, 'code', '')
                 record['error_code'] = code
-                record['query_state'] = 'login_required' if getattr(error, 'status', None) == 401 else 'failed'
+                record['query_state'] = ('login_required' if getattr(error, 'status', None) == 401
+                                         else 'not_eligible' if code == 'NOT_ELIGIBLE' else 'failed')
                 if code == 'NOT_ELIGIBLE':
                     record['observation']['eligible'] = False
                 if code in ('NOT_ELIGIBLE', 'ACTIVITY_CLOSED'):
                     hour, minute = map(int, record['clock'].split(':'))
                     record['retry_at'] = (self.now()+timedelta(days=1)).replace(
                         hour=hour, minute=minute, second=0, microsecond=0).isoformat()
+                    if record.get('auto_enabled'):
+                        record['next_run_at'] = record['retry_at']
                 action, period = getattr(error, 'rejected_action', None), getattr(error, 'rejected_period', None)
                 if action and period and not getattr(error, 'uncertain', False):
                     changed['actions'].pop(f'{login_id}:{action}:{period}', None)

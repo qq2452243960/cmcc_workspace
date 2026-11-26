@@ -135,6 +135,27 @@ class WapAuthenticationTests(unittest.TestCase):
         self.cache.sync(first);self.assertEqual(self.cache.load(SCOPE,SNAPSHOT)['expires_at'],1500)
         cookie.expires=2000;first.cookies.jar.set_cookie(cookie)
         self.cache.sync(first);self.assertEqual(self.cache.load(SCOPE,SNAPSHOT)['expires_at'],2000)
+    def test_non_guizhou_profile_is_rejected_clearly_without_requesting_app_token_or_sso(self):
+        session_factory=Mock()
+        for code in ('200','100'):
+            with self.assertRaises(MobileRightsError) as raised:
+                wap_session({**SNAPSHOT,'profile':{'provinceCode':code}},self.cache,app_factory=self.factory,session_factory=session_factory)
+            self.assertEqual(raised.exception.code,'NOT_ELIGIBLE')
+            self.assertEqual(raised.exception.status,409)
+            self.assertFalse(raised.exception.authentication)
+            self.assertIn('非贵州移动号码',str(raised.exception))
+        self.factory.assert_not_called();session_factory.assert_not_called()
+        guizhou=self.session()
+        self.connect({**SNAPSHOT,'profile':{'provinceCode':'851'}},guizhou)
+        self.factory.assert_called_once()
+    def test_wap_sso_rejection_does_not_trigger_authentication_retry_and_detects_guizhou_hint(self):
+        ss=self.session();ss.post=Mock(return_value=Response({'X_RESULTCODE':'1','X_RESULTINFO':'系统异常，请稍后重试！'}))
+        with self.assertRaises(MobileRightsError) as raised:self.connect(session=ss)
+        self.assertEqual(raised.exception.code,'WAP_SSO_FAILED');self.assertEqual(raised.exception.status,502)
+        self.assertFalse(raised.exception.authentication);self.flow.call.assert_called_once();ss.post.assert_called_once()
+        ss2=self.session();ss2.post=Mock(return_value=Response({'X_RESULTCODE':'1','X_RESULTINFO':'无法获得对应的地市'}))
+        with self.assertRaises(MobileRightsError) as province_err:self.connect({**SNAPSHOT,'id':'b'},session=ss2)
+        self.assertEqual(province_err.exception.code,'NOT_ELIGIBLE');self.assertIn('非贵州移动号码',str(province_err.exception))
 
 
 class RightsProtocolTests(unittest.TestCase):
@@ -296,9 +317,12 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(raised.exception.code,'RIGHTS_QUERY_INCOMPLETE')
         self.assertEqual(self.manager.data['tracked']['a'],[name])
     def test_routes_list_accounts_without_connecting_and_reject_unowned_actions(self):
+        self.snapshots['b']['profile']={'provinceCode':'200'}
         app=Flask(__name__);register_mobile_rights(app,self.accounts,self.credentials);manager=app.extensions['mobile_rights']
         client=app.test_client();manager.connector=self.connector
-        self.assertEqual(client.get('/api/mobile-rights/accounts').status_code,200);self.connector.assert_not_called()
+        listed=client.get('/api/mobile-rights/accounts')
+        self.assertEqual(listed.status_code,200);self.connector.assert_not_called()
+        self.assertNotIn('eligible',listed.json['accounts'][0]);self.assertIs(listed.json['accounts'][1]['eligible'],False)
         self.assertEqual(client.post('/api/mobile-rights/claim',json={'login_id':'missing','id':'arbitrary'}).status_code,404)
         manager.claim=Mock(return_value={'status':'success'})
         result=client.post('/api/mobile-rights/claim',json={'login_id':'a','id':'server-owned','order_id':'inject','phone':'13900000000'})

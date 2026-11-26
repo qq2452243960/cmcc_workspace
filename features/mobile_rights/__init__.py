@@ -11,6 +11,7 @@ from flask import jsonify, render_template, request
 from workspace.accounts.credentials import CredentialCache
 from workspace.http_transport import RequestException
 from workspace.accounts.storage import LoginStorageError
+from features.monthly_coupon.auth import GUIZHOU_PROVINCE_CODES
 from .auth import SCOPE, MobileRightsError, wap_session
 from .client import RightsClient
 from .points import PointClaim, PointClaimError
@@ -239,7 +240,14 @@ def register_mobile_rights(app,accounts,credentials,*,storage=None,cache=None,re
     def mobile_rights_page():return render_template('mobile_rights.html')
 
     @app.get('/api/mobile-rights/accounts')
-    def mobile_rights_accounts():return jsonify(accounts=accounts())
+    def mobile_rights_accounts():
+        rows=deepcopy(accounts())
+        for row in rows:
+            snapshot=credentials(row['id'])
+            province=str(((snapshot or {}).get('profile') or {}).get('provinceCode') or '').strip()
+            if province and province not in GUIZHOU_PROVINCE_CODES:
+                row['eligible']=False
+        return jsonify(accounts=rows)
 
     @app.post('/api/mobile-rights/<operation>')
     def mobile_rights_action(operation):

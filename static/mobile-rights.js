@@ -43,7 +43,8 @@
     $('rights-accounts').replaceChildren(...accounts.map(account=>{
       const button=node('button','rights-account'+(account.id===loginId?' selected':''));button.type='button';
       button.setAttribute('aria-pressed',String(account.id===loginId));button.dataset.loginId=account.id;
-      const label=node('span');label.append(node('strong','',account.name||account.phone_masked),node('small','rights-account-state'+(account.status==='login_required'?' attention':''),account.status==='login_required'?'APP需验证':'共享账号'));
+      const stateText=account.status==='login_required'?'APP需验证':account.eligible===false?'非贵州移动':'共享账号';
+      const label=node('span');label.append(node('strong','',account.name||account.phone_masked),node('small','rights-account-state'+((account.status==='login_required'||account.eligible===false)?' attention':''),stateText));
       button.append(label,node('small','',account.phone_masked));button.addEventListener('click',()=>selectAccount(account.id));return button;
     }));
     const selected=accounts.find(account=>account.id===loginId);
@@ -105,7 +106,7 @@
     try{
       const result=await api('accounts');accounts=result.accounts;
       $('rights-account-error').hidden=true;
-      const selected=accounts.some(account=>account.id===loginId)?loginId:accounts.find(account=>account.status==='active')?.id||accounts[0]?.id||'';
+      const selected=accounts.some(account=>account.id===loginId)?loginId:accounts.find(account=>account.status==='active'&&account.eligible!==false)?.id||accounts.find(account=>account.status==='active')?.id||accounts[0]?.id||'';
       if(selected)await selectAccount(selected);else{loginId='';renderAccounts();renderRights();}
     }catch(error){$('rights-account-error').textContent=error.message;$('rights-account-error').hidden=false;}
     finally{refreshing=false;if(refreshPending){refreshPending=false;void refreshAccounts();}}

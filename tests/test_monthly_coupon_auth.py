@@ -136,6 +136,21 @@ class MonthlyCouponAuthenticationTests(unittest.TestCase):
                 pass
         self.assertNotIn('app-token', str(raised.exception))
 
+    def test_non_guizhou_profile_skips_app_token_and_provincial_login_while_guizhou_is_accepted(self):
+        self.current['profile'] = {'provinceCode': '200', 'cityCode': '020'}
+        with self.assertRaises(MonthlyCouponAuthError) as raised:
+            with self.context():
+                pass
+        self.assertEqual(raised.exception.code, 'NOT_ELIGIBLE')
+        self.assertEqual(raised.exception.status, 409)
+        self.assertIn('非贵州移动号码', str(raised.exception))
+        self.from_credentials.assert_not_called()
+        self.assertFalse(self.session.calls)
+        self.current['profile'] = {'provinceCode': '851'}
+        with self.context():
+            pass
+        self.flow.call.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()

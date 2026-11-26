@@ -139,3 +139,14 @@ test('one click records distinct current-account rights across table filters wit
   assert.match(env.get('rights-message').textContent,/已添加 2 项关注记录/);
   assert.doesNotMatch(text(env.get('rights-rows')),/添加记录/);
 });
+
+test('non-Guizhou accounts show clear label and initial selection prefers an eligible account',async()=>{
+  const env=await fixture({handler:async()=>undefined});
+  env.control.accounts=[{...account('a'),eligible:false},{...account('b'),status:'active'}];
+  env.calls.length=0;
+  await env.get('rights-accounts').children[1].click();
+  env.control.accounts=[{...account('c'),eligible:false},{...account('d'),status:'active'}];
+  await env.events['accounts-changed']();
+  assert.match(text(env.get('rights-accounts').children[0]),/非贵州移动/);
+  assert.equal(env.get('rights-accounts').children[1].attributes['aria-pressed'],'true');
+});

@@ -308,7 +308,11 @@ class ScheduledWebTests(unittest.TestCase):
         task_id=response.json['ids'][0]
         listed=self.http.get('/api/lingxi/tasks').json;self.assertEqual(len(listed['tasks']),1)
         self.assertNotIn(b'old-token',self.http.get('/api/lingxi/tasks').data)
-        self.assertEqual(self.http.get('/lingxi/tasks').status_code,200)
+        page=self.http.get('/lingxi/tasks')
+        self.assertEqual(page.status_code,200)
+        html=page.get_data(as_text=True)
+        self.assertIn('id="run-at-second"',html)
+        self.assertIn('id="batch-run-at-second"',html)
         self.assertEqual(self.http.post('/api/lingxi/tasks/save',json=self.payload(),headers={'Origin':'https://evil.example'}).status_code,403)
         self.assertEqual(self.http.post('/api/lingxi/tasks/save',json={**self.payload(),'id':task_id,'content':'changed'}).status_code,200)
         self.assertEqual(self.http.get('/api/lingxi/tasks/'+task_id).json['task']['content'],'changed')

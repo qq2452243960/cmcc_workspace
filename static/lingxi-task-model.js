@@ -13,16 +13,23 @@ export function beijingInput(value=new Date()){
   const date=new Date(value);if(!Number.isFinite(date.getTime()))return '';
   return new Date(date.getTime()+8*3600000).toISOString().slice(0,19);
 }
+export function withSeconds(runAt,second){
+  if(second===undefined)return runAt;
+  const text=String(second).trim(),value=Number(text);
+  if(!text||!Number.isInteger(value)||value<0||value>59)throw new Error('发送秒数须为 0～59 的整数。');
+  const match=/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::\d{2})?$/.exec(String(runAt).trim());
+  return match?`${match[1]}:${String(value).padStart(2,'0')}`:runAt;
+}
 export function batchPlanPayload(ids,changes,now=Date.now()){
   if(!ids.length)throw new Error('请勾选要调整的任务。');
-  if(!Object.keys(changes).length)throw new Error('请勾选要修改的字段。');
-  const values={...changes};
+  const {second,...values}=changes;
+  if(!Object.keys(values).length)throw new Error('请勾选要修改的字段。');
   if('content' in values){
     values.content=values.content.trim();
     if(!values.content||values.content.length>8000)throw new Error('内容须为 1～8000 个字符。');
   }
   if('run_at' in values){
-    values.run_at+='+08:00';
+    values.run_at=withSeconds(values.run_at,second)+'+08:00';
     if(!Number.isFinite(Date.parse(values.run_at))||Date.parse(values.run_at)<=now)throw new Error('请选择晚于当前时间的发送时间。');
   }
   if('repeat_count' in values){
@@ -35,12 +42,13 @@ export function batchPlanPayload(ids,changes,now=Date.now()){
   }
   return {ids,changes:values};
 }
-export function planPayload({id,loginIds,content,runAt,count=3,interval=1,weekly=false},now=Date.now()){
-  const date=new Date(runAt+'+08:00');count=Number(count);interval=Number(interval);
+export function planPayload({id,loginIds,content,runAt,second,count=3,interval=1,weekly=false},now=Date.now()){
+  count=Number(count);interval=Number(interval);
   if(!Array.isArray(loginIds)||!loginIds.length||loginIds.some(id=>typeof id!=='string'||!id))throw new Error('请至少选择一个账号。');
   if(!content.trim()||content.trim().length>8000)throw new Error('请填写 1～8000 个字符的内容。');
   if(!Number.isInteger(count)||count<1||count>20)throw new Error('发送次数须为 1～20 的整数。');
   if(!Number.isFinite(interval)||interval<.2||interval>3600||(count-1)*interval>3600)throw new Error('间隔须为 0.2～3600 秒，一轮总时长不超过 1 小时。');
+  runAt=withSeconds(runAt,second);const date=new Date(runAt+'+08:00');
   if(!Number.isFinite(date.getTime())||date.getTime()<=now)throw new Error('请选择晚于当前时间的发送时间。');
   return {id:id||undefined,login_ids:loginIds,content:content.trim(),run_at:runAt+'+08:00',repeat_count:count,interval,weekly:!!weekly};
 }

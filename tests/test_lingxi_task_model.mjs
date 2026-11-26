@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {beijingInput,planPayload,taskGroup,canBatchAdjust,batchPlanPayload,canDeleteTask,canStopTask,filterTasks} from '../static/lingxi-task-model.js';
+import {beijingInput,withSeconds,planPayload,taskGroup,canBatchAdjust,batchPlanPayload,canDeleteTask,canStopTask,filterTasks} from '../static/lingxi-task-model.js';
 const plan={loginIds:['unit'],content:' hello ',runAt:'2026-11-04T08:00:00'};
 const now=Date.parse('2026-10-29T00:00:00+08:00');
 test('default burst is three sends one second apart in Beijing time',()=>{
@@ -69,4 +69,19 @@ test('task filters combine group, exact status and account or content search',()
   assert.deepEqual(filterTasks(rows,{group:'ended',state:'receiving'}),[]);
   assert.deepEqual(filterTasks(rows,{query:'不存在'}),[]);
   assert.deepEqual(filterTasks(rows),rows);
+});
+
+test('mobile second field combines minute datetime with 0-59 seconds and rejects invalid values',()=>{
+  assert.equal(withSeconds('2026-11-04T08:00','5'),'2026-11-04T08:00:05');
+  assert.equal(withSeconds('2026-11-04T08:00:12',59),'2026-11-04T08:00:59');
+  assert.equal(withSeconds('2026-11-04T08:00:35',undefined),'2026-11-04T08:00:35');
+  const created=planPayload({...plan,runAt:'2026-11-04T08:00',second:'42'},now);
+  assert.equal(created.run_at,'2026-11-04T08:00:42+08:00');
+  const adjusted=batchPlanPayload(['one'],{run_at:'2026-11-04T09:15',second:'7'},now);
+  assert.deepEqual(adjusted,{ids:['one'],changes:{run_at:'2026-11-04T09:15:07+08:00'}});
+  for(const bad of ['',' ','-1','60','1.5','abc']){
+    assert.throws(()=>planPayload({...plan,runAt:'2026-11-04T08:00',second:bad},now),/0～59/);
+    assert.throws(()=>batchPlanPayload(['one'],{run_at:'2026-11-04T08:00',second:bad},now),/0～59/);
+  }
+  assert.throws(()=>batchPlanPayload(['one'],{second:'10'},now));
 });

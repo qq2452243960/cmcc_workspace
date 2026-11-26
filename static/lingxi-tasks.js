@@ -2,6 +2,33 @@ import {activeStates,stateLabels,filterTasks,canDeleteTask,canStopTask,beijingIn
 const $=id=>document.getElementById(id);
 let tasks=[],accounts=[],filter='all',editingId='',detailId='',saving=false,loading=false,detailCache='';
 const selectedTasks=new Set();let batchIds=[],deleteIds=[],deleting=false,stopping=false;
+const mobileQuery=window.matchMedia?.('(max-width: 900px), (hover: none) and (pointer: coarse)');
+const mobileTime=()=>Boolean(mobileQuery?.matches||/Android|iPhone|iPad|iPod|Mobile/i.test(globalThis.navigator?.userAgent||''));
+const batchRunCheck=document.querySelector('[data-batch-field="run_at"]');
+function setDatetime(inputId,secondId,value){
+  const mobile=mobileTime(),input=$(inputId),second=$(secondId);
+  second.value=String(Number(value.slice(17,19)||0));
+  input.step=mobile?'60':'1';
+  input.value=mobile?value.slice(0,16):value;
+  $(secondId+'-wrap').hidden=!mobile;
+  second.disabled=!mobile||(inputId==='batch-run-at'&&!batchRunCheck.checked);
+}
+function syncDatetimeMode(){
+  const mobile=mobileTime();
+  for(const [inputId,secondId,locked] of [['run-at','run-at-second',false],['batch-run-at','batch-run-at-second',!batchRunCheck.checked]]){
+    const input=$(inputId),second=$(secondId),wrap=$(secondId+'-wrap');
+    if(mobile&&wrap.hidden){
+      if(input.value)second.value=String(Number(input.value.slice(17,19)||0));
+      input.step='60';if(input.value)input.value=input.value.slice(0,16);
+    }else if(!mobile&&!wrap.hidden){
+      input.step='1';
+      const sec=Number(second.value);
+      if(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(input.value)&&second.value.trim()!==''&&Number.isInteger(sec)&&sec>=0&&sec<=59)
+        input.value=`${input.value.slice(0,16)}:${String(sec).padStart(2,'0')}`;
+    }
+    wrap.hidden=!mobile;second.disabled=!mobile||locked;
+  }
+}
 const format=(value,millis=false)=>value?new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false,
   year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',...(millis?{fractionalSecondDigits:3}:{})}):'—';
 function node(tag,className='',text){const el=document.createElement(tag);el.className=className;if(text!==undefined)el.textContent=text;return el;}
@@ -96,7 +123,7 @@ async function openEditor(id=''){
     upcoming=new Date(beijingInput(now).slice(0,10)+'T10:00:00+08:00');
     if(upcoming.getTime()<=now)upcoming.setUTCDate(upcoming.getUTCDate()+1);
   }
-  $('run-at').value=beijingInput(upcoming);
+  setDatetime('run-at','run-at-second',beijingInput(upcoming));
   const options=accounts.map(account=>{
     const label=node('label','account-option'),check=node('input');check.type=id?'radio':'checkbox';check.name='task-account';check.value=account.id;
     check.checked=task?task.login_id===account.id:data.active_id===account.id;
@@ -161,6 +188,7 @@ const batchFields={content:'batch-content',run_at:'batch-run-at',repeat_count:'b
 const batchChecks=[...document.querySelectorAll('[data-batch-field]')];
 batchChecks.forEach(check=>check.addEventListener('change',()=>{
   $(batchFields[check.dataset.batchField]).disabled=!check.checked;
+  if(check.dataset.batchField==='run_at')$('batch-run-at-second').disabled=!check.checked||!mobileTime();
   $('save-batch').disabled=!batchChecks.some(item=>item.checked);
 }));
 $('batch-adjust').addEventListener('click',()=>{
@@ -168,7 +196,7 @@ $('batch-adjust').addEventListener('click',()=>{
   $('batch-form').reset();batchChecks.forEach(check=>$(batchFields[check.dataset.batchField]).disabled=true);
   $('batch-editor-title').textContent=`批量调整 ${batchIds.length} 项任务`;
   $('batch-content').value='';$('batch-repeat-count').value=first.repeat_count;$('batch-interval').value=first.interval;
-  $('batch-run-at').value=beijingInput(first.next_run_at);$('batch-weekly').value=String(first.weekly);
+  setDatetime('batch-run-at','batch-run-at-second',beijingInput(first.next_run_at));$('batch-weekly').value=String(first.weekly);
   $('batch-error').hidden=true;$('save-batch').disabled=true;$('batch-editor').showModal();
 });
 $('batch-form').addEventListener('submit',async event=>{
@@ -178,6 +206,7 @@ $('batch-form').addEventListener('submit',async event=>{
     for(const check of batchChecks.filter(item=>item.checked)){
       const field=check.dataset.batchField;
       changes[field]=field==='weekly'?$(batchFields[field]).value==='true':$(batchFields[field]).value;
+      if(field==='run_at'&&mobileTime())changes.second=$('batch-run-at-second').value;
     }
     const payload=batchPlanPayload(batchIds,changes);
     saving=true;$('save-batch').disabled=true;$('batch-error').hidden=true;
@@ -191,6 +220,7 @@ $('task-form').addEventListener('submit',async event=>{
   try{
     const loginIds=[...$('account-options').querySelectorAll('input:checked')].map(input=>input.value);
     const payload=planPayload({id:editingId,loginIds,content:$('task-content').value,runAt:$('run-at').value,
+      second:mobileTime()?$('run-at-second').value:undefined,
       count:$('repeat-count').value,interval:$('send-interval').value,weekly:$('weekly').checked});
     saving=true;$('save-task').disabled=true;$('form-error').hidden=true;
     await api('/api/lingxi/tasks/save',payload);$('editor').close();feedback(`已保存 ${loginIds.length} 项预约。`,true);await refresh();
@@ -248,6 +278,11 @@ $('task-search').addEventListener('input',()=>{selectedTasks.clear();render();})
 $('task-state-filter').addEventListener('change',()=>{selectedTasks.clear();render();});
 $('reset-task-filters').addEventListener('click',()=>{$('task-search').value='';document.querySelector('[data-filter="all"]').click();});
 $('results').addEventListener('close',()=>{detailId='';detailCache='';});
+['run-at','batch-run-at'].forEach(id=>$(id).addEventListener('input',()=>{
+  if(mobileTime()&&$(id).value.length>16)$(id).value=$(id).value.slice(0,16);
+}));
+mobileQuery?.addEventListener?.('change',syncDatetimeMode);
+syncDatetimeMode();
 window.addEventListener('accounts-changed',refresh);window.addEventListener('focus',refresh);
 refresh();
 if(new URLSearchParams(location.search).get('new')==='1')openEditor().catch(error=>feedback(error.message));

@@ -1,0 +1,33 @@
+{
+  "name": "lingxi-workspace-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "vite build",
+    "build:watch": "vite build --watch",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@ant-design/cssinjs": "^2.1.0",
+    "@ant-design/icons": "^6.1.0",
+    "antd": "6.6.8",
+    "dayjs": "^1.11.13",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.13",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.1.4",
+    "jsdom": "^29.1.1",
+    "typescript": "7.0.2",
+    "vite": "7.3.7",
+    "vitest": "^4.1.12"
+  }
+}

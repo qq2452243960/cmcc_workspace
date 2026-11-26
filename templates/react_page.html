@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{ title }}</title>
+  <link rel="icon" href="/favicon.ico">
+  {% if workspace_features and workspace != 'access' %}
+  <meta name="workspace-features" content="{{ workspace_features() | tojson | forceescape }}">
+  {% if workspace_network is defined %}
+  <meta name="workspace-network" content="{{ workspace_network() | tojson | forceescape }}">
+  {% endif %}
+  {% endif %}
+  <meta name="workspace-csp-nonce" content="{{ csp_nonce }}">
+  <meta name="workspace-page" content="{{ page_context | tojson | forceescape }}">
+  <script src="/static/theme.js"></script>
+  {% for href in assets.stylesheets %}
+  <link rel="stylesheet" href="{{ href }}">
+  {% endfor %}
+  {% for href in assets.preloads %}
+  <link rel="modulepreload" href="{{ href }}">
+  {% endfor %}
+  <script type="module" src="{{ assets.script }}"></script>
+</head>
+<body class="workspace-ui" data-workspace="{{ workspace }}">
+  <div id="workspace-root"></div>
+</body>
+</html>

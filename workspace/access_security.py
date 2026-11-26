@@ -15,6 +15,7 @@ from werkzeug.utils import redirect
 from werkzeug.wrappers import Request, Response
 
 from workspace.network_access import classify_access_host, is_loopback_peer
+from workspace.ui_assets import access_public_assets, render_ui_page
 
 COOKIE_NAME = 'workspace_access'
 SESSION_SECONDS = 7 * 24 * 3600
@@ -97,8 +98,13 @@ class AccessGate:
                         '/static/mobile.js', '/static/mobile.css',
                         '/static/theme.js', '/static/theme.css', '/favicon.ico'))
 
-    def __init__(self, application, security):
+    def __init__(self, application, security, *, manifest_path_getter=None):
         self.application, self.security = application, security
+        self.manifest_path_getter = manifest_path_getter
+
+    def _public_ui_assets(self):
+        manifest_path = self.manifest_path_getter() if self.manifest_path_getter else None
+        return access_public_assets(manifest_path)
 
     def __call__(self, environ, start_response):
         incoming = Request(environ)
@@ -114,7 +120,7 @@ class AccessGate:
                 # they must still work before a browser signs in.
                 return self.application(environ, start_response)
             error = Response('客户端控制接口仅限本机访问。', status=403)
-        elif incoming.path in self.PUBLIC:
+        elif incoming.path in self.PUBLIC or incoming.path in self._public_ui_assets():
             return self.application(environ, start_response)
         else:
             state = self.security.status(local, incoming.cookies.get(COOKIE_NAME))
@@ -159,7 +165,12 @@ def register_access(app, storage):
 
     @app.get('/access')
     def access_page():
-        return render_template('access.html')
+        return render_ui_page(
+            'access',
+            'access.html',
+            title='后台登录 · 本地工具台',
+            workspace='access',
+        )
 
     @app.get('/api/access/status')
     def access_status():

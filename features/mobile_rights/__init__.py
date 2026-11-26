@@ -237,7 +237,15 @@ def register_mobile_rights(app,accounts,credentials,*,storage=None,cache=None,re
     app.extensions['mobile_rights']=manager
 
     @app.get('/mobile-rights')
-    def mobile_rights_page():return render_template('mobile_rights.html')
+    def mobile_rights_page():
+        from workspace.ui_assets import render_ui_page
+        return render_ui_page(
+            'mobile-rights',
+            'mobile_rights.html',
+            title='权益领取 · 本地工具台',
+            workspace='mobile-rights',
+            feature='mobile-rights',
+        )
 
     @app.get('/api/mobile-rights/accounts')
     def mobile_rights_accounts():

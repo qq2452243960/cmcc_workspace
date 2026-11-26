@@ -18,6 +18,7 @@ from activity_packages import (ActivityPackages, ActivityPackageStorage, BUNDLED
                                PlatformError, export_package, read_manifest)
 from workspace.accounts.credentials import CredentialCache
 from workspace.accounts.storage import LoginStorageError
+from workspace.ui_assets import render_ui_page
 
 SHANGHAI = timezone(timedelta(hours=8))
 PACKAGE_UPLOAD_PATH = '/api/platforms/packages'
@@ -191,7 +192,15 @@ class PlatformManager:
 
         @self.app.get('/platforms')
         def platforms_page():
-            return render_template('platforms.html', manage_packages=can_manage_packages())
+            manage = can_manage_packages()
+            return render_ui_page(
+                'platforms',
+                'platforms.html',
+                title='平台管理 · 本地工具台',
+                workspace='platforms',
+                page_context={'managePackages': manage},
+                legacy_context={'manage_packages': manage},
+            )
 
         @self.app.get('/api/platforms')
         def platforms_status():

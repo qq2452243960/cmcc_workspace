@@ -1,0 +1,241 @@
+:root {
+  scrollbar-gutter: stable;
+  --ws-bg: #f3f6fb;
+  --ws-paper: #ffffff;
+  --ws-line: #e5ebf3;
+  --ws-ink: #172b4d;
+  --ws-text: #455671;
+  --ws-muted: #8291a9;
+  --ws-blue: #1764ff;
+  --ws-blue-soft: #edf4ff;
+  --ws-sider-bg: #152338;
+  --ws-sider-width: 224px;
+  --ws-sider-border: rgba(237, 243, 251, 0.1);
+  --ws-sider-ink: #edf3fb;
+  --ws-sider-muted: #91a3bb;
+  --theme-raised: #f6f8fc;
+  --theme-hover: #edf4ff;
+}
+
+html[data-sidebar="collapsed"] {
+  --ws-sider-width: 64px;
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --ws-bg: #101722;
+  --ws-paper: #1a2535;
+  --ws-line: #36465d;
+  --ws-ink: #e9eff8;
+  --ws-text: #c4d1e2;
+  --ws-muted: #a0b1c9;
+  --ws-blue: #8abaff;
+  --ws-blue-soft: #213a5c;
+  --ws-sider-bg: #0f1928;
+  --theme-raised: #212e40;
+  --theme-hover: #253750;
+}
+
+body.workspace-ui,
+body.workspace-ui *,
+body.workspace-ui *::before,
+body.workspace-ui *::after {
+  box-sizing: border-box;
+}
+
+body.workspace-ui {
+  margin: 0;
+  min-height: 100dvh;
+  background: var(--ws-bg);
+  color: var(--ws-ink);
+  font-family: Inter, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  font-synthesis: none;
+}
+
+/* Paint the exact sidebar + header frame before JS hydrates to prevent cold-load blank flash. */
+body.workspace-ui:not([data-workspace="access"]):not([data-workspace="p0-sandbox"]) #workspace-root:empty {
+  min-height: 100dvh;
+  background:
+    linear-gradient(var(--ws-sider-bg), var(--ws-sider-bg)) left top / var(--ws-sider-width) 100% no-repeat,
+    linear-gradient(var(--ws-line), var(--ws-line)) var(--ws-sider-width) 59px / calc(100% - var(--ws-sider-width)) 1px no-repeat,
+    linear-gradient(var(--ws-paper), var(--ws-paper)) var(--ws-sider-width) top / calc(100% - var(--ws-sider-width)) 60px no-repeat,
+    var(--ws-bg);
+}
+
+@media (max-width: 767.98px) {
+  body.workspace-ui:not([data-workspace="access"]):not([data-workspace="p0-sandbox"]) #workspace-root:empty {
+    background:
+      linear-gradient(var(--ws-line), var(--ws-line)) left 59px / 100% 1px no-repeat,
+      linear-gradient(var(--ws-paper), var(--ws-paper)) left top / 100% 60px no-repeat,
+      var(--ws-bg);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.ws-nowrap {
+  white-space: nowrap;
+}
+
+.workspace-ui .ant-table-thead > tr > th {
+  white-space: nowrap;
+}
+
+.ws-clamp-1 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-clamp-2 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.sr-copy-buffer {
+  position: fixed;
+  opacity: 0;
+  pointer-events: none;
+  inset: 0 auto auto 0;
+}
+
+.ws-sider-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(153, 178, 211, 0.35) transparent;
+  scrollbar-gutter: stable;
+}
+
+.ws-sider-scroll-collapsed {
+  scrollbar-gutter: auto;
+  overflow-x: hidden;
+}
+
+.ws-page-container {
+  width: 100%;
+  min-width: 0;
+  max-width: 1680px;
+  margin: 0 auto;
+  padding: 20px 24px 28px;
+}
+
+@media (max-width: 760px) {
+  .ws-page-container {
+    padding: 14px 12px 24px;
+  }
+}
+
+.ws-account-layout {
+  display: grid;
+  grid-template-columns: 228px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.ws-account-rail-card {
+  position: sticky;
+  top: 76px;
+}
+
+@media (max-width: 991.98px) {
+  .ws-account-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ws-account-rail-card {
+    position: static;
+  }
+}
+
+.ws-home-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 1200px) {
+  .ws-home-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 840px) {
+  .ws-home-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  .ws-home-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.ws-home-panels {
+  display: grid;
+  grid-template-columns: minmax(0, 1.85fr) minmax(300px, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 1080px) {
+  .ws-home-panels {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.ws-coupon-mobile-item {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--ws-line);
+}
+
+.ws-coupon-mobile-item:last-child {
+  border-bottom: 0;
+}
+
+/* Dark theme harmony for legacy P1 account-window.js dialog until P2 migration */
+html[data-theme="dark"] .account-manager-dialog,
+html[data-theme="dark"] .account-manager-dialog .portal-header {
+  background: var(--ws-paper);
+  border-color: var(--ws-line);
+  color: var(--ws-text);
+}
+html[data-theme="dark"] .account-manager-dialog::backdrop {
+  background: rgba(4, 9, 18, 0.65);
+}
+html[data-theme="dark"] .account-manager-dialog .pool-panel {
+  background: var(--theme-raised);
+  border-color: var(--ws-line);
+  color: var(--ws-text);
+}
+html[data-theme="dark"] .account-manager-dialog :is(h2, strong, label) {
+  color: var(--ws-ink);
+}
+html[data-theme="dark"] .account-manager-dialog input {
+  background: var(--ws-bg);
+  border-color: var(--ws-line);
+  color: var(--ws-ink);
+}
+html[data-theme="dark"] .account-manager-dialog .account-table th {
+  background: var(--ws-bg);
+  border-color: var(--ws-line);
+  color: var(--ws-muted);
+}
+html[data-theme="dark"] .account-manager-dialog .account-table td {
+  border-color: var(--ws-line);
+  color: var(--ws-text);
+}
+html[data-theme="dark"] .account-manager-dialog .account-table .account-ready td {
+  background: #203b36;
+}
+html[data-theme="dark"] .account-manager-dialog .account-table .account-expired td {
+  background: #442530;
+}
+html[data-theme="dark"] .account-manager-dialog .account-table .account-pending td {
+  background: #413429;
+}
+html[data-theme="dark"] .account-manager-dialog .login-verification iframe {
+  color-scheme: light;
+}

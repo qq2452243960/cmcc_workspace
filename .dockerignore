@@ -16,7 +16,10 @@
 !/recharge/**
 !/activities/
 !/activities/**
+!/web/
+!/web/**
 
+/static/ui/
 **/tests/
 **/__pycache__/
 **/node_modules/

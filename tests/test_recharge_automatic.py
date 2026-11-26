@@ -302,7 +302,8 @@ class AutomaticWednesdayTests(unittest.TestCase):
 
     def test_one_page_has_both_tabs_no_manual_time_or_account_selection_form(self):
         page=self.http.get('/').text
-        self.assertIn('wed-tab-activity',page);self.assertIn('wed-tab-tasks',page)
+        self.assertIn('id="workspace-root"',page);self.assertIn('/static/ui/assets/recharge-',page)
+        self.assertIn('data-unified-login="true"',page)
         self.assertNotIn('datetime-local',page);self.assertNotIn('新建预约',page)
         self.assertNotIn('create-account-list',page)
         old=self.http.get('/static/tasks.html?detail=fixture')

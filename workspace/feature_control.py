@@ -148,6 +148,27 @@ class FeatureControl:
                     response.status_code = 423
                     response.headers['X-Workspace-Feature-Disabled'] = feature_id
                     return response
+                from pathlib import Path
+                from workspace.ui_assets import ROUTES, ensure_csp_nonce, resolver, ui_enabled
+                if ui_enabled('feature-disabled') and self.app.extensions.get('ui_assets'):
+                    configured = self.app.config.get('UI_MANIFEST_PATH')
+                    assets = resolver.resolve(ROUTES['feature-disabled'], Path(configured) if configured else None)
+                    if assets is not None:
+                        nonce = ensure_csp_nonce()
+                        return self.app.jinja_env.get_template('react_page.html').render(
+                            title=f'{title}已关闭 · 本地工具台',
+                            workspace='feature-disabled',
+                            csp_nonce=nonce,
+                            assets=assets,
+                            page_context={
+                                'routeKey': 'feature-disabled',
+                                'workspace': 'feature-disabled',
+                                'feature': '',
+                                'featureTitle': title,
+                                'featureId': feature_id,
+                            },
+                            workspace_features=self.public,
+                        )
                 return self.app.jinja_env.get_template('feature_disabled.html').render(feature_title=title, feature_id=feature_id)
             g.feature_token = current_feature.set(FeatureLease(self, feature_id))
 

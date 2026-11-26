@@ -3,8 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "node --check static/app.js",
-    "test": "node --test tests/*.mjs"
+    "check": "node --check static/app.js && npm --prefix web run typecheck && npm --prefix web run build",
+    "test": "node --test tests/*.mjs",
+    "test:web": "npm --prefix web test",
+    "test:all": "npm test && npm --prefix web test"
   },
   "dependencies": {
     "@napi-rs/canvas": "1.1.1",

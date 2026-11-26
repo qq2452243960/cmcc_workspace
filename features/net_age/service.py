@@ -1270,7 +1270,14 @@ def register_net_age(app, credentials, accounts, cache, storage, recover):
 
     @app.get('/net-age')
     def net_age_page():
-        return render_template('net_age.html')
+        from workspace.ui_assets import render_ui_page
+        return render_ui_page(
+            'net-age',
+            'net_age.html',
+            title='网龄 · 本地工具台',
+            workspace='net-age',
+            feature='net-age',
+        )
 
     @app.get('/api/net-age/accounts')
     def net_age_accounts():

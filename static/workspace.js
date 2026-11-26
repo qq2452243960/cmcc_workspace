@@ -63,7 +63,7 @@
     ${renderGroup(rightsGroup, currentGroup === rightsGroup)}
     <a href="/information" class="workspace-nav-item${page === 'bills' ? ' active' : ''}"${page === 'bills' ? ' aria-current="page"' : ''}>${icon('information')}<span>信息查询</span></a>
     <div id="workspace-activity-navigation"></div></nav>
-    <div class="workspace-nav-divider"></div><button type="button" class="workspace-nav-item${page === 'accounts' ? ' active' : ''}" data-account-window>${icon('users')}<span>账号管理</span></button>
+    <div class="workspace-nav-divider"></div><a href="/accounts" class="workspace-nav-item${page === 'accounts' ? ' active' : ''}"${page === 'accounts' ? ' aria-current="page"' : ''}>${icon('users')}<span>账号管理</span></a>
     <a href="/platforms" class="workspace-nav-item${page === 'platforms' ? ' active' : ''}"${page === 'platforms' ? ' aria-current="page"' : ''}>${icon('settings')}<span>平台管理</span></a>
     <button type="button" class="workspace-nav-item" data-workspace-logout><svg class="workspace-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4 M16 17l5-5-5-5 M21 12H9"/></svg><span aria-live="polite">退出后台</span></button>
     <div class="workspace-nav-footer"><span class="workspace-service-dot"></span><div>本地服务<small id="workspace-host"></small></div><span class="workspace-private">本机</span></div>`;
@@ -94,9 +94,30 @@
     window.mountWorkspaceNetwork(networkAddresses, initialNetwork ? JSON.parse(initialNetwork.content) : null);
   }
   const current = pages.find(item => item[0] === page);
+  const sidebarStorageKey = 'workspace-sidebar-collapsed';
+  const sidebarToggleIcon = collapsed => collapsed
+    ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m14 9 3 3-3 3"/></svg>'
+    : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m16 15-3-3 3-3"/></svg>';
   const topbar = document.createElement('header'); topbar.className = 'workspace-topbar';
-  topbar.innerHTML = `<div class="workspace-location"><button class="workspace-menu" aria-label="展开导航" aria-controls="workspace-navigation" aria-expanded="false" type="button">${icon('menu')}</button><span class="workspace-location-root">工作空间</span><span class="workspace-location-divider">/</span>${currentGroup ? `<span class="workspace-location-parent">${currentGroup.title}</span><span class="workspace-location-divider">/</span>` : ''}<strong></strong></div><div class="workspace-topbar-actions"><span class="workspace-local"><i></i>本地运行</span><button type="button" class="workspace-account-button" data-account-window><span class="workspace-account-avatar">${icon('users')}</span><span>共享账号</span><span class="workspace-chevron">⌄</span></button></div>`;
+  topbar.innerHTML = `<div class="workspace-location"><button class="workspace-menu" aria-label="展开导航" aria-controls="workspace-navigation" aria-expanded="false" type="button">${icon('menu')}</button><button class="workspace-sidebar-toggle" aria-label="收起侧边栏" aria-controls="workspace-navigation" aria-expanded="true" type="button">${sidebarToggleIcon(false)}</button><span class="workspace-location-root">工作空间</span><span class="workspace-location-divider">/</span>${currentGroup ? `<span class="workspace-location-parent">${currentGroup.title}</span><span class="workspace-location-divider">/</span>` : ''}<strong></strong></div><div class="workspace-topbar-actions"><span class="workspace-local"><i></i>本地运行</span><a href="/accounts" class="workspace-account-button"><span class="workspace-account-avatar">${icon('users')}</span><span>共享账号</span><span class="workspace-chevron">⌄</span></a></div>`;
   topbar.querySelector('.workspace-location strong').textContent = checkinChannelTitle || (current ? current[2] : document.querySelector('h1')?.textContent || '账号管理');
+  const sidebarToggle = topbar.querySelector('.workspace-sidebar-toggle');
+  function applyDesktopSidebar(collapsed, persist = false) {
+    if (persist) localStorage.setItem(sidebarStorageKey, collapsed ? '1' : '0');
+    if (collapsed) document.documentElement.dataset.sidebar = 'collapsed';
+    else delete document.documentElement.dataset.sidebar;
+    sidebarToggle.setAttribute('aria-expanded', String(!collapsed));
+    sidebarToggle.setAttribute('aria-label', collapsed ? '展开侧边栏' : '收起侧边栏');
+    sidebarToggle.title = collapsed ? '展开侧边栏' : '收起侧边栏';
+    sidebarToggle.innerHTML = sidebarToggleIcon(collapsed);
+  }
+  applyDesktopSidebar(localStorage.getItem(sidebarStorageKey) === '1');
+  sidebarToggle.addEventListener('click', () => {
+    applyDesktopSidebar(document.documentElement.dataset.sidebar !== 'collapsed', true);
+  });
+  window.addEventListener('storage', event => {
+    if (event.key === sidebarStorageKey) applyDesktopSidebar(event.newValue === '1');
+  });
   const shade = document.createElement('button'); shade.type = 'button'; shade.className = 'workspace-nav-shade'; shade.setAttribute('aria-label','收起导航'); shade.hidden = true;
   function toggleNavigation() {
     const open = document.body.classList.toggle('workspace-nav-open');
@@ -107,12 +128,25 @@
   topbar.querySelector('.workspace-menu').addEventListener('click',toggleNavigation);
   shade.addEventListener('click',toggleNavigation);
   closeNavigation.addEventListener('click',toggleNavigation);
-  nav.addEventListener('click',event => { if(event.target.closest('[data-account-window]') && document.body.classList.contains('workspace-nav-open')) toggleNavigation(); });
+  nav.addEventListener('click',event => {
+    if(event.target.closest('[data-account-window]') && document.body.classList.contains('workspace-nav-open')) toggleNavigation();
+    const summary = event.target.closest('.workspace-nav-group > summary');
+    if (summary && document.documentElement.dataset.sidebar === 'collapsed' && matchMedia('(min-width: 901px)').matches) {
+      event.preventDefault();
+      applyDesktopSidebar(false, true);
+      summary.parentElement.open = true;
+    }
+  });
   document.addEventListener('keydown',event => { if(event.key === 'Escape' && document.body.classList.contains('workspace-nav-open')) toggleNavigation(); });
+  for (const item of nav.querySelectorAll('.workspace-nav-item, .workspace-nav-group > summary')) {
+    const text = item.querySelector('span')?.textContent?.trim();
+    if (text) { item.dataset.navLabel = text; item.title = text; }
+  }
   for (const link of nav.querySelectorAll('a.workspace-nav-item, a.workspace-subnav-item')) {
     link.dataset.issueKey = link.getAttribute('href');
   }
-  nav.querySelector('button[data-account-window]').dataset.issueKey = 'accounts';
+  const accountsLink = nav.querySelector('a[href="/accounts"]');
+  if (accountsLink) accountsLink.dataset.issueKey = 'accounts';
 
   const marker = nav.querySelector('#workspace-activity-navigation');
   const navigation = marker.parentElement;
@@ -136,6 +170,8 @@
       if (location.pathname === platform.home) link.setAttribute('aria-current','page');
       link.innerHTML = icon(platform.home==='/daily-gold'?'coins':'calendar');
       const label = document.createElement('span');label.className='workspace-activity-title';label.textContent = platform.title; link.append(label);
+      link.dataset.navLabel = platform.title;
+      link.title = platform.title;
       navigation.insertBefore(link, marker);
     }
 
@@ -157,7 +193,7 @@
         || item.id === 'recharge' && path.startsWith('/recharge/'));
       if (!feature) continue;
       link.classList.toggle('workspace-feature-disabled', !feature.enabled);
-      link.title = feature.enabled ? '' : feature.title + '已关闭，可在平台管理重新开启';
+      link.title = feature.enabled ? (link.dataset.navLabel || '') : feature.title + '已关闭，可在平台管理重新开启';
     }
 
     const remaining = active.map(platform => Date.parse(platform.end_at)-Date.parse(platform.server_time)).filter(Number.isFinite);

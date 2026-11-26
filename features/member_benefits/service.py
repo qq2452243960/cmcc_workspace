@@ -1834,7 +1834,14 @@ def register_member_benefits(app, credentials, cache, *, recover=None):
 
     @app.get('/member-benefits')
     def member_benefits_page():
-        return render_template('member_benefits.html')
+        from workspace.ui_assets import render_ui_page
+        return render_ui_page(
+            'member-benefits',
+            'member_benefits.html',
+            title='会员领取 · 本地工具台',
+            workspace='member-benefits',
+            feature='member-benefits',
+        )
 
     @app.get('/api/member-benefits/status')
     def member_benefits_status():

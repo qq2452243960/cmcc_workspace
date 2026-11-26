@@ -5,13 +5,14 @@ import secrets
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
-from flask import Flask, jsonify, render_template, request, session, redirect, url_for
+from flask import Flask, g, jsonify, render_template, request, session, redirect, url_for
 
 from .cmcc import ActivityError, ENTRY, ROOT
 from .accounts import AccountManager
 from .scheduler import ClaimScheduler
 from .checkin import ContinuousCheckin
 from workspace.network_access import allowed_lan_host
+from workspace.ui_assets import ROUTES, enabled_spa_routes, ensure_csp_nonce, resolver, ui_enabled
 
 
 def create_app(client=None, *, manager=None, scheduler=None, app_login_provider=None, app_logout_provider=None,
@@ -116,8 +117,10 @@ def create_app(client=None, *, manager=None, scheduler=None, app_login_provider=
         response.headers['Cache-Control'] = 'no-store'
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Referrer-Policy'] = 'no-referrer'
+        nonce = getattr(g, 'csp_nonce', None)
+        style_src = f"style-src 'self' 'nonce-{nonce}'; " if nonce else "style-src 'self'; "
         response.headers['Content-Security-Policy'] = (
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+            "default-src 'self'; script-src 'self'; " + style_src + "img-src 'self' data:; "
             "connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
         return response
 
@@ -128,6 +131,26 @@ def create_app(client=None, *, manager=None, scheduler=None, app_login_provider=
     @app.get('/')
     def index():
         session.setdefault('csrf', secrets.token_urlsafe(32))
+        if app_accounts_provider is not None and ui_enabled('recharge'):
+            from pathlib import Path
+            configured = app.config.get('UI_MANIFEST_PATH')
+            manifest_path = Path(configured) if configured else None
+            assets = resolver.resolve(ROUTES['recharge'], manifest_path)
+            if assets is not None:
+                nonce = ensure_csp_nonce()
+                return render_template(
+                    'react_page.html',
+                    title='周三充值日 · 本地工具台',
+                    csrf=session['csrf'],
+                    csp_nonce=nonce,
+                    assets=assets,
+                    page_context={
+                        'routeKey': 'recharge',
+                        'workspace': 'recharge',
+                        'feature': 'recharge',
+                        'spaRoutes': enabled_spa_routes(),
+                    },
+                )
         with app.open_resource('static/workspace.html' if app_accounts_provider is not None else 'static/activity.html', mode='r', encoding='utf-8') as source:
             markup = source.read()
         return render_template('index.html', csrf=session['csrf'], entry=ENTRY,

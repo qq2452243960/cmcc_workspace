@@ -1,8 +1,15 @@
 (() => {
   'use strict';
   const storageKey = 'workspace-theme';
+  const sidebarKey = 'workspace-sidebar-collapsed';
   const root = document.documentElement;
   const systemTheme = matchMedia('(prefers-color-scheme: dark)');
+
+  function applySidebar(value) {
+    if (value === '1') root.dataset.sidebar = 'collapsed';
+    else delete root.dataset.sidebar;
+  }
+  applySidebar(localStorage.getItem(sidebarKey));
   const choices = [
     ['dark', '深色', '<path d="M20.9 13.3A9 9 0 0 1 10.7 3.1a9 9 0 1 0 10.2 10.2Z"/>'],
     ['system', '跟随系统', '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/>'],
@@ -31,6 +38,7 @@
   });
   window.addEventListener('storage', event => {
     if (event.key === storageKey) apply(event.newValue, true);
+    if (event.key === sidebarKey) applySidebar(event.newValue);
   });
   function mountSwitcher(host) {
     switcher = document.createElement('fieldset');

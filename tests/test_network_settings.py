@@ -85,7 +85,9 @@ class NetworkSettingsTests(TestCase):
         self.assertEqual(response.status_code,200)
         self.assertEqual(response.json['settings'],{'ipv4':False,'ipv6':True,'custom':False,'addresses':[]})
         with client.get('/platforms') as page:
-            self.assertIn('network-settings-form',page.get_data(as_text=True))
+            html = page.get_data(as_text=True)
+            self.assertIn('id="workspace-root"', html)
+            self.assertIn('/static/ui/assets/platforms-', html)
 
     def test_custom_listener_accepts_selected_ip_and_refuses_other_local_ips(self):
         import os,threading

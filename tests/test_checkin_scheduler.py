@@ -728,8 +728,9 @@ class CheckinApiTests(unittest.TestCase):
     def test_page_and_status_do_not_expose_credentials(self):
         page = self.client.get('/checkin')
         self.assertEqual(page.status_code, 200)
-        self.assertIn('checkin-accounts', page.get_data(as_text=True))
-        self.assertIn('checkin-flash-time', page.get_data(as_text=True))
+        html = page.get_data(as_text=True)
+        self.assertIn('id="workspace-root"', html)
+        self.assertIn('/static/ui/assets/checkin-', html)
         status = self.client.get('/api/checkin/status').get_json()
         self.assertEqual(status['accounts'], [])
         self.assertEqual(status['tasks'], [])
@@ -754,8 +755,8 @@ class CheckinApiTests(unittest.TestCase):
         page = self.client.get('/checkin').get_data(as_text=True)
         self.assertNotIn('checkin-settings-open', page)
         self.assertNotIn('id="checkin-burst-workers"', page)
-        self.assertIn('id="checkin-burst-count" type="number" min="1" max="100" step="1" value="40"', page)
-        self.assertIn('id="checkin-burst-interval" type="number" min="10" max="5000" step="any" value="50"', page)
+        self.assertIn('id="workspace-root"', page)
+        self.assertIn('/static/ui/assets/checkin-', page)
         default_burst = self.client.get('/api/checkin/status').get_json()['automation']
         self.assertEqual((default_burst['burst_count'], default_burst['burst_interval']), (40, 0.05))
         response = self.client.post('/api/checkin/tasks/save', json={

@@ -11,6 +11,7 @@ from flask import jsonify, render_template, request
 
 from workspace.accounts.login import AppLoginError, AppLoginSession
 from workspace.http_transport import requests
+from workspace.ui_assets import render_ui_page
 from recharge.cmcc import SHANGHAI
 
 BILLS_PATH = '/biz-orange/BH/newBillsQry/getNewBills'
@@ -209,7 +210,13 @@ def register_bills(app, accounts, credentials, *, recover=None, accept_credentia
     @app.get('/information')
     @app.get('/bills')
     def bills_page():
-        return render_template('bills.html')
+        return render_ui_page(
+            'information',
+            'bills.html',
+            title='信息查询 · 本地工具台',
+            workspace='bills',
+            feature='bills',
+        )
 
     @app.get('/api/bills/accounts')
     def bills_accounts():

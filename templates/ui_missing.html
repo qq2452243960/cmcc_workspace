@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{ title }} · 缺少前端构建产物</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/access.css">
+  <script src="/static/theme.js"></script>
+  <link rel="stylesheet" href="/static/theme.css">
+</head>
+<body class="access-page">
+  <main class="access-card">
+    <p class="access-brand">本地工具台 · 前端资源未构建</p>
+    <h1>未找到新版前端构建产物</h1>
+    <p>当前路由 <code>{{ route_key }}</code> 已启用 React + Ant Design 新视图，但 <code>static/ui/.vite/manifest.json</code> 尚未生成或缺少对应入口。</p>
+    <p>请在项目根目录执行以下命令构建前端资源（构建后刷新页面即可生效，无需重启 Python 服务）：</p>
+    <pre>npm --prefix web ci
+npm --prefix web run typecheck
+npm --prefix web run build</pre>
+    <p>如需临时回退到旧版模板，可设置环境变量 <code>LINGXI_UI_LEGACY_ROUTES={{ route_key }}</code>（或 <code>*</code>）后重启服务。</p>
+  </main>
+</body>
+</html>

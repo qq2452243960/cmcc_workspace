@@ -8,6 +8,7 @@ from uuid import uuid4
 PROBE = '''
 import json
 import os
+import re
 from http.cookiejar import CookieJar
 from pathlib import Path
 import subprocess
@@ -20,10 +21,27 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
 base = 'http://127.0.0.1:5500'
 status = json.load(opener.open(base + '/api/access/status', timeout=3))
 assert status['local'] is True
-for path in ('/', '/accounts', '/star-day', '/mobile-rights', '/recharge/', '/static/app.js'):
+manifest = json.loads(Path('/app/static/ui/.vite/manifest.json').read_text('utf-8'))
+sample_ui_asset = '/static/ui/' + manifest['src/entries/home.tsx']['file']
+shell_key = next(k for k in manifest if 'workspace-shell' in k and k.endswith('.js'))
+shell_ui_asset = '/static/ui/' + manifest[shell_key]['file']
+for path in ('/', '/lingxi/tasks', '/accounts', '/information', '/platforms', '/star-day', '/coupons', '/mobile-rights', '/recharge/', '/static/app.js', sample_ui_asset, shell_ui_asset):
     with opener.open(base + path, timeout=3) as response:
         assert response.status == 200, path
         assert response.url.startswith(base + '/access?'), path
+        assert response.headers.get('Cache-Control') == 'no-store', path
+# Verify isolated /access React MPA renders anonymously and its closure assets load without exposing workspace-shell
+with opener.open(base + '/access', timeout=3) as access_resp:
+    assert access_resp.status == 200
+    assert access_resp.headers.get('Cache-Control') == 'no-store'
+    access_html = access_resp.read().decode('utf-8')
+    assert 'id="workspace-root"' in access_html and '/static/ui/assets/access-' in access_html
+    assert 'workspace-shell' not in access_html
+    assert 'name="workspace-features"' not in access_html
+    for access_asset in sorted(set(re.findall(r'/static/ui/assets/[^"\']+\.(?:js|css)', access_html))):
+        with opener.open(base + access_asset, timeout=3) as asset_resp:
+            assert asset_resp.status == 200, access_asset
+            assert asset_resp.headers.get('Cache-Control') == 'private, max-age=31536000, immutable', access_asset
 request = urllib.request.Request(base + '/api/access/status', headers={'Host': 'workspace.example'})
 assert json.load(opener.open(request, timeout=3))['local'] is False
 request = urllib.request.Request(base + '/api/logins', headers={'Host': 'workspace.example'})
@@ -39,10 +57,39 @@ payload = {'password': password, 'confirmation': password}
 request = urllib.request.Request(base + endpoint, data=json.dumps(payload).encode(),
     headers={'Content-Type': 'application/json'})
 assert opener.open(request, timeout=3).status == 200
-for path in ('/', '/accounts', '/star-day', '/mobile-rights', '/recharge/', '/static/app.js',
-             '/api/logins', '/recharge/api/accounts'):
+react_routes = (
+    '/', '/accounts', '/information', '/platforms', '/lingxi', '/lingxi/tasks',
+    '/checkin', '/monthly-coupon', '/net-age', '/star-day', '/coupons',
+    '/mobile-rights', '/member-benefits', '/recharge/',
+)
+for path in (*react_routes, '/daily-gold', '/static/account-window.js', '/api/logins', '/recharge/api/accounts'):
     with opener.open(base + path, timeout=3) as response:
         assert response.status == 200 and response.url == base + path, path
+        if path in react_routes:
+            html = response.read().decode('utf-8')
+            assert response.headers.get('Cache-Control') == 'no-store', path
+            nonce_match = re.search(r'<meta name="workspace-csp-nonce" content="([^"]+)"', html)
+            assert nonce_match, path
+            assert f"style-src 'self' 'nonce-{nonce_match.group(1)}'" in response.headers.get('Content-Security-Policy', ''), path
+            assets = sorted(set(re.findall(r'/static/ui/assets/[^"\']+\.(?:js|css)', html)))
+            assert assets, path
+            for asset_path in assets:
+                with opener.open(base + asset_path, timeout=3) as asset_resp:
+                    assert asset_resp.status == 200, asset_path
+                    assert asset_resp.headers.get('Cache-Control') == 'private, max-age=31536000, immutable', asset_path
+                    ctype = asset_resp.headers.get('Content-Type', '')
+                    assert ('javascript' in ctype if asset_path.endswith('.js') else 'text/css' in ctype), (asset_path, ctype)
+        elif path == '/daily-gold':
+            html = response.read().decode('utf-8')
+            nonce_match = re.search(r'<meta name="workspace-csp-nonce" content="([^"]+)"', html)
+            assert nonce_match, path
+            assert f"style-src 'self' 'nonce-{nonce_match.group(1)}'" in response.headers.get('Content-Security-Policy', ''), path
+try:
+    opener.open(base + '/static/ui/.vite/manifest.json', timeout=3)
+except urllib.error.HTTPError as error:
+    assert error.code == 404, error.code
+else:
+    raise AssertionError('Internal Vite manifest must not be exposed publicly')
 for path in ('/app/.local', '/app/analysis', '/app/.git', '/app/.env', '/app/tests',
              '/app/recharge/.local', '/app/recharge/member_benefits_runtime/.cache'):
     assert not Path(path).exists(), path

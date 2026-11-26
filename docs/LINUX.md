@@ -13,13 +13,18 @@ sudo apt-get update
 sudo apt-get install -y python3 python3-venv
 ```
 
-在项目目录执行：
+在项目目录执行（需安装 Node.js 24+ 用于构建 Web 前端静态产物 `static/ui/`，产物不提交到 Git）：
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
+npm --prefix web ci
+npm --prefix web run typecheck
+npm --prefix web run build
 ./start.sh
 ```
+
+若尚未构建 `static/ui/`，访问已迁移到新版界面的页面会返回明确构建提示；临时切回旧版模板可设置 `LINGXI_UI_LEGACY_ROUTES=*`（或按路由键如 `home,lingxi-tasks`）。前端开发期间可执行 `npm --prefix web run build:watch` 热更新 `static/ui/`，复用已启动的本地服务即可生效，无需重启 Python 进程。
 
 启动脚本自动切换到项目目录，优先使用 `.venv/bin/python`，否则使用 `python3`。可通过 `LINGXI_PYTHON=/path/to/python ./start.sh` 指定解释器。也可以直接运行 `.venv/bin/python -X utf8 app.py`。
 

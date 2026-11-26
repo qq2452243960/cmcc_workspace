@@ -4,6 +4,12 @@
 <meta name="workspace-network" content="{{ workspace_network() | tojson | forceescape }}">
 <script src="/static/network.js"></script>
 {% endif %}
+{% if ui_bridge_nonce is defined %}
+{% set _bridge_nonce = ui_bridge_nonce() %}
+{% if _bridge_nonce %}
+<meta name="workspace-csp-nonce" content="{{ _bridge_nonce }}">
+{% endif %}
+{% endif %}
 {% endif %}
 <script src="/static/theme.js"></script>
 <link rel="stylesheet" href="/static/theme.css">

@@ -4,6 +4,13 @@ WORKDIR /build
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web-build
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run typecheck && npm run build
+
 FROM python:3.13-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -29,6 +36,7 @@ COPY workspace ./workspace
 COPY features ./features
 COPY templates ./templates
 COPY static ./static
+COPY --from=web-build /static/ui ./static/ui
 COPY recharge ./recharge
 COPY activities ./activities
 USER 10001:10001

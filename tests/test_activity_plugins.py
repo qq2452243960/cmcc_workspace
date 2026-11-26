@@ -154,7 +154,7 @@ class InstalledActivityTests(unittest.TestCase):
                 self.assertEqual(self.client.get(row['home']).status_code, 200)
         with self.client.get('/activities/wechat-checkin/static/web-checkin.js') as asset:
             self.assertEqual(asset.status_code, 200)
-        self.assertIn(b'href="/checkin/wechat"', self.client.get('/checkin').data)
+        self.assertIn(b'/checkin/wechat', self.client.get('/checkin').data)
 
     def test_host_conflicts_nonlocal_requests_and_invalid_archives_are_rejected(self):
         for path in (ROOT+'../elsewhere.py', ROOT+'config\\local.py', ROOT+'Plugin.py',

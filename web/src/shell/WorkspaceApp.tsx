@@ -1,0 +1,455 @@
+import {
+  Component,
+  StrictMode,
+  Suspense,
+  lazy,
+  startTransition,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
+import type { ComponentType, ErrorInfo, LazyExoticComponent, ReactNode } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { FeatureItem } from '../api/types';
+import { getInitialPageContext, setRuntimePageContext } from '../core/meta';
+import type { PageContext } from '../core/meta';
+import { WorkspaceProviders } from '../core/providers';
+import { registerSpaNavigator } from './events';
+import { PersistentWorkspaceShell } from './WorkspaceShell';
+
+interface SpaRouteSpec {
+  routeKey: string;
+  paths: readonly string[];
+  workspace: string;
+  feature: string;
+  title: string;
+  parentTitle?: string;
+  documentTitle: string;
+  loader: () => Promise<{ default: ComponentType }>;
+}
+
+const SPA_ROUTES: readonly SpaRouteSpec[] = [
+  {
+    routeKey: 'home',
+    paths: ['/'],
+    workspace: 'home',
+    feature: '',
+    title: '工作台',
+    documentTitle: '工作台 · 本地工具台',
+    loader: () => import('../pages/home/HomePage').then((m) => ({ default: m.HomePage })),
+  },
+  {
+    routeKey: 'accounts',
+    paths: ['/accounts'],
+    workspace: 'accounts',
+    feature: '',
+    title: '账号管理',
+    documentTitle: '账号管理 · 本地工具台',
+    loader: () => import('../pages/accounts/AccountsPage').then((m) => ({ default: m.AccountsPage })),
+  },
+  {
+    routeKey: 'information',
+    paths: ['/information', '/bills'],
+    workspace: 'bills',
+    feature: 'bills',
+    title: '信息查询',
+    documentTitle: '信息查询 · 本地工具台',
+    loader: () =>
+      import('../pages/information/InformationPage').then((m) => ({ default: m.InformationPage })),
+  },
+  {
+    routeKey: 'platforms',
+    paths: ['/platforms'],
+    workspace: 'platforms',
+    feature: '',
+    title: '平台管理',
+    documentTitle: '平台管理 · 本地工具台',
+    loader: () =>
+      import('../pages/platforms/PlatformsPage').then((m) => ({ default: m.PlatformsPage })),
+  },
+  {
+    routeKey: 'lingxi-chat',
+    paths: ['/lingxi'],
+    workspace: 'chat',
+    feature: 'lingxi',
+    title: '即时对话',
+    parentTitle: '灵犀对话',
+    documentTitle: '灵犀 · 文字助手',
+    loader: () =>
+      import('../pages/lingxi-chat/LingxiChatPage').then((m) => ({ default: m.LingxiChatPage })),
+  },
+  {
+    routeKey: 'lingxi-tasks',
+    paths: ['/lingxi/tasks'],
+    workspace: 'lingxi-tasks',
+    feature: 'lingxi',
+    title: '定时发送',
+    parentTitle: '灵犀对话',
+    documentTitle: '定时发送 · 灵犀',
+    loader: () =>
+      import('../pages/lingxi-tasks/LingxiTasksPage').then((m) => ({ default: m.LingxiTasksPage })),
+  },
+  {
+    routeKey: 'checkin',
+    paths: ['/checkin'],
+    workspace: 'checkin',
+    feature: 'checkin',
+    title: '签到有礼',
+    documentTitle: '签到有礼 · 本地工具台',
+    loader: () =>
+      import('../pages/checkin/CheckinPage').then((m) => ({ default: m.CheckinPage })),
+  },
+  {
+    routeKey: 'monthly-coupon',
+    paths: ['/monthly-coupon'],
+    workspace: 'monthly-coupon',
+    feature: 'monthly-coupon',
+    title: '每月话费券',
+    documentTitle: '每月话费券 · 本地工具台',
+    loader: () =>
+      import('../pages/monthly-coupon/MonthlyCouponPage').then((m) => ({
+        default: m.MonthlyCouponPage,
+      })),
+  },
+  {
+    routeKey: 'net-age',
+    paths: ['/net-age'],
+    workspace: 'net-age',
+    feature: 'net-age',
+    title: '网龄',
+    documentTitle: '网龄 · 本地工具台',
+    loader: () => import('../pages/net-age/NetAgePage').then((m) => ({ default: m.NetAgePage })),
+  },
+  {
+    routeKey: 'star-day',
+    paths: ['/star-day'],
+    workspace: 'star-day',
+    feature: 'star-day',
+    title: '星动日',
+    documentTitle: '星动日 · 本地工具台',
+    loader: () =>
+      import('../pages/star-day/StarDayPage').then((m) => ({ default: m.StarDayPage })),
+  },
+  {
+    routeKey: 'coupons',
+    paths: ['/coupons'],
+    workspace: 'coupons',
+    feature: 'coupons',
+    title: '我的卡券',
+    documentTitle: '我的卡券 · 本地工具台',
+    loader: () => import('../pages/coupons/CouponsPage').then((m) => ({ default: m.CouponsPage })),
+  },
+  {
+    routeKey: 'mobile-rights',
+    paths: ['/mobile-rights'],
+    workspace: 'mobile-rights',
+    feature: 'mobile-rights',
+    title: '权益领取',
+    parentTitle: '我的权益',
+    documentTitle: '权益领取 · 本地工具台',
+    loader: () =>
+      import('../pages/mobile-rights/MobileRightsPage').then((m) => ({
+        default: m.MobileRightsPage,
+      })),
+  },
+  {
+    routeKey: 'member-benefits',
+    paths: ['/member-benefits'],
+    workspace: 'member-benefits',
+    feature: 'member-benefits',
+    title: '会员领取',
+    parentTitle: '我的权益',
+    documentTitle: '会员领取 · 本地工具台',
+    loader: () =>
+      import('../pages/member-benefits/MemberBenefitsPage').then((m) => ({
+        default: m.MemberBenefitsPage,
+      })),
+  },
+  {
+    routeKey: 'recharge',
+    paths: ['/recharge/', '/recharge'],
+    workspace: 'recharge',
+    feature: 'recharge',
+    title: '周三充值日',
+    documentTitle: '周三充值日 · 本地工具台',
+    loader: () =>
+      import('../pages/recharge/RechargePage').then((m) => ({ default: m.RechargePage })),
+  },
+];
+
+const ROUTE_BY_KEY = new Map<string, SpaRouteSpec>(SPA_ROUTES.map((r) => [r.routeKey, r]));
+const ROUTE_BY_PATH = new Map<string, SpaRouteSpec>();
+for (const route of SPA_ROUTES) {
+  for (const path of route.paths) {
+    ROUTE_BY_PATH.set(path, route);
+  }
+}
+
+const resolvedComponents = new Map<string, ComponentType>();
+const lazyComponents = new Map<string, LazyExoticComponent<ComponentType>>();
+
+function getRouteComponent(routeKey: string): ComponentType {
+  const ready = resolvedComponents.get(routeKey);
+  if (ready) return ready;
+  let lazyComp = lazyComponents.get(routeKey);
+  if (!lazyComp) {
+    const spec = ROUTE_BY_KEY.get(routeKey);
+    if (!spec) {
+      throw new Error(`Unknown route key: ${routeKey}`);
+    }
+    lazyComp = lazy(() =>
+      spec.loader().then((mod) => {
+        resolvedComponents.set(routeKey, mod.default);
+        return mod;
+      }),
+    );
+    lazyComponents.set(routeKey, lazyComp);
+  }
+  return lazyComp;
+}
+
+function applyRouteEnvironment(baseContext: PageContext, spec: SpaRouteSpec): void {
+  const nextContext: PageContext = {
+    ...baseContext,
+    routeKey: spec.routeKey,
+    workspace: spec.workspace,
+    feature: spec.feature,
+  };
+  setRuntimePageContext(nextContext);
+  document.body.dataset.workspace = spec.workspace;
+  document.title = spec.documentTitle;
+}
+
+class ChunkErrorBoundary extends Component<
+  { locationKey: string; children: ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo): void {
+    // If a background Vite rebuild invalidated a hashed chunk, reload cleanly.
+    window.location.assign(window.location.href);
+  }
+
+  componentDidUpdate(prevProps: { locationKey: string }): void {
+    if (prevProps.locationKey !== this.props.locationKey && this.state.hasError) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  render(): ReactNode {
+    return this.state.hasError ? null : this.props.children;
+  }
+}
+
+interface LocationState {
+  routeKey: string;
+  pathname: string;
+  search: string;
+  hash: string;
+  key: string;
+  scrollTop: boolean;
+}
+
+export interface WorkspaceAppProps {
+  initialRouteKey: string;
+  initialComponent: ComponentType;
+}
+
+export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceAppProps) {
+  resolvedComponents.set(initialRouteKey, initialComponent);
+
+  const baseContextRef = useRef<PageContext>(getInitialPageContext());
+  const allowedSpaRoutesRef = useRef<Set<string> | null>(
+    Array.isArray(baseContextRef.current.spaRoutes)
+      ? new Set(baseContextRef.current.spaRoutes)
+      : null,
+  );
+  const featuresRef = useRef<FeatureItem[]>([]);
+
+  const makeLocation = (
+    routeKey: string,
+    pathname: string,
+    search: string,
+    hash: string,
+    scrollTop: boolean,
+  ): LocationState => ({
+    routeKey,
+    pathname,
+    search,
+    hash,
+    key: `${routeKey}:${pathname}${search}${hash}`,
+    scrollTop,
+  });
+
+  const [committed, setCommitted] = useState<LocationState>(() =>
+    makeLocation(
+      initialRouteKey,
+      window.location.pathname,
+      window.location.search,
+      window.location.hash,
+      false,
+    ),
+  );
+  const [navTarget, setNavTarget] = useState<{ routeKey: string; pathname: string }>(() => ({
+    routeKey: initialRouteKey,
+    pathname: window.location.pathname,
+  }));
+
+  const committedRef = useRef(committed);
+  committedRef.current = committed;
+
+  const resolveEligibleRoute = useCallback((pathname: string): SpaRouteSpec | null => {
+    const spec = ROUTE_BY_PATH.get(pathname);
+    if (!spec) return null;
+    const allowed = allowedSpaRoutesRef.current;
+    if (allowed && !allowed.has(spec.routeKey)) return null;
+    if (spec.feature) {
+      const feat = featuresRef.current.find((item) => item.id === spec.feature);
+      if (feat && !feat.enabled) return null;
+    }
+    return spec;
+  }, []);
+
+  const navigate = useCallback(
+    (rawUrl: string): boolean => {
+      let target: URL;
+      try {
+        target = new URL(rawUrl, window.location.origin);
+      } catch {
+        return false;
+      }
+      if (target.origin !== window.location.origin) return false;
+
+      const spec = resolveEligibleRoute(target.pathname);
+      if (!spec) return false;
+
+      const normalizedPath = spec.routeKey === 'recharge' ? '/recharge/' : target.pathname;
+      const nextHref = `${normalizedPath}${target.search}${target.hash}`;
+      const current = committedRef.current;
+
+      if (
+        normalizedPath === current.pathname
+        && target.search === current.search
+        && target.hash === current.hash
+      ) {
+        return true;
+      }
+
+      window.history.pushState(null, '', nextHref);
+      applyRouteEnvironment(baseContextRef.current, spec);
+      setNavTarget({ routeKey: spec.routeKey, pathname: normalizedPath });
+
+      const nextLoc = makeLocation(spec.routeKey, normalizedPath, target.search, target.hash, true);
+      startTransition(() => {
+        setCommitted(nextLoc);
+      });
+      return true;
+    },
+    [resolveEligibleRoute],
+  );
+
+  useEffect(() => {
+    registerSpaNavigator(navigate);
+    return () => registerSpaNavigator(null);
+  }, [navigate]);
+
+  useEffect(() => {
+    const onDocumentClick = (event: MouseEvent) => {
+      if (
+        event.defaultPrevented
+        || event.button !== 0
+        || event.metaKey
+        || event.ctrlKey
+        || event.shiftKey
+        || event.altKey
+      ) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      const anchor = target?.closest<HTMLAnchorElement>('a[href]');
+      if (!anchor) return;
+      if (anchor.target && anchor.target !== '_self') return;
+      if (anchor.hasAttribute('download')) return;
+      const hrefAttr = anchor.getAttribute('href');
+      if (!hrefAttr || hrefAttr.startsWith('#') || hrefAttr.startsWith('javascript:')) return;
+
+      if (navigate(anchor.href)) {
+        event.preventDefault();
+      }
+    };
+
+    const onPopState = () => {
+      const spec = resolveEligibleRoute(window.location.pathname);
+      if (!spec) {
+        window.location.reload();
+        return;
+      }
+      applyRouteEnvironment(baseContextRef.current, spec);
+      setNavTarget({ routeKey: spec.routeKey, pathname: window.location.pathname });
+      const nextLoc = makeLocation(
+        spec.routeKey,
+        window.location.pathname,
+        window.location.search,
+        window.location.hash,
+        false,
+      );
+      startTransition(() => {
+        setCommitted(nextLoc);
+      });
+    };
+
+    document.addEventListener('click', onDocumentClick);
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      document.removeEventListener('click', onDocumentClick);
+      window.removeEventListener('popstate', onPopState);
+    };
+  }, [navigate, resolveEligibleRoute]);
+
+  useLayoutEffect(() => {
+    if (committed.scrollTop) {
+      window.scrollTo(0, 0);
+    }
+  }, [committed]);
+
+  const activeSpec = ROUTE_BY_KEY.get(navTarget.routeKey) ?? ROUTE_BY_KEY.get(initialRouteKey)!;
+  const ActiveComponent = getRouteComponent(committed.routeKey);
+
+  return (
+    <PersistentWorkspaceShell
+      currentPath={navTarget.pathname}
+      currentWorkspace={activeSpec.workspace}
+      currentFeature={activeSpec.feature}
+      defaultTitle={activeSpec.title}
+      defaultParentTitle={activeSpec.parentTitle}
+      onFeaturesSnapshot={(items) => {
+        featuresRef.current = items;
+      }}
+    >
+      <ChunkErrorBoundary locationKey={committed.key}>
+        <Suspense fallback={null}>
+          <ActiveComponent key={committed.key} />
+        </Suspense>
+      </ChunkErrorBoundary>
+    </PersistentWorkspaceShell>
+  );
+}
+
+export function mountWorkspaceApp(routeKey: string, initialComponent: ComponentType): void {
+  const root = document.getElementById('workspace-root');
+  if (!root) return;
+  createRoot(root).render(
+    <StrictMode>
+      <WorkspaceProviders>
+        <WorkspaceApp initialRouteKey={routeKey} initialComponent={initialComponent} />
+      </WorkspaceProviders>
+    </StrictMode>,
+  );
+}

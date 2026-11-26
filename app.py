@@ -45,6 +45,7 @@ from runtime_paths import DATA_DIR,RECHARGE_DATA_DIR,prepare_runtime_data
 from workspace.access_security import AccessGate, register_access
 from workspace.update_checker import register_updates
 from workspace.network_access import register_network
+from workspace.ui_assets import apply_ui_response_headers, install_ui_assets, render_ui_page
 
 
 def create_app(*, enable_recharge=False, recharge_manager=None, recharge_scheduler=None, database_path=None, recharge_data_dir=None):
@@ -67,6 +68,7 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     access_security = register_access(app, database)
     network = register_network(app, database)
     register_updates(app, database)
+    install_ui_assets(app)
     credential_cache = CredentialCache(database)
     app.extensions['credential_cache'] = credential_cache
     unified = UnifiedLogins(database)
@@ -267,12 +269,13 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
                 "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                 "connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'self'"
             )
+        apply_ui_response_headers(response)
         return response
 
     @app.get("/")
     def index():
         account()
-        return render_template("home.html")
+        return render_ui_page("home", "home.html", title="工作台 · 本地工具台", workspace="home")
 
     @app.get('/favicon.ico')
     def favicon():return send_from_directory(app.static_folder,'app.ico',mimetype='image/x-icon')
@@ -280,24 +283,37 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     @app.get('/accounts')
     def account_center():
         account()
-        return render_template('accounts.html')
+        return render_ui_page('accounts', 'accounts.html', title='账号管理 · 本地工具台', workspace='accounts')
 
     @app.get('/lingxi')
     def lingxi_page():
         account()
-        return render_template('index.html')
+        return render_ui_page('lingxi-chat', 'index.html', title='灵犀 · 文字助手', workspace='chat', feature='lingxi')
 
     @app.get('/lingxi/tasks')
     def lingxi_tasks_page():
-        return render_template('lingxi_tasks.html')
+        return render_ui_page("lingxi-tasks", "lingxi_tasks.html", title="定时发送 · 灵犀", workspace="lingxi-tasks", feature="lingxi")
 
     @app.get('/checkin')
     def checkin_page():
-        return render_template('checkin.html')
+        return render_ui_page(
+            'checkin',
+            'checkin.html',
+            title='签到有礼 · 本地工具台',
+            workspace='checkin',
+            feature='checkin',
+            page_context={'partnerLoginsEnabled': bool(app.config.get('PARTNER_LOGINS_ENABLED'))},
+        )
 
     @app.get('/monthly-coupon')
     def monthly_coupon_page():
-        return render_template('monthly_coupon.html')
+        return render_ui_page(
+            'monthly-coupon',
+            'monthly_coupon.html',
+            title='每月话费券 · 本地工具台',
+            workspace='monthly-coupon',
+            feature='monthly-coupon',
+        )
 
     @app.errorhandler(MonthlyTaskError)
     @app.errorhandler(MonthlyCouponAuthError)
@@ -326,7 +342,13 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
 
     @app.get('/coupons')
     def coupons_page():
-        return render_template('coupons.html')
+        return render_ui_page(
+            'coupons',
+            'coupons.html',
+            title='我的卡券 · 本地工具台',
+            workspace='coupons',
+            feature='coupons',
+        )
 
     @app.errorhandler(CouponError)
     def coupon_error(error):
@@ -535,7 +557,13 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
 
     @app.get('/star-day')
     def star_day_page():
-        return render_template('star_day.html')
+        return render_ui_page(
+            'star-day',
+            'star_day.html',
+            title='星动日 · 本地工具台',
+            workspace='star-day',
+            feature='star-day',
+        )
 
     @app.errorhandler(StarDayAuthError)
     @app.errorhandler(StarDayError)
@@ -1388,7 +1416,11 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         issue_sources['wed_checkin'] = (recharge.extensions['continuous_checkin'],'data')
     register_navigation_status(app,unified.public,issue_sources,platforms)
     app.extensions['session_maintenance'] = SessionMaintenance(unified, maintain_login)
-    app.wsgi_app = AccessGate(app.wsgi_app, access_security)
+    app.wsgi_app = AccessGate(
+        app.wsgi_app,
+        access_security,
+        manifest_path_getter=lambda: app.config.get('UI_MANIFEST_PATH'),
+    )
     return app
 
 

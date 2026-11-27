@@ -50,7 +50,7 @@ import { WORKSPACE_EVENTS, buildAccountManagerUrl, subscribeWindowEvents } from 
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { useVisibilityPoll } from '../../shell/hooks/useVisibilityPoll';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
-import { ACTIVE_STATES, formatBeijingTime } from '../lingxi-tasks/taskModel';
+import { ACTIVE_STATES, formatBeijingTime, formatTaskContentSummary } from '../lingxi-tasks/taskModel';
 
 const { Title, Text, Link } = Typography;
 
@@ -308,18 +308,28 @@ export function HomePage() {
       title: '执行账号 / 内容',
       key: 'account_content',
       width: 164,
-      render: (_, job) => (
-        <Flex vertical gap={2} style={{ minWidth: 0 }}>
-          <Text strong className="ws-clamp-1">
-            {job.account_name}
-          </Text>
-          <Tooltip title={job.content}>
-            <Text type="secondary" className="ws-clamp-1" style={{ fontSize: 12 }}>
-              {job.content}
-            </Text>
-          </Tooltip>
-        </Flex>
-      ),
+      render: (_, job) => {
+        const summary = formatTaskContentSummary(job);
+        return (
+          <Flex vertical gap={2} style={{ minWidth: 0 }}>
+            <Space size={4}>
+              <Text strong className="ws-clamp-1">
+                {job.account_name}
+              </Text>
+              {job.content_mode === 'api' && (
+                <Tag color="blue" variant="filled" style={{ marginInlineEnd: 0, fontSize: 10 }}>
+                  API
+                </Tag>
+              )}
+            </Space>
+            <Tooltip title={summary}>
+              <Text type="secondary" className="ws-clamp-1" style={{ fontSize: 12 }}>
+                {summary}
+              </Text>
+            </Tooltip>
+          </Flex>
+        );
+      },
     },
     {
       title: '北京时间',

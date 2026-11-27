@@ -387,4 +387,300 @@ class ScheduledWebTests(unittest.TestCase):
         self.assertEqual(self.saved.token,'recovered-token')
 
 
+class ApiContentAndScheduleSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / 'accounts.sqlite3'
+        codec = Fernet(Fernet.generate_key())
+        self.storage = DatabaseLoginStorage(self.path, protect=codec.encrypt, unprotect=codec.decrypt)
+        self.accounts = {
+            'a' * 32: {'id': 'a' * 32, 'name': '主号', 'phone_masked': '138****0001', 'status': 'active'},
+            'b' * 32: {'id': 'b' * 32, 'name': '副号', 'phone_masked': '138****0002', 'status': 'active'},
+        }
+        self.prepare = Mock()
+        self.sent_calls = []
+
+    def _sender(self, login_id, content, on_sent):
+        on_sent()
+        self.sent_calls.append((login_id, content))
+        yield {'type': 'delta', 'text': f'收到:{content}'}
+        yield {'type': 'done'}
+
+    def _make_scheduler(self, *, fetcher=None, now=None):
+        sched = LingxiScheduler(
+            self.prepare,
+            self._sender,
+            lambda key: self.accounts.get(key),
+            storage=self.storage,
+            now=now,
+            accounts_provider=lambda: list(self.accounts.values()),
+            content_fetcher=fetcher,
+        )
+        self.addCleanup(sched.shutdown)
+        return sched
+
+    def _finish(self, scheduler, timeout=4.0):
+        deadline = time.monotonic() + timeout
+        while scheduler.workers and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(scheduler.workers)
+
+    def test_api_content_mode_strict_abort_vs_fallback_and_weekly_history(self):
+        # 1. Strict failure aborts without calling Lingxi
+        failing_fetcher = Mock()
+        failing_fetcher.resolve_content.side_effect = TaskError('API 返回 HTTP 502', 502)
+        sched = self._make_scheduler(fetcher=failing_fetcher)
+        task_id = sched.save({
+            'login_ids': ['a' * 32],
+            'content_mode': 'api',
+            'content_source': {
+                'url': 'https://api.example.com/word?key=secret-token-xyz',
+                'response_type': 'standard',
+                'fetch_before_seconds': 2,
+            },
+            'run_at': (datetime.now(SHANGHAI) + timedelta(seconds=0.15)).isoformat(),
+            'repeat_count': 2,
+            'interval': 0.2,
+        })[0]
+        # Encrypted at rest: secret query value never appears in sqlite bytes
+        for dbfile in self.path.parent.glob('accounts.sqlite3*'):
+            self.assertNotIn(b'secret-token-xyz', dbfile.read_bytes())
+        # List snapshot masks URL query
+        self.assertEqual(
+            sched.snapshots()[0]['content_source_summary']['url_display'],
+            'https://api.example.com/word?key=***',
+        )
+        sched.tick()
+        self._finish(sched)
+        self.assertEqual(self.sent_calls, [])
+        detail = sched.snapshots(task_id)[0]
+        self.assertEqual(detail['state'], 'failed')
+        self.assertEqual(detail['content_resolution']['source'], 'failed')
+
+        # 2. Fallback mode degrades cleanly and sends fallback text
+        task2 = sched.save({
+            'login_ids': ['a' * 32],
+            'content_mode': 'api',
+            'content_source': {
+                'url': 'https://api.example.com/word',
+                'response_type': 'standard',
+                'fetch_before_seconds': 2,
+                'fallback_content': '#兜底口令',
+            },
+            'run_at': (datetime.now(SHANGHAI) + timedelta(seconds=0.15)).isoformat(),
+            'repeat_count': 2,
+            'interval': 0.2,
+        })[0]
+        sched.tick()
+        self._finish(sched)
+        self.assertEqual([c for _, c in self.sent_calls], ['#兜底口令', '#兜底口令'])
+        detail2 = sched.snapshots(task2)[0]
+        self.assertEqual(detail2['state'], 'completed')
+        self.assertTrue(detail2['content_resolution']['fallback_used'])
+        self.assertEqual(detail2['content_resolution']['text'], '#兜底口令')
+
+        # 3. Weekly recurring task stores distinct content_resolution per round in history
+        self.sent_calls.clear()
+        round_texts = iter(['#第一周口令', '#第二周口令'])
+        ok_fetcher = Mock()
+        ok_fetcher.resolve_content.side_effect = lambda *_a, **_kw: {
+            'text': next(round_texts),
+            'title': '周活动',
+            'description': '活动说明',
+            'item_id': '',
+            'updated_at': '',
+            'http_status': 200,
+            'elapsed_ms': 42,
+            'fetched_at': datetime.now(SHANGHAI).isoformat(),
+            'cache_hit': False,
+        }
+        sched.content_fetcher = ok_fetcher
+        weekly_id = sched.save({
+            'login_ids': ['a' * 32],
+            'content_mode': 'api',
+            'content_source': {'url': 'https://api.example.com/weekly', 'response_type': 'standard', 'fetch_before_seconds': 2},
+            'run_at': (datetime.now(SHANGHAI) + timedelta(seconds=0.15)).isoformat(),
+            'repeat_count': 1,
+            'interval': 0.2,
+            'weekly': True,
+        })[0]
+        sched.tick()
+        self._finish(sched)
+        # Simulate next week due right now
+        sched.jobs[weekly_id]['next_run_at'] = (datetime.now(SHANGHAI) + timedelta(seconds=0.15)).isoformat()
+        sched.tick()
+        self._finish(sched)
+        wdetail = sched.snapshots(weekly_id)[0]
+        self.assertEqual(wdetail['content_resolution']['text'], '#第二周口令')
+        self.assertEqual(wdetail['history'][0]['content_resolution']['text'], '#第一周口令')
+
+    def test_daily_api_sync_at_0930_idempotency_and_login_restored_cache_reuse(self):
+        clock = {'now': datetime(2026, 11, 17, 9, 29, 0, tzinfo=SHANGHAI)}
+        fetcher = Mock()
+        fetcher.resolve_feed.return_value = {
+            'items': [{
+                'id': '20261117-1000',
+                'title': '10点场 · 灵犀带你省',
+                'content': '#甘蔗节节高',
+                'run_at': '2026-11-17T10:00:00+08:00',
+                'description': '💌灵犀带你省，今日口令 #甘蔗节节高',
+                'repeat_count': 3,
+                'interval': 1.0,
+                'weekly': False,
+            }],
+            'description': '💌灵犀带你省，今日口令 #甘蔗节节高',
+            'updated_at': '2026-11-17T09:30:00+08:00',
+            'message': 'ok',
+            'http_status': 200,
+            'elapsed_ms': 80,
+            'fetched_at': '2026-11-17T09:30:00+08:00',
+            'cache_hit': False,
+        }
+        sched = self._make_scheduler(fetcher=fetcher, now=lambda: clock['now'])
+        sched.update_settings({
+            'api_sync': {
+                'enabled': True,
+                'fetch_time': '09:30',
+                'default_run_time': '10:00:00',
+                'account_scope': 'all',
+                'source': {'url': 'https://api.example.com/daily?k=topsecret', 'response_type': 'standard'},
+            },
+        })
+        # Before 09:30: does not fetch
+        sched.tick()
+        fetcher.resolve_feed.assert_not_called()
+
+        # At 09:30: triggers once and creates tasks for both active accounts
+        clock['now'] = datetime(2026, 11, 17, 9, 30, 0, tzinfo=SHANGHAI)
+        sched.tick()
+        deadline = time.monotonic() + 3
+        while sched.api_sync_status()['syncing'] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(fetcher.resolve_feed.call_count, 1)
+        self.assertEqual(len(sched.jobs), 2)
+        self.assertTrue(all(j['content'] == '#甘蔗节节高' and j['run_at'] == '2026-11-17T10:00:00+08:00' for j in sched.jobs.values()))
+        self.assertIn('💌灵犀带你省', sched.api_sync_status()['last_description'])
+
+        # Second tick on same day does NOT refetch automatically
+        sched.tick()
+        self.assertEqual(fetcher.resolve_feed.call_count, 1)
+
+        # Manual sync updates in-place idempotently (still 2 jobs, not 4)
+        fetcher.resolve_feed.return_value['items'][0]['content'] = '#更新口令'
+        res = sched.sync_from_api_now()
+        self.assertEqual(res['created'], 0)
+        self.assertEqual(res['updated'], 2)
+        self.assertEqual(len(sched.jobs), 2)
+        self.assertTrue(all(j['content'] == '#更新口令' for j in sched.jobs.values()))
+
+        # Newly restored 3rd account reuses local daily cache without hitting external API
+        self.accounts['c' * 32] = {'id': 'c' * 32, 'name': '新号', 'phone_masked': '138****0003', 'status': 'active'}
+        before_calls = fetcher.resolve_feed.call_count
+        sched.on_login_restored('c' * 32)
+        self.assertEqual(fetcher.resolve_feed.call_count, before_calls)
+        self.assertEqual(len(sched.jobs), 3)
+
+        # Persisted encrypted in sqlite
+        restored = self._make_scheduler(fetcher=fetcher, now=lambda: clock['now'])
+        self.assertEqual(restored.api_sync_status()['fetch_time'], '09:30')
+        self.assertTrue(restored.api_sync_status()['enabled'])
+        self.assertEqual(len(restored.jobs), 3)
+        for dbfile in self.path.parent.glob('accounts.sqlite3*'):
+            self.assertNotIn(b'topsecret', dbfile.read_bytes())
+
+    def test_time_mode_api_creation_and_sync_schedule_preserves_on_error(self):
+        now_dt = datetime(2026, 11, 17, 9, 0, 0, tzinfo=SHANGHAI)
+        fetcher = Mock()
+        fetcher.resolve_schedule.return_value = {
+            'run_at': '2026-11-17T10:00:00+08:00',
+            'title': '10点场',
+            'description': '活动公告',
+            'item_id': '',
+            'updated_at': '',
+            'http_status': 200,
+            'elapsed_ms': 30,
+            'fetched_at': now_dt.isoformat(),
+            'cache_hit': False,
+        }
+        sched = self._make_scheduler(fetcher=fetcher, now=lambda: now_dt)
+        task_id = sched.save({
+            'login_ids': ['a' * 32],
+            'content_mode': 'manual',
+            'content': '#甘蔗节节高',
+            'time_mode': 'api',
+            'schedule_source': {'url': 'https://api.example.com/schedule', 'response_type': 'standard'},
+        })[0]
+        self.assertEqual(sched.jobs[task_id]['next_run_at'], '2026-11-17T10:00:00+08:00')
+
+        # Upstream changes time to 10:30:00 -> sync updates cleanly
+        fetcher.resolve_schedule.return_value['run_at'] = '2026-11-17T10:30:00+08:00'
+        synced = sched.sync_schedule({'ids': [task_id]})
+        self.assertEqual(synced['updated'], 1)
+        self.assertEqual(sched.jobs[task_id]['next_run_at'], '2026-11-17T10:30:00+08:00')
+
+        # Upstream fails -> preserves existing 10:30:00
+        fetcher.resolve_schedule.side_effect = TaskError('API 超时', 502)
+        failed = sched.sync_schedule({'ids': [task_id]})
+        self.assertEqual(failed['failed'], 1)
+        self.assertEqual(sched.jobs[task_id]['next_run_at'], '2026-11-17T10:30:00+08:00')
+
+    def test_http_content_source_test_and_settings_sync_routes(self):
+        app = create_app()
+        app.testing = True
+        http = app.test_client()
+        pool = app.extensions['unified_logins']
+        acc = pool.remember('19900000011', 'JSESSIONID=u11', {}, 'tok-11', '路由测试号')
+        sched = app.extensions['lingxi_scheduler']
+
+        # Bad protocol rejected by /api/lingxi/content-source/test
+        bad = http.post('/api/lingxi/content-source/test', json={'purpose': 'content', 'source': {'url': 'http://api.example.com/x'}})
+        self.assertEqual(bad.status_code, 400)
+
+        # Bad origin rejected (403)
+        bad_origin = http.post(
+            '/api/lingxi/content-source/test',
+            json={'purpose': 'content', 'source': {'url': 'https://api.example.com/x'}},
+            headers={'Origin': 'https://evil.example'},
+        )
+        self.assertEqual(bad_origin.status_code, 403)
+
+        # Mock coordinator resolve_content & resolve_feed for live HTTP route check
+        future_run = (datetime.now(SHANGHAI) + timedelta(hours=2)).replace(microsecond=0).isoformat()
+        with patch.object(sched.content_fetcher, 'resolve_content', return_value={
+            'text': '#甘蔗节节高', 'title': '10点场', 'description': '活动说明', 'item_id': 'i1',
+            'updated_at': '', 'http_status': 200, 'elapsed_ms': 45, 'fetched_at': datetime.now(SHANGHAI).isoformat(), 'cache_hit': False,
+        }), patch.object(sched.content_fetcher, 'resolve_feed', return_value={
+            'items': [{'id': 'i1', 'title': '10点场', 'content': '#甘蔗节节高', 'run_at': future_run, 'description': '活动说明'}],
+            'description': '活动说明', 'updated_at': '', 'message': 'ok',
+            'http_status': 200, 'elapsed_ms': 50, 'fetched_at': datetime.now(SHANGHAI).isoformat(), 'cache_hit': False,
+        }):
+            ok_test = http.post('/api/lingxi/content-source/test', json={
+                'purpose': 'content',
+                'source': {'url': 'https://api.example.com/feed?token=secret', 'response_type': 'standard'},
+            })
+            self.assertEqual(ok_test.status_code, 200)
+            self.assertEqual(ok_test.json['text'], '#甘蔗节节高')
+            self.assertEqual(ok_test.json['url_display'], 'https://api.example.com/feed?token=***')
+
+            save_cfg = http.post('/api/lingxi/settings', json={
+                'concurrency': 256,
+                'api_sync': {
+                    'enabled': True,
+                    'fetch_time': '09:30',
+                    'default_run_time': '10:00:00',
+                    'account_scope': 'all',
+                    'source': {'url': 'https://api.example.com/feed', 'response_type': 'standard'},
+                },
+            })
+            self.assertEqual(save_cfg.status_code, 200)
+            sync_now = http.post('/api/lingxi/settings/sync-now', json={})
+            self.assertEqual(sync_now.status_code, 200)
+            self.assertEqual(sync_now.json['summary']['created'], 1)
+            listed = http.get('/api/lingxi/tasks').json
+            self.assertEqual(len(listed['tasks']), 1)
+            self.assertEqual(listed['tasks'][0]['login_id'], acc.id)
+            self.assertEqual(listed['api_sync']['last_description'], '活动说明')
+
+
 if __name__=='__main__':unittest.main()

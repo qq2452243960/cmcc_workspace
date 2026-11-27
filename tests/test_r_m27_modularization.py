@@ -84,8 +84,13 @@ EXPECTED_URL_RULES = (
     ('/api/features', 'features', ('GET',)),
     ('/api/features/<feature_id>', 'switch', ('POST',)),
     ('/api/features/order', 'save_order', ('POST',)),
+    ('/api/lingxi/chat/batch/<batch_id>', 'get_lingxi_chat_batch', ('GET',)),
+    ('/api/lingxi/chat/batch/<batch_id>/stop', 'stop_lingxi_chat_batch', ('POST',)),
+    ('/api/lingxi/chat/batch/start', 'start_lingxi_chat_batch', ('POST',)),
+    ('/api/lingxi/content-source/test', 'test_lingxi_content_source', ('POST',)),
     ('/api/lingxi/settings', 'lingxi_settings', ('GET',)),
     ('/api/lingxi/settings', 'save_lingxi_settings', ('POST',)),
+    ('/api/lingxi/settings/sync-now', 'sync_lingxi_settings_now', ('POST',)),
     ('/api/lingxi/tasks', 'lingxi_tasks', ('GET',)),
     ('/api/lingxi/tasks/<task_id>', 'lingxi_task_detail', ('GET',)),
     ('/api/lingxi/tasks/adjust', 'adjust_lingxi_tasks', ('POST',)),
@@ -94,6 +99,7 @@ EXPECTED_URL_RULES = (
     ('/api/lingxi/tasks/save', 'save_lingxi_task', ('POST',)),
     ('/api/lingxi/tasks/stop', 'stop_lingxi_task', ('POST',)),
     ('/api/lingxi/tasks/stop-batch', 'stop_lingxi_tasks', ('POST',)),
+    ('/api/lingxi/tasks/sync-schedule', 'sync_lingxi_task_schedules', ('POST',)),
     ('/api/login', 'login', ('POST',)),
     ('/api/login/select', 'select_login', ('POST',)),
     ('/api/login/sms', 'send_login_sms', ('POST',)),
@@ -206,6 +212,7 @@ EXPECTED_EXTENSIONS = (
     'database',
     'feature_control',
     'lingxi_accounts',
+    'lingxi_batch_runner',
     'lingxi_chat_states',
     'lingxi_scheduler',
     'member_benefits',
@@ -309,11 +316,11 @@ class RM27BackendModularizationTests(unittest.TestCase):
                 for rule in app.url_map.iter_rules()
             )
         )
-        self.assertEqual(len(actual_rules), 159)
+        self.assertEqual(len(actual_rules), 165)
         self.assertEqual(actual_rules, EXPECTED_URL_RULES)
 
         actual_extensions = tuple(sorted(app.extensions.keys()))
-        self.assertEqual(len(actual_extensions), 33)
+        self.assertEqual(len(actual_extensions), 34)
         self.assertEqual(actual_extensions, EXPECTED_EXTENSIONS)
 
         before_hooks = [fn.__name__ for fn in app.before_request_funcs.get(None, ())]

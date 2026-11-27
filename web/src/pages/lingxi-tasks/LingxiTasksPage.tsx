@@ -1,4 +1,5 @@
 import {
+  ApiOutlined,
   DeleteOutlined,
   EditOutlined,
   EyeOutlined,
@@ -7,12 +8,14 @@ import {
   SearchOutlined,
   SettingOutlined,
   StopOutlined,
+  SyncOutlined,
 } from '@ant-design/icons';
 import {
   Alert,
   App,
   Button,
   Card,
+  Collapse,
   Empty,
   Flex,
   Input,
@@ -31,8 +34,10 @@ import {
   fetchLingxiTasks,
   stopLingxiTask,
   stopLingxiTasksBatch,
+  syncLingxiSettingsNow,
+  syncLingxiTaskSchedules,
 } from '../../api/lingxi';
-import type { LingxiSettings, LingxiTask } from '../../api/lingxi';
+import type { LingxiApiSyncSettings, LingxiSettings, LingxiTask } from '../../api/lingxi';
 import { AccountRail } from '../../components/AccountRail';
 import type { AccountRailItem } from '../../components/AccountRail';
 import { ExecutionDrawer } from '../../components/ExecutionDrawer';
@@ -50,6 +55,8 @@ import {
   canStopTask,
   filterTasks,
   formatBeijingTime,
+  formatTaskContentSummary,
+  isApiTimeTask,
   taskGroup,
 } from './taskModel';
 import type { TaskGroup } from './taskModel';
@@ -60,7 +67,7 @@ import {
   TaskEditorModal,
 } from './TaskModals';
 
-const { Title, Text, Link } = Typography;
+const { Paragraph, Title, Text, Link } = Typography;
 
 export const LINGXI_ACTIVE_POLL_MS = 2000;
 export const LINGXI_IDLE_POLL_MS = 10000;
@@ -95,6 +102,7 @@ export function LingxiTasksPage() {
     running: 0,
     queued: 0,
   });
+  const [apiSync, setApiSync] = useState<LingxiApiSyncSettings | null>(null);
   const [warning, setWarning] = useState('');
   const [loadError, setLoadError] = useState('');
   const [lastSyncText, setLastSyncText] = useState('北京时间 · 自动刷新');
@@ -123,6 +131,8 @@ export function LingxiTasksPage() {
   detailIdRef.current = detailId;
 
   const { submitting: batchStopping, run: runBatchStop } = useSubmitGuard();
+  const { submitting: syncingSchedule, run: runScheduleSync } = useSubmitGuard();
+  const { submitting: syncingDailyApi, run: runDailyApiSync } = useSubmitGuard();
 
   const refreshDetail = useCallback(async (id: string) => {
     if (!id) return;
@@ -151,6 +161,7 @@ export function LingxiTasksPage() {
       const data = await fetchLingxiTasks();
       setTasks(data.tasks);
       setSettings(data.settings);
+      setApiSync(data.api_sync ?? null);
       setWarning(data.warning || '');
       setLoadError('');
       setLastSyncText(
@@ -235,7 +246,6 @@ export function LingxiTasksPage() {
     [tasks, selectedAccountId, groupFilter, stateFilter, searchQuery],
   );
 
-  // Drop selected IDs that are no longer visible under active filters
   useEffect(() => {
     const visibleSet = new Set(visibleTasks.map((item) => item.id));
     setSelectedRowKeys((prev) => {
@@ -254,6 +264,13 @@ export function LingxiTasksPage() {
   const canStopSelection = selectedTasks.some((item) => canStopTask(item));
   const canDeleteSelection =
     selectedTasks.length > 0 && selectedTasks.every((item) => canDeleteTask(item));
+  const syncableTimeIds = useMemo(
+    () =>
+      selectedTasks
+        .filter((item) => canBatchAdjust(item) && isApiTimeTask(item))
+        .map((item) => item.id),
+    [selectedTasks],
+  );
 
   const openDetailDrawer = (id: string) => {
     detailSignatureRef.current = '';
@@ -291,6 +308,30 @@ export function LingxiTasksPage() {
         await refreshTasks();
       } catch (error) {
         message.error(error instanceof Error ? error.message : '批量停止失败。');
+      }
+    });
+  };
+
+  const handleSyncSchedules = async (ids?: string[]) => {
+    await runScheduleSync(async () => {
+      try {
+        const res = await syncLingxiTaskSchedules(ids);
+        message.success(res.message);
+        await refreshTasks();
+      } catch (error) {
+        message.error(error instanceof Error ? error.message : '同步 API 时间失败。');
+      }
+    });
+  };
+
+  const handleDailyApiSyncNow = async () => {
+    await runDailyApiSync(async () => {
+      try {
+        const res = await syncLingxiSettingsNow();
+        message.success(res.message);
+        await refreshTasks();
+      } catch (error) {
+        message.error(error instanceof Error ? error.message : '从 API 获取任务失败。');
       }
     });
   };
@@ -350,21 +391,54 @@ export function LingxiTasksPage() {
     },
     {
       title: '发送内容',
-      dataIndex: 'content',
       key: 'content',
-      width: 132,
-      render: (content: string) => (
-        <Tooltip title={content}>
-          <div className="ws-clamp-2" style={{ wordBreak: 'break-word' }}>
-            {content}
-          </div>
-        </Tooltip>
-      ),
+      width: 156,
+      render: (_, task) => {
+        const summary = formatTaskContentSummary(task);
+        const isApi = task.content_mode === 'api';
+        const res = task.content_resolution_summary;
+        const tooltipLines = [
+          task.title ? `标题：${task.title}` : '',
+          isApi && task.content_source_summary
+            ? `API：${task.content_source_summary.method} ${task.content_source_summary.url_display}`
+            : '',
+          `内容：${summary}`,
+          res?.fallback_used ? `已降级兜底：${res.error}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+        return (
+          <Tooltip title={tooltipLines}>
+            <Flex vertical gap={2} style={{ minWidth: 0 }}>
+              {isApi && (
+                <Space size={4} wrap>
+                  <Tag color="blue" variant="filled" icon={<ApiOutlined />} style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                    API
+                  </Tag>
+                  {res?.fallback_used && (
+                    <Tag color="warning" variant="filled" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                      已降级
+                    </Tag>
+                  )}
+                  {!res?.fallback_used && task.content_source_summary?.has_fallback && (
+                    <Tag variant="filled" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                      有兜底
+                    </Tag>
+                  )}
+                </Space>
+              )}
+              <div className="ws-clamp-2" style={{ wordBreak: 'break-word' }}>
+                {summary}
+              </div>
+            </Flex>
+          </Tooltip>
+        );
+      },
     },
     {
       title: '预约时间 · 北京时间',
       key: 'plan',
-      width: 152,
+      width: 164,
       render: (_, task) => (
         <Flex vertical gap={2}>
           <Text className="tabular-nums ws-nowrap" style={{ fontSize: 12 }}>
@@ -378,6 +452,11 @@ export function LingxiTasksPage() {
             >
               {task.weekly ? '每周重复' : '仅一次'}
             </Tag>
+            {task.time_mode === 'api' && (
+              <Tag color="cyan" variant="filled" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                API 时间
+              </Tag>
+            )}
             <Text type="secondary" className="tabular-nums ws-nowrap" style={{ fontSize: 12 }}>
               {task.repeat_count} 次 / {task.interval}s
             </Text>
@@ -506,7 +585,6 @@ export function LingxiTasksPage() {
   return (
     <WorkspaceShell title="定时发送" parentTitle="灵犀对话">
       <Flex vertical gap={16}>
-        {/* Page Heading */}
         <section className="ws-page-hero">
           <Flex vertical gap={4} style={{ minWidth: 0 }}>
             <Title
@@ -517,13 +595,22 @@ export function LingxiTasksPage() {
               灵犀定时发送
             </Title>
             <Text type="secondary" className="ws-prose-pretty" style={{ fontSize: '0.875rem' }}>
-              按北京时间精确到秒预约发送，多轮回复独立存档。
+              按北京时间精确到秒预约发送，支持从公网 HTTPS API 定时同步口令与活动时间，多轮回复独立存档。
             </Text>
           </Flex>
           <Space wrap>
             <Tag variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
               并发 {settings.concurrency} · 进行中 {settings.running} · 排队 {settings.queued}
             </Tag>
+            {apiSync?.source_summary && (
+              <Button
+                icon={<SyncOutlined />}
+                loading={syncingDailyApi}
+                onClick={() => void handleDailyApiSyncNow()}
+              >
+                立即从 API 获取
+              </Button>
+            )}
             <Button icon={<ReloadOutlined />} onClick={() => void refreshTasks()}>
               刷新
             </Button>
@@ -542,6 +629,49 @@ export function LingxiTasksPage() {
 
         {warning && <Alert type="warning" showIcon title={warning} />}
         {loadError && <Alert type="error" showIcon title={loadError} />}
+
+        {apiSync && (apiSync.enabled || apiSync.last_description || apiSync.last_message) && (
+          <Card size="small">
+            <Flex vertical gap={8}>
+              <Flex align="center" justify="space-between" wrap gap={8}>
+                <Space size={8} wrap>
+                  <Tag color={apiSync.enabled ? 'processing' : 'default'} variant="filled" icon={<ApiOutlined />} style={{ marginInlineEnd: 0 }}>
+                    {apiSync.enabled ? `每日 ${apiSync.fetch_time} 自动从 API 获取` : '定时 API 获取未开启'}
+                  </Tag>
+                  {apiSync.last_message && (
+                    <Text type={apiSync.last_status === 'failed' ? 'danger' : 'secondary'} style={{ fontSize: 13 }}>
+                      {apiSync.last_message}
+                    </Text>
+                  )}
+                </Space>
+                {apiSync.last_fetched_at && (
+                  <Text type="secondary" className="tabular-nums" style={{ fontSize: 12 }}>
+                    最近同步：{formatBeijingTime(apiSync.last_fetched_at)}
+                  </Text>
+                )}
+              </Flex>
+              {apiSync.last_description && (
+                <Collapse
+                  size="small"
+                  items={[
+                    {
+                      key: 'desc',
+                      label: '今日活动说明',
+                      children: (
+                        <Paragraph
+                          copyable={{ text: apiSync.last_description }}
+                          style={{ marginBottom: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 13 }}
+                        >
+                          {apiSync.last_description}
+                        </Paragraph>
+                      ),
+                    },
+                  ]}
+                />
+              )}
+            </Flex>
+          </Card>
+        )}
 
         <div className="ws-account-layout">
           <AccountRail
@@ -580,7 +710,7 @@ export function LingxiTasksPage() {
                     <Input
                       allowClear
                       prefix={<SearchOutlined />}
-                      placeholder="搜索账号、尾号、内容或回复"
+                      placeholder="搜索账号、尾号、内容、API 或回复"
                       aria-label="搜索任务"
                       value={searchQuery}
                       onChange={(event) => setSearchQuery(event.target.value)}
@@ -635,6 +765,16 @@ export function LingxiTasksPage() {
                     )}
                   </Space>
                   <Space wrap size={8}>
+                    {syncableTimeIds.length > 0 && (
+                      <Button
+                        size="small"
+                        icon={<SyncOutlined />}
+                        loading={syncingSchedule}
+                        onClick={() => void handleSyncSchedules(syncableTimeIds)}
+                      >
+                        同步 API 时间
+                      </Button>
+                    )}
                     <Tooltip
                       title={
                         canAdjustSelection
@@ -687,7 +827,7 @@ export function LingxiTasksPage() {
                 loading={initialLoading}
                 columns={columns}
                 dataSource={visibleTasks}
-                scroll={{ x: 920 }}
+                scroll={{ x: 960 }}
                 pagination={
                   visibleTasks.length > 20
                     ? { pageSize: 20, showSizeChanger: true, showTotal: (t) => `共 ${t} 项` }
@@ -704,7 +844,7 @@ export function LingxiTasksPage() {
                       description={
                         tasks.length > 0
                           ? '当前筛选条件下没有任务。'
-                          : '还没有定时任务，点击「新建任务」设置第一次预约。'
+                          : '还没有定时任务，点击「新建任务」或在「发送设置」配置定时 API 获取。'
                       }
                     />
                   ),

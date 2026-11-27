@@ -1,13 +1,16 @@
-"""Lingxi chat, SSE streaming, scheduled messaging assembly, and HTTP routes."""
+"""Lingxi chat, SSE streaming, instant multi-account broadcast, scheduled messaging assembly, and HTTP routes."""
 from __future__ import annotations
 
 import json
 import secrets
+import threading
 import time
 
 from flask import Response, jsonify, request, stream_with_context
 
 from features.lingxi.client import Account, LingxiError
+from features.lingxi.content_source import ContentFetchCoordinator, sanitize_url_for_display, validate_api_source
+from features.lingxi.instant_batch import LingxiInstantBatchRunner
 from features.lingxi.scheduler import LingxiScheduler, TaskError
 from workspace.accounts.login import AppCredentialError, AppLoginError
 from workspace.http_transport import RequestException
@@ -15,7 +18,7 @@ from workspace.ui_assets import render_ui_page
 
 
 def register_lingxi(app, coordinator, *, database, chat_fn=None):
-    """Assemble LingxiScheduler (1..1024 independent concurrency), wire hooks, and register routes."""
+    """Assemble LingxiScheduler (1..1024 independent concurrency), instant batch runner, and HTTP routes."""
     unified = coordinator.unified
     chat_call = chat_fn or coordinator.bindings.chat
 
@@ -91,16 +94,32 @@ def register_lingxi(app, coordinator, *, database, chat_fn=None):
             saved = unified.get_id(login_id)
             return saved.public() if saved else None
 
+    content_fetcher = ContentFetchCoordinator()
     lingxi_scheduler = LingxiScheduler(
         prepare_scheduled_chat,
         send_scheduled_chat,
         scheduled_account_info,
         storage=database,
+        accounts_provider=unified.public,
+        content_fetcher=content_fetcher,
+    )
+    instant_batch = LingxiInstantBatchRunner(
+        prepare_scheduled_chat,
+        send_scheduled_chat,
+        scheduled_account_info,
+        lambda: lingxi_scheduler.concurrency,
     )
     app.extensions['lingxi_scheduler'] = lingxi_scheduler
+    app.extensions['lingxi_batch_runner'] = instant_batch
+    test_semaphore = threading.Semaphore(4)
 
-    coordinator.register_logout_cleaner(lambda login_id, _phone: lingxi_scheduler.cancel_login(login_id))
+    def _cancel_login_all(login_id, _phone):
+        lingxi_scheduler.cancel_login(login_id)
+        instant_batch.cancel_login(login_id)
+
+    coordinator.register_logout_cleaner(_cancel_login_all)
     coordinator.register_maintain_busy(lambda login_id: lingxi_scheduler.busy_login(login_id))
+    coordinator.register_login_restored_hook(lingxi_scheduler.on_login_restored)
 
     @app.get('/lingxi')
     def lingxi_page():
@@ -128,15 +147,88 @@ def register_lingxi(app, coordinator, *, database, chat_fn=None):
             warning=lingxi_scheduler.warning,
             server_time=lingxi_scheduler.now().isoformat(),
             settings=lingxi_scheduler.settings(),
+            api_sync=lingxi_scheduler.api_sync_status(include_url=False),
         )
 
     @app.get('/api/lingxi/settings')
     def lingxi_settings():
-        return jsonify(settings=lingxi_scheduler.settings())
+        return jsonify(
+            settings=lingxi_scheduler.settings(),
+            api_sync=lingxi_scheduler.api_sync_status(include_url=True),
+        )
 
     @app.post('/api/lingxi/settings')
     def save_lingxi_settings():
-        return jsonify(settings=lingxi_scheduler.update_settings(request.get_json()), message='发送设置已保存并立即生效')
+        settings = lingxi_scheduler.update_settings(request.get_json())
+        return jsonify(
+            settings=settings,
+            api_sync=lingxi_scheduler.api_sync_status(include_url=True),
+            message='发送设置已保存并立即生效',
+        )
+
+    @app.post('/api/lingxi/settings/sync-now')
+    def sync_lingxi_settings_now():
+        summary = lingxi_scheduler.sync_from_api_now()
+        return jsonify(
+            api_sync=lingxi_scheduler.api_sync_status(include_url=True),
+            summary=summary,
+            message=summary.get('message') or '已完成 API 任务同步',
+        )
+
+    @app.post('/api/lingxi/content-source/test')
+    def test_lingxi_content_source():
+        payload = request.get_json()
+        purpose = payload.get('purpose', 'content')
+        if purpose not in ('content', 'schedule', 'feed'):
+            raise TaskError('测试用途参数无效。')
+        raw_source = payload.get('source') if isinstance(payload.get('source'), dict) else payload
+        source = validate_api_source(raw_source, purpose=purpose)
+        if not test_semaphore.acquire(blocking=False):
+            raise TaskError('同时进行的 API 测试请求过多，请稍候重试。', 429)
+        try:
+            if purpose == 'feed':
+                res = content_fetcher.resolve_feed(source, use_cache=False)
+                return jsonify(
+                    ok=True,
+                    purpose=purpose,
+                    url_display=sanitize_url_for_display(source['url']),
+                    items=res['items'],
+                    description=res['description'],
+                    updated_at=res['updated_at'],
+                    message=res['message'],
+                    http_status=res['http_status'],
+                    elapsed_ms=res['elapsed_ms'],
+                )
+            if purpose == 'schedule':
+                res = content_fetcher.resolve_schedule(source, use_cache=False)
+                return jsonify(
+                    ok=True,
+                    purpose=purpose,
+                    url_display=sanitize_url_for_display(source['url']),
+                    run_at=res['run_at'],
+                    title=res['title'],
+                    description=res['description'],
+                    item_id=res['item_id'],
+                    updated_at=res['updated_at'],
+                    http_status=res['http_status'],
+                    elapsed_ms=res['elapsed_ms'],
+                )
+            res = content_fetcher.resolve_content(source, use_cache=False)
+            return jsonify(
+                ok=True,
+                purpose=purpose,
+                url_display=sanitize_url_for_display(source['url']),
+                text=res['text'],
+                length=len(res['text']),
+                title=res['title'],
+                description=res['description'],
+                item_id=res['item_id'],
+                updated_at=res['updated_at'],
+                http_status=res['http_status'],
+                elapsed_ms=res['elapsed_ms'],
+            )
+        finally:
+            test_semaphore.release()
 
     @app.get('/api/lingxi/tasks/<task_id>')
     def lingxi_task_detail(task_id):
@@ -149,6 +241,18 @@ def register_lingxi(app, coordinator, *, database, chat_fn=None):
     def save_lingxi_task():
         ids = lingxi_scheduler.save(request.get_json())
         return jsonify(ids=ids, message='已保存灵犀定时发送任务')
+
+    @app.post('/api/lingxi/tasks/sync-schedule')
+    def sync_lingxi_task_schedules():
+        result = lingxi_scheduler.sync_schedule(request.get_json())
+        parts = []
+        if result['updated']:
+            parts.append(f'已更新 {result["updated"]} 项')
+        if result['unchanged']:
+            parts.append(f'无变化 {result["unchanged"]} 项')
+        if result['failed']:
+            parts.append(f'失败 {result["failed"]} 项（已保留原时间）')
+        return jsonify(**result, message='，'.join(parts) if parts else '没有待同步的 API 时间任务')
 
     @app.post('/api/lingxi/tasks/stop')
     def stop_lingxi_task():
@@ -174,6 +278,20 @@ def register_lingxi(app, coordinator, *, database, chat_fn=None):
     def delete_lingxi_tasks():
         ids = lingxi_scheduler.delete_batch(request.get_json())
         return jsonify(ids=ids, message=f'已删除 {len(ids)} 项任务及执行记录')
+
+    @app.post('/api/lingxi/chat/batch/start')
+    def start_lingxi_chat_batch():
+        batch = instant_batch.start(request.get_json())
+        return jsonify(batch=batch, message=f'已开始向 {batch["total"]} 个账号批量发送')
+
+    @app.get('/api/lingxi/chat/batch/<batch_id>')
+    def get_lingxi_chat_batch(batch_id):
+        return jsonify(batch=instant_batch.snapshot(batch_id))
+
+    @app.post('/api/lingxi/chat/batch/<batch_id>/stop')
+    def stop_lingxi_chat_batch(batch_id):
+        batch = instant_batch.stop(batch_id)
+        return jsonify(batch=batch, message='已停止未发出的账号，正在接收的回复将继续保留')
 
     @app.get('/api/status')
     def status():

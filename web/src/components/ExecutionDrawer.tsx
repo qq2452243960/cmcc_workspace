@@ -1,5 +1,6 @@
-import { Alert, Card, Collapse, Descriptions, Drawer, Empty, Flex, Spin, Tag, Typography } from 'antd';
-import type { LingxiAttempt, LingxiTask } from '../api/lingxi';
+import { ApiOutlined } from '@ant-design/icons';
+import { Alert, Card, Collapse, Descriptions, Drawer, Empty, Flex, Space, Spin, Tag, Typography } from 'antd';
+import type { LingxiAttempt, LingxiContentResolution, LingxiTask } from '../api/lingxi';
 import { formatBeijingTime } from '../core/format';
 import { TaskStateTag } from './StatusBadge';
 
@@ -11,6 +12,63 @@ export interface ExecutionDrawerProps {
   task: LingxiTask | null;
   error?: string;
   onClose: () => void;
+}
+
+function ResolutionBlock({ resolution, label = '本轮实际发送内容' }: { resolution: LingxiContentResolution; label?: string }) {
+  const sourceTag =
+    resolution.source === 'api'
+      ? { color: 'success', text: 'API 实时获取' }
+      : resolution.source === 'fallback'
+        ? { color: 'warning', text: '兜底降级发送' }
+        : resolution.source === 'failed'
+          ? { color: 'error', text: 'API 获取失败' }
+          : { color: 'default', text: '手动内容' };
+
+  return (
+    <Flex vertical gap={6}>
+      <Flex align="center" justify="space-between" wrap gap={6}>
+        <Space size={6} wrap>
+          <Text strong style={{ fontSize: 12 }}>
+            {label}
+          </Text>
+          <Tag color={sourceTag.color} variant="filled" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+            {sourceTag.text}
+          </Tag>
+          {resolution.cache_hit && (
+            <Tag color="cyan" variant="filled" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+              合并复用
+            </Tag>
+          )}
+        </Space>
+        <Text type="secondary" className="tabular-nums" style={{ fontSize: 11 }}>
+          {resolution.fetched_at ? formatBeijingTime(resolution.fetched_at, 'dateTimeSeconds') : ''}
+          {resolution.elapsed_ms > 0 ? ` · ${resolution.elapsed_ms}ms` : ''}
+        </Text>
+      </Flex>
+      {resolution.error && (
+        <Alert
+          type={resolution.fallback_used ? 'warning' : 'error'}
+          showIcon
+          title={resolution.error}
+        />
+      )}
+      {resolution.text && (
+        <Paragraph
+          copyable={{ text: resolution.text }}
+          style={{
+            marginBottom: 0,
+            padding: 10,
+            borderRadius: 6,
+            background: 'var(--theme-raised)',
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+          }}
+        >
+          {resolution.text}
+        </Paragraph>
+      )}
+    </Flex>
+  );
 }
 
 function AttemptCard({ attempt }: { attempt: LingxiAttempt }) {
@@ -160,7 +218,7 @@ export function ExecutionDrawer({ open, loading, task, error, onClose }: Executi
                     </Text>
                   )}
                 </Flex>
-                <Flex align="center" gap={6}>
+                <Flex align="center" gap={6} wrap>
                   <Tag variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
                     {task.repeat_count} 次 · 间隔 {task.interval} 秒
                   </Tag>
@@ -170,20 +228,101 @@ export function ExecutionDrawer({ open, loading, task, error, onClose }: Executi
                   <TaskStateTag state={task.state} />
                 </Flex>
               </Flex>
+              {task.title && <Text strong>{task.title}</Text>}
               {task.message && <Text type="secondary">{task.message}</Text>}
-              <Paragraph
-                copyable={{ text: task.content }}
-                style={{
-                  marginBottom: 0,
-                  padding: 10,
-                  borderRadius: 6,
-                  background: 'var(--theme-raised)',
-                  whiteSpace: 'pre-wrap',
-                  wordBreak: 'break-word',
-                }}
-              >
-                {task.content}
-              </Paragraph>
+
+              {(task.content_mode === 'api' || task.time_mode === 'api') && (
+                <Descriptions
+                  size="small"
+                  column={1}
+                  items={[
+                    ...(task.content_mode === 'api' && task.content_source_summary
+                      ? [
+                          {
+                            key: 'content_api',
+                            label: '内容 API',
+                            children: (
+                              <Space size={6} wrap>
+                                <Tag color="blue" variant="filled" icon={<ApiOutlined />} style={{ marginInlineEnd: 0 }}>
+                                  {task.content_source_summary.method}
+                                </Tag>
+                                <Text style={{ wordBreak: 'break-all', fontSize: 12 }}>
+                                  {task.content_source_summary.url_display}
+                                </Text>
+                                {task.content_source_summary.fetch_before_seconds && (
+                                  <Text type="secondary" style={{ fontSize: 12 }}>
+                                    提前 {task.content_source_summary.fetch_before_seconds}s
+                                  </Text>
+                                )}
+                              </Space>
+                            ),
+                          },
+                        ]
+                      : []),
+                    ...(task.time_mode === 'api' && task.schedule_source_summary
+                      ? [
+                          {
+                            key: 'schedule_api',
+                            label: '时间 API',
+                            children: (
+                              <Text style={{ wordBreak: 'break-all', fontSize: 12 }}>
+                                {task.schedule_source_summary.method} {task.schedule_source_summary.url_display}
+                                {task.schedule_resolution?.synced_at
+                                  ? `（最近同步 ${formatBeijingTime(task.schedule_resolution.synced_at, 'dateTimeSeconds')}）`
+                                  : ''}
+                              </Text>
+                            ),
+                          },
+                        ]
+                      : []),
+                  ]}
+                />
+              )}
+
+              {task.content_resolution ? (
+                <ResolutionBlock resolution={task.content_resolution} />
+              ) : task.content ? (
+                <Paragraph
+                  copyable={{ text: task.content }}
+                  style={{
+                    marginBottom: 0,
+                    padding: 10,
+                    borderRadius: 6,
+                    background: 'var(--theme-raised)',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {task.content}
+                </Paragraph>
+              ) : (
+                <Text type="secondary">执行前将从配置的 HTTPS API 实时获取发送内容。</Text>
+              )}
+
+              {task.description && (
+                <Collapse
+                  size="small"
+                  items={[
+                    {
+                      key: 'activity-desc',
+                      label: '活动说明描述',
+                      children: (
+                        <Paragraph
+                          copyable={{ text: task.description }}
+                          style={{
+                            marginBottom: 0,
+                            whiteSpace: 'pre-wrap',
+                            wordBreak: 'break-word',
+                            fontSize: 12,
+                          }}
+                        >
+                          {task.description}
+                        </Paragraph>
+                      ),
+                    },
+                  ]}
+                />
+              )}
             </Flex>
           </Card>
 
@@ -214,6 +353,9 @@ export function ExecutionDrawer({ open, loading, task, error, onClose }: Executi
                           <Text type="secondary" className="tabular-nums">
                             执行轮次：{formatBeijingTime(run.run_at, 'dateTimeSeconds', { invalidFallback: '—' })}
                           </Text>
+                          {run.content_resolution && (
+                            <ResolutionBlock resolution={run.content_resolution} label="该轮实际发送内容" />
+                          )}
                           {run.attempts.map((attempt) => (
                             <AttemptCard
                               key={`${run.run_at}-${attempt.index}`}

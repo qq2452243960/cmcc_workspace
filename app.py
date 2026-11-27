@@ -115,7 +115,8 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     coordinator.register_builtin_domain_hooks(platforms)
 
     # Stage 4: Scheduler feature gates, navigation issue summary, and background session maintenance.
-    features.bind_scheduler('lingxi', lingxi_scheduler, background=('tick',), workers=('_worker', '_send_one'))
+    features.bind_scheduler('lingxi', lingxi_scheduler, background=('tick',), workers=('_worker', '_send_one', '_run_api_sync'))
+    features.bind_scheduler('lingxi', app.extensions['lingxi_batch_runner'], workers=('_run_one',))
     features.bind_scheduler('checkin', checkin_scheduler, background=('tick', 'check_startup', '_enqueue'), workers=('_perform', '_refresh'))
     features.bind_scheduler('checkin', checkin_beans, background=('tick', 'queue'), workers=('_perform_tasks',))
     features.bind_scheduler('monthly-coupon', monthly_scheduler, background=('tick', 'check_startup', '_queue'), workers=('_perform',))

@@ -22,6 +22,37 @@ export type ChatStreamEvent =
   | { type: 'done' }
   | { type: 'error'; message: string; authentication?: boolean };
 
+export interface LingxiInstantBatchItem {
+  login_id: string;
+  account_name: string;
+  phone_masked: string;
+  status: 'waiting' | 'preparing' | 'receiving' | 'success' | 'failed' | 'cancelled' | string;
+  sent_at: string | null;
+  finished_at: string | null;
+  text: string;
+  cards: string[];
+  truncated: boolean;
+  error: string;
+}
+
+export interface LingxiInstantBatch {
+  id: string;
+  state: 'running' | 'stopping' | 'completed' | 'partial' | 'failed' | 'cancelled' | 'interrupted' | string;
+  title: string;
+  content: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
+  total: number;
+  waiting_count: number;
+  sending_count: number;
+  success_count: number;
+  failed_count: number;
+  cancelled_count: number;
+  items: LingxiInstantBatchItem[];
+}
+
 export function fetchChatStatus(loginId: string): Promise<ChatAccountState> {
   const qs = loginId ? `?login_id=${encodeURIComponent(loginId)}` : '';
   return apiRequest<ChatAccountState>(`/api/status${qs}`);
@@ -35,6 +66,37 @@ export function startNewConversation(loginId: string): Promise<{ ok: boolean }> 
   return apiRequest<{ ok: boolean }>('/api/conversation/new', {
     body: { login_id: loginId },
   });
+}
+
+export function startLingxiChatBatch(payload: {
+  login_ids: string[];
+  content: string;
+  title?: string;
+  description?: string;
+}): Promise<{ batch: LingxiInstantBatch; message: string }> {
+  return apiRequest<{ batch: LingxiInstantBatch; message: string }>('/api/lingxi/chat/batch/start', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function fetchLingxiChatBatch(
+  batchId: string,
+  signal?: AbortSignal,
+): Promise<{ batch: LingxiInstantBatch }> {
+  return apiRequest<{ batch: LingxiInstantBatch }>(
+    `/api/lingxi/chat/batch/${encodeURIComponent(batchId)}`,
+    { signal },
+  );
+}
+
+export function stopLingxiChatBatch(
+  batchId: string,
+): Promise<{ batch: LingxiInstantBatch; message: string }> {
+  return apiRequest<{ batch: LingxiInstantBatch; message: string }>(
+    `/api/lingxi/chat/batch/${encodeURIComponent(batchId)}/stop`,
+    { method: 'POST', body: {} },
+  );
 }
 
 export async function streamChatMessage(

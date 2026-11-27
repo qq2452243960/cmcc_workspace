@@ -19,6 +19,7 @@ SHUTDOWN_COMPONENTS = (
     ('update_checker', 'shutdown'),
     ('session_maintenance', 'stop'),
     ('lingxi_scheduler', 'shutdown'),
+    ('lingxi_batch_runner', 'shutdown'),
     ('checkin_scheduler', 'shutdown'),
     ('monthly_coupon_scheduler', 'shutdown'),
     ('star_day_scheduler', 'shutdown'),

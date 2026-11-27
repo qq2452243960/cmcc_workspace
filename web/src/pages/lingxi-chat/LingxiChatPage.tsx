@@ -1,4 +1,5 @@
 import {
+  ApiOutlined,
   PlusOutlined,
   ReloadOutlined,
   SendOutlined,
@@ -32,6 +33,7 @@ import { safeStorageGet, safeStorageSet } from '../../core/storage';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { useVisibilityPoll } from '../../shell/hooks/useVisibilityPoll';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
+import { BatchApiSendDrawer } from './BatchApiSendDrawer';
 
 const { Paragraph, Text, Title } = Typography;
 
@@ -86,6 +88,7 @@ export function LingxiChatPage() {
   const [chatFeedback, setChatFeedback] = useState('');
   const [draft, setDraft] = useState('');
   const [histories, setHistories] = useState<Record<string, ChatMessage[]>>({});
+  const [batchDrawerOpen, setBatchDrawerOpen] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollBoxRef = useRef<HTMLDivElement | null>(null);
@@ -405,7 +408,14 @@ export function LingxiChatPage() {
               多账号独立会话，回复以流式方式逐步呈现，支持随时停止。
             </Text>
           </div>
-          <Space>
+          <Space wrap>
+            <Button
+              icon={<ApiOutlined />}
+              disabled={accounts.length === 0 || streaming || switching}
+              onClick={() => setBatchDrawerOpen(true)}
+            >
+              API 批量群发
+            </Button>
             <Button
               icon={<ReloadOutlined />}
               disabled={streaming || switching}
@@ -626,6 +636,31 @@ export function LingxiChatPage() {
           </Card>
         </div>
       </Flex>
+
+      <BatchApiSendDrawer
+        open={batchDrawerOpen}
+        accounts={accounts}
+        activeLoginId={selectedId || chosenId}
+        onClose={() => setBatchDrawerOpen(false)}
+        onSyncReplyToChat={(loginId, userText, replyText, cards) => {
+          const parsedCards: ChatCardItem[] = cards.map((raw) => {
+            try {
+              return { kind: 'Card', content: JSON.parse(raw) };
+            } catch {
+              return { kind: 'Card', content: raw };
+            }
+          });
+          setHistories((prev) => ({
+            ...prev,
+            [loginId]: [
+              ...(prev[loginId] ?? []),
+              { id: `bu-${Date.now()}`, role: 'user', text: userText, cards: [] },
+              { id: `ba-${Date.now() + 1}`, role: 'assistant', text: replyText, cards: parsedCards },
+            ],
+          }));
+          window.setTimeout(() => scrollToBottomIfNear(true), 0);
+        }}
+      />
     </WorkspaceShell>
   );
 }

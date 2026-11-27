@@ -284,7 +284,7 @@ class RecoveryIntegrationTests(unittest.TestCase):
             self.assertEqual(self.pool.credentials(self.saved.id)['cookie'], cookie)
             account = self.http.get('/api/coupons/accounts').get_json()['accounts'][0]
             self.assertEqual(account['status'], 'active')
-            with patch('app.CouponClient.query', return_value={
+            with patch('features.coupons.use.CouponClient.query', return_value={
                     'items': [], 'page': 1, 'total': 0, 'has_more': False}) as query:
                 response = self.http.get('/api/coupons?login_id='+self.saved.id)
             self.assertEqual(response.status_code, 200)
@@ -304,6 +304,7 @@ class RecoveryIntegrationTests(unittest.TestCase):
             self.app.extensions['session_maintenance'].tick()
         exchange_call.assert_called_once()
         self.assertEqual(self.saved.status, 'active')
+        self.assertEqual(self.saved.token, 'new-lingxi-token')
 
     @patch('app.verify_token', side_effect=LingxiError('temporary business failure', authentication=False))
     def test_lingxi_failure_does_not_disable_other_features_or_request_login(self, verify):

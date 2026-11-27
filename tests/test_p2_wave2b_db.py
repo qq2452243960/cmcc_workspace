@@ -209,9 +209,16 @@ class PersistentSqliteStorageTests(unittest.TestCase):
         fake_server.close.assert_called_once()
         self.assertIsNone(db._conn)
 
-        # Verify app.py and desktop.py shutdown sequences close app.extensions['database'].
-        self.assertIn("application.extensions['database'].close()", (ROOT / 'app.py').read_text('utf-8'))
-        self.assertIn("app.extensions['database'].close()", (ROOT / 'desktop.py').read_text('utf-8'))
+        # Verify CLI, desktop, and Android shutdown paths delegate to workspace.lifecycle.stop_runtime_services.
+        from workspace.lifecycle import stop_runtime_services
+        for rel in ('app.py', 'desktop.py', 'workspace/clients/android_runtime.py'):
+            self.assertIn('stop_runtime_services(', (ROOT / rel).read_text('utf-8'), rel)
+        self.assertIn('database.close', (ROOT / 'workspace/lifecycle.py').read_text('utf-8'))
+        direct_db = DatabaseLoginStorage(self.db_path)
+        self.addCleanup(direct_db.close)
+        self.assertIsNotNone(direct_db._conn)
+        stop_runtime_services(SimpleNamespace(extensions={'database': direct_db}))
+        self.assertIsNone(direct_db._conn)
 
 
 class LoadErrorProtectionTests(unittest.TestCase):

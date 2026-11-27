@@ -28,7 +28,7 @@
    - **决策 A（`R-C04`）**：彻底移除 Docker 伪造 `Host`+`peer.is_private` 提权；
    - **决策 B（`R-M18`）**：Ed25519 插件验签默认 fail-closed（本地开发需 `LINGXI_ALLOW_UNSIGNED_PACKAGES=1`），任何情况下禁止未签名包覆盖内置活动 ID；
    - **决策 C（`R-M16`）**：`index-private-web_a54cc0c.js` 迁入哈希锁 CSP 隐藏沙箱 iframe `/static/coupon-risk.html` + 严格 MIME/`sandbox` CSP + 零本机 `Origin`/`Referer` 外泄 + 预留 `LINGXI_COUPON_RISK_JS_SHA256` 校验钩子；
-   - **决策 D（`R-M27`）**：收敛 `recharge/app.py` 并发封顶 8 与 8 个常规调度器共享 16 线程池（抢购池 `checkin`/`star_day`/`flash` 与 `LingxiScheduler` 1–1024 并发保持完全独立），大文件结构拆分留作独立后续重构 PR；
+   - **决策 D（`R-M27`）**：前期已完成 `recharge/app.py` 并发封顶 8 与 8 个常规调度器共享 16 线程池（抢购池 `checkin`/`star_day`/`flash` 与 `LingxiScheduler` 1–1024 并发保持完全独立）；**剩余的 `app.py` 与 5 个超过 1,000 行前端 TSX 文件结构性拆分已于 2026-11-27 在独立分支 `refactor/r-m27-modularization` 完成并通过 Independent Verifier 独立核验（详见 [`fix/R-M27_REFACTOR_REPORT.md`](./R-M27_REFACTOR_REPORT.md)）**；
    - **决策 E（`R-M30`）**：完整保留 `static/` 目录，仅移除服务端 `Pillow`（迁移至 `requirements-desktop.txt`，`partner_qr` 改纯 Python `SvgPathFillImage`）、Docker 侧排除 `desktop.py`/根 `package*.json`/`wheel-0.0.8/`（仓库侧 `wheel-0.0.8/` 与 `wheel_runtime.js` 完好保留）。
 3. **无副作用与用户文件保护**：全程仅使用临时 SQLite 数据库与模拟凭据，未执行任何真实充值、支付、领券、权益领取或短信发送操作；用户原有未提交文件 `fix/PROJECT_AUDIT_REPORT_ROUND2.md` 与 `fix/REMEDIATION_PLAN.md` 保持零改动；原报告 `fix/PROJECT_AUDIT_REPORT.md` L34、L144、L291 三处勘误已完成更正。
 
@@ -148,6 +148,6 @@
 
 1. **`R-M16` `index-private-web_a54cc0c.js` SHA-256 哈希固化（决策 C）**：当前已落实隐藏沙箱 iframe `/static/coupon-risk.html`（哈希锁 CSP）、严格 MIME/`sandbox` CSP、零本机 `Origin`/`Referer` 外泄，并预留 `RISK_SCRIPT_SHA256` 与 `LINGXI_COUPON_RISK_JS_SHA256` 校验钩子；待后续实网核对官方稳定哈希后，可将该常量固化以启用强完整性阻断。
 2. **`R-M18` 官方插件验签公钥分发（决策 B）**：当前已切换默认 fail-closed（未配置公钥时默认拒绝 Web 上传未签名插件，本地开发调试需显式设置 `LINGXI_ALLOW_UNSIGNED_PACKAGES=1`）；后续发版如需支持官方签名插件在线安装，可配置 `LINGXI_PACKAGE_PUBLIC_KEY` 或内置 `workspace/package_signing_public.pem`。
-3. **`R-M27` 超大文件结构性拆分（决策 D）**：本轮已完成高收益的线程池收敛与并发封顶；`app.py` 与 5 个超过 1,000 行的前端 TSX 文件拆分按约定留作独立后续重构 PR，避免与缺陷修复耦合。
+3. ~~**`R-M27` 超大文件结构性拆分（决策 D）**~~（**已完成并独立核验**）：`app.py`（1,670 → 189 行，`create_app` CC 480 → 6，三端生命周期收口至 `workspace/lifecycle.py`）与 5 个超大前端 TSX 文件（`StarDayPage` 1,568 → 235 行、`AccountManagerCore` 1,480 → 168 行、`RechargePage` 1,463 → 200 行、`PlatformsPage` 1,341 → 206 行、`CouponUseModal` 1,216 → 202 行）已完成结构性拆分，且经 Independent Verifier 独立核验通过（2,347 项自动化测试、Vite 分包审计、Android staging 与 Docker Smoke 全部通过），详见 [`fix/R-M27_REFACTOR_REPORT.md`](./R-M27_REFACTOR_REPORT.md)。
 4. **原生平台验证待补齐**：Windows、macOS、Android 真机及打包验证均已在第四节明确标记为未在原生环境实测，建议在各自平台发版前执行对应验证清单。
 5. **本地临时验证 Docker 镜像**：验收期间本地构建了 `lingxi-workspace:smoke`、`lingxi-workspace:p0-verify`、`lingxi-workspace:final-verify`，可按需通过 `docker rmi` 清理。

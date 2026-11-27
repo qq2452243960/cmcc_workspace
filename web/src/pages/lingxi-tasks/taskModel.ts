@@ -1,4 +1,5 @@
 import type { LingxiTask, LingxiTaskAdjustPayload, LingxiTaskSavePayload } from '../../api/lingxi';
+import { formatBeijingTime as formatBeijingTimeCore } from '../../core/format';
 
 export const ACTIVE_STATES = new Set([
   'preparing',
@@ -88,19 +89,8 @@ export function defaultNextBeijing10AM(now = Date.now()): Date {
 }
 
 export function formatBeijingTime(value?: string | null, millis = false): string {
-  if (!value) return '—';
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) return '—';
-  return date.toLocaleString('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    hour12: false,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    ...(millis ? { fractionalSecondDigits: 3 as const } : {}),
+  return formatBeijingTimeCore(value, millis ? 'dateTimeMillis' : 'dateTimeSeconds', {
+    invalidFallback: '—',
   });
 }
 

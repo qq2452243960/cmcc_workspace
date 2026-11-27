@@ -8,6 +8,8 @@ import threading
 
 from werkzeug.wrappers import Request, Response
 
+from workspace.lifecycle import start_runtime_services, stop_runtime_services
+
 _server = None
 _app = None
 
@@ -57,31 +59,9 @@ def start(files_dir):
     _server = create_server(app, host='127.0.0.1', port=0, threads=32, channel_timeout=240)
     app.extensions['network_settings'].attach(_server.effective_port,[('127.0.0.1',_server.effective_port)],override='android')
     threading.Thread(target=_server.run, daemon=True, name='android-http').start()
-    for key in ('session_maintenance', 'lingxi_scheduler', 'checkin_scheduler', 'monthly_coupon_scheduler', 'star_day_scheduler', 'net_age_surprise_scheduler', 'platform_manager', 'update_checker'):
-        app.extensions[key].start()
-    app.extensions['recharge_app'].extensions['scheduler'].start()
+    start_runtime_services(app)
     return json.dumps({'url': f'http://127.0.0.1:{_server.effective_port}/', 'token': token})
 
 
 def stop():
-    logger = logging.getLogger(__name__)
-    steps = []
-    if _app is not None:
-        steps.append(('session_maintenance', lambda: _app.extensions['session_maintenance'].stop()))
-        for key in ('lingxi_scheduler', 'checkin_scheduler', 'monthly_coupon_scheduler', 'star_day_scheduler', 'net_age_surprise_scheduler', 'platform_manager', 'update_checker'):
-            steps.append((key, lambda k=key: _app.extensions[k].shutdown()))
-        steps.append(('recharge_scheduler', lambda: _app.extensions['recharge_app'].extensions['scheduler'].stop()))
-        regular_executor = _app.extensions.get('regular_executor')
-        if regular_executor is not None:
-            steps.append(('regular_executor', lambda pool=regular_executor: pool.shutdown(wait=False, cancel_futures=True)))
-    if _server is not None:
-        steps.append(('server', _server.close))
-    if _app is not None:
-        database = _app.extensions.get('database') or getattr(_app.extensions.get('unified_logins'), 'storage', None)
-        if database is not None:
-            steps.append(('database', database.close))
-    for name, action in steps:
-        try:
-            action()
-        except Exception:
-            logger.exception('停止移动端组件失败：%s', name)
+    stop_runtime_services(_app, server=_server, label='移动端', logger=logging.getLogger(__name__))

@@ -33,53 +33,21 @@ import type {
 } from '../../api/coupons';
 import type { AccountPublic, CouponReminderAccount } from '../../api/types';
 import { AccountRail } from '../../components/AccountRail';
+import { formatBeijingTime } from '../../core/format';
 import { ApiError } from '../../core/http';
 import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../core/events';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
+import {
+  CATEGORIES,
+  COUPON_STATES,
+  LOGIN_REQUIRED_CODES,
+  USE_NAMES,
+} from './couponConstants';
 import { CouponUseModal } from './CouponUseModal';
 import type { CouponModalMode } from './CouponUseModal';
 
 const { Paragraph, Text, Title } = Typography;
-
-const CATEGORIES: Record<string, string> = { fee: '话费券', flow: '流量券', other: '其他卡券' };
-const COUPON_STATES: Record<string, string> = {
-  available: '可使用',
-  used: '已使用',
-  expired: '已过期',
-  unavailable: '不可使用',
-  invalid: '已失效',
-  '官方状态 9': '已锁定／占用',
-};
-const USE_NAMES: Record<string, string> = {
-  exchange: '兑换话费',
-  recharge: '充值使用',
-  rights: '兑换流量',
-  flow: '兑换流量',
-};
-const LOGIN_REQUIRED_CODES = new Set([
-  'ALIPAY_RELOGIN_REQUIRED',
-  'APP_LOGIN_REQUIRED',
-  'APP_SESSION_EXPIRED',
-  'COUPON_LOGIN_REQUIRED',
-  '500003',
-  '531022',
-]);
-
-function formatDate(value?: string | number | null): string {
-  if (!value) return '—';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  return new Intl.DateTimeFormat('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(date);
-}
 
 function amountText(item: CouponItem): string {
   return item.amount ? `${item.amount}${item.unit || ''}` : '—';
@@ -301,7 +269,7 @@ export function CouponsPage() {
         setQueryFailed(false);
         setReloginNeeded(false);
         setNotices(null);
-        setSyncText(`北京时间 · 最近查询 ${formatDate(Date.now())}`);
+        setSyncText(`北京时间 · 最近查询 ${formatBeijingTime(Date.now(), 'dateTimeMinutes')}`);
       } catch (error) {
         if (!mountedRef.current || ver !== requestVersionRef.current) return;
         if (error instanceof ApiError) {
@@ -568,7 +536,7 @@ export function CouponsPage() {
       width: 148,
       render: (v?: string) => (
         <Text type="secondary" className="tabular-nums ws-nowrap" style={{ fontSize: 12 }}>
-          {formatDate(v)}
+          {formatBeijingTime(v, 'dateTimeMinutes')}
         </Text>
       ),
     },
@@ -666,7 +634,7 @@ export function CouponsPage() {
             items={[
               {
                 key: 'notices',
-                label: `官方公告${notices.checked_at ? ` · 同步于 ${formatDate(notices.checked_at * 1000)}` : ''}`,
+                label: `官方公告${notices.checked_at ? ` · 同步于 ${formatBeijingTime(notices.checked_at * 1000, 'dateTimeMinutes')}` : ''}`,
                 children: (
                   <Flex vertical gap={8}>
                     {notices.message && <Text type="secondary">{notices.message}</Text>}
@@ -940,7 +908,7 @@ export function CouponsPage() {
                                   <Flex align="center" justify="space-between" gap={8} wrap>
                                     <Space size={6} wrap>
                                       <Text type="secondary" className="tabular-nums" style={{ fontSize: 12 }}>
-                                        至 {formatDate(item.expires_at)}
+                                        至 {formatBeijingTime(item.expires_at, 'dateTimeMinutes')}
                                       </Text>
                                       <Tag color={statusColor} variant="filled" style={{ marginInlineEnd: 0 }}>
                                         {statusLabel}
@@ -1016,7 +984,7 @@ export function CouponsPage() {
               </Descriptions.Item>
               <Descriptions.Item label="来源">{detailItem.source || '—'}</Descriptions.Item>
               <Descriptions.Item label="有效期至">
-                {formatDate(detailItem.expires_at)}
+                {formatBeijingTime(detailItem.expires_at, 'dateTimeMinutes')}
               </Descriptions.Item>
             </Descriptions>
             <Paragraph type="secondary" style={{ marginBottom: 0 }}>

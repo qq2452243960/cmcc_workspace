@@ -1,0 +1,96 @@
+"""HTTP security middleware: workspace CSRF, exact-scheme Origin, JSON guard, and CSP headers."""
+from __future__ import annotations
+
+import hmac
+import secrets
+
+from flask import jsonify, request, session
+
+from workspace.platform_manager import PACKAGE_UPLOAD_PATH
+from workspace.ui_assets import apply_ui_response_headers
+
+CSRF_EXEMPT_DESKTOP_PATHS = frozenset(('/_desktop/open', '/_desktop/quit'))
+CSRF_EXEMPT_PREFIXES = ('/coupon-verification/', '/login-verification/')
+
+
+def workspace_csrf_token() -> str:
+    token = session.get('workspace_csrf_token')
+    if not isinstance(token, str) or not token:
+        token = secrets.token_urlsafe(32)
+        session['workspace_csrf_token'] = token
+    return token
+
+
+def register_security_middleware(app) -> None:
+    """Register CSRF/Origin/JSON before_request guard and CSP after_request headers.
+
+    Must be called AFTER FeatureControl(app, database) installs its gate so disabled
+    features return 423 / 410 before CSRF or JSON validation runs.
+    """
+    app.add_template_global(workspace_csrf_token, name='workspace_csrf_token')
+    app.add_template_global(workspace_csrf_token, name='csrf_token')
+
+    @app.get('/api/csrf')
+    def workspace_csrf():
+        response = jsonify(csrf_token=workspace_csrf_token())
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @app.before_request
+    def local_network_access():
+        origin = request.headers.get('Origin')
+        expected_origin = request.host_url.rstrip('/')
+        if origin and origin.rstrip('/') != expected_origin:
+            return jsonify(error='请求来源不正确。'), 403
+        if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+            csrf_exempt = (
+                (request.method == 'POST' and request.path in CSRF_EXEMPT_DESKTOP_PATHS)
+                or request.path.startswith(CSRF_EXEMPT_PREFIXES)
+            )
+            if not csrf_exempt:
+                expected_csrf = session.get('workspace_csrf_token', '')
+                provided_csrf = request.headers.get('X-CSRF-Token', '')
+                if (
+                    not isinstance(expected_csrf, str)
+                    or not expected_csrf
+                    or not provided_csrf
+                    or not hmac.compare_digest(expected_csrf, provided_csrf)
+                ):
+                    return jsonify(error='页面安全校验已过期，请重试。', code='CSRF_REJECTED'), 403
+        if request.method == 'POST':
+            if request.path == PACKAGE_UPLOAD_PATH:
+                if not origin or origin.rstrip('/') != expected_origin:
+                    return jsonify(error='请求来源不正确。'), 403
+                return None  # The local package endpoint accepts a bounded ZIP body.
+            if request.path.startswith(CSRF_EXEMPT_PREFIXES):
+                return None  # The fixed verification gateway validates its SDK form bodies.
+            if not request.is_json:
+                return jsonify(error='请使用 JSON 请求。'), 415
+            if not isinstance(request.get_json(silent=True), dict):
+                return jsonify(error='请使用 JSON 对象。'), 400
+
+    @app.after_request
+    def headers(response):
+        response.headers['Cache-Control'] = 'no-store'
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['Referrer-Policy'] = 'no-referrer'
+        response.headers['Content-Security-Policy'] = (
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "connect-src 'self'; img-src 'self' data: https:; frame-ancestors 'none'"
+        )
+        if request.path.startswith(CSRF_EXEMPT_PREFIXES):
+            response.headers['Content-Security-Policy'] = (
+                "default-src 'none'; sandbox; frame-ancestors 'none'"
+            )
+        elif request.path in ('/static/coupon-captcha.html', '/static/login-captcha.html'):
+            response.headers['Content-Security-Policy'] = (
+                "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'self'"
+            )
+        elif request.path == '/static/coupon-risk.html':
+            response.headers['Content-Security-Policy'] = (
+                "default-src 'none'; script-src 'self' 'sha256-jaXSMZkH6ElxynB94tatvuV5ECHT5Cc1Pbwl6nn3qK8='; "
+                "connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; object-src 'none'"
+            )
+        apply_ui_response_headers(response)
+        return response

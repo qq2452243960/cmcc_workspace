@@ -7,6 +7,7 @@ import uuid
 from urllib.parse import unquote,urljoin,urlsplit
 
 import qrcode
+from qrcode.image.svg import SvgPathFillImage
 
 from workspace.http_transport import requests
 from .client import CheckinError
@@ -65,8 +66,9 @@ class PartnerQr:
             if not data.get('codeContent') or not all(key in data for key in ('t','ck')):
                 raise CheckinError('淘宝暂未允许生成二维码，请完成官方要求的验证。','VERIFICATION_REQUIRED',409)
             self.ticket=data
-            image=BytesIO();qrcode.make(self.ticket['codeContent']).save(image,format='PNG')
-            return 'data:image/png;base64,'+base64.b64encode(image.getvalue()).decode()
+            image=BytesIO()
+            qrcode.make(self.ticket['codeContent'],image_factory=SvgPathFillImage).save(image)
+            return f'data:image/svg+xml;base64,{base64.b64encode(image.getvalue()).decode("ascii")}'
         self.client.headers['Referer']='https://passport.baidu.com/v2/?login'
         result=json_reply(self._request('GET','https://passport.baidu.com/v2/api/getqrcode',params={
             'lp':'pc','qrloginfrom':'pc','gid':self.guid,'tpl':'map','apiver':'v3','callback':'__partner_cb'}))

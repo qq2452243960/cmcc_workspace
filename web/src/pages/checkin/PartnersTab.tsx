@@ -70,19 +70,28 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
   const accountId = account?.id ?? '';
   const accountIdRef = useRef(accountId);
   accountIdRef.current = accountId;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const mountedRef = useRef(true);
+  const loadGenRef = useRef(0);
+  const qrGenRef = useRef(0);
+  const opGenRef = useRef(0);
 
   useEffect(() => {
     if (initialService) setImportService(initialService);
   }, [initialService]);
 
   const stopQr = useCallback(async () => {
+    qrGenRef.current += 1;
     if (pollTimerRef.current !== null) {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
     const previous = flowRef.current;
     flowRef.current = null;
-    setQrFlow(null);
+    if (mountedRef.current) {
+      setQrFlow(null);
+    }
     if (previous) {
       try {
         await cancelPartnerQr(previous.flow_id);
@@ -92,10 +101,27 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
     }
   }, []);
 
-  const mountedRef = useRef(true);
-  const loadGenRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadGenRef.current += 1;
+      qrGenRef.current += 1;
+      opGenRef.current += 1;
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      const previous = flowRef.current;
+      flowRef.current = null;
+      if (previous) {
+        void cancelPartnerQr(previous.flow_id).catch(() => {});
+      }
+    };
+  }, []);
 
   const loadPartners = useCallback(async () => {
+    if (!mountedRef.current || !activeRef.current) return;
     const targetId = accountIdRef.current;
     const gen = ++loadGenRef.current;
     if (!targetId) {
@@ -105,10 +131,22 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
     }
     try {
       const data = await fetchPartnerLogins(targetId);
-      if (!mountedRef.current || loadGenRef.current !== gen || accountIdRef.current !== targetId) return;
+      if (
+        !mountedRef.current
+        || !activeRef.current
+        || loadGenRef.current !== gen
+        || accountIdRef.current !== targetId
+      ) {
+        return;
+      }
       setModel(data);
     } catch (error) {
-      if (mountedRef.current && loadGenRef.current === gen && accountIdRef.current === targetId) {
+      if (
+        mountedRef.current
+        && activeRef.current
+        && loadGenRef.current === gen
+        && accountIdRef.current === targetId
+      ) {
         setFeedback({
           type: 'error',
           text: error instanceof Error ? error.message : '合作方登录态读取失败。',
@@ -118,24 +156,36 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
   }, []);
 
   useEffect(() => {
-    mountedRef.current = true;
     loadGenRef.current += 1;
+    opGenRef.current += 1;
     void stopQr();
     setModel(null);
+    setBusy(false);
     setImportText('');
     setFeedback(null);
     if (active && accountId) {
       void loadPartners();
     }
     return () => {
-      mountedRef.current = false;
       loadGenRef.current += 1;
-      void stopQr();
+      qrGenRef.current += 1;
+      opGenRef.current += 1;
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      const previous = flowRef.current;
+      flowRef.current = null;
+      if (previous) {
+        void cancelPartnerQr(previous.flow_id).catch(() => {});
+      }
     };
   }, [active, accountId, loadPartners, stopQr]);
 
   const handleUpdate = async (service: string, text?: string) => {
-    if (busy || flowRef.current || !accountId) return;
+    if (busy || flowRef.current || !accountId || !activeRef.current) return;
+    const targetId = accountId;
+    const opGen = ++opGenRef.current;
     setBusy(true);
     setFeedback({
       type: 'info',
@@ -144,14 +194,26 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
     try {
       const result =
         text === undefined
-          ? await checkPartnerLogin(accountId, service)
-          : await importPartnerLogin(accountId, service, text);
-      if (accountIdRef.current !== accountId) return;
+          ? await checkPartnerLogin(targetId, service)
+          : await importPartnerLogin(targetId, service, text);
+      if (
+        !mountedRef.current
+        || !activeRef.current
+        || opGenRef.current !== opGen
+        || accountIdRef.current !== targetId
+      ) {
+        return;
+      }
       setModel(result);
       setImportText('');
       setFeedback({ type: 'success', text: '官方身份已验证，登录态已保存。' });
     } catch (error) {
-      if (accountIdRef.current === accountId) {
+      if (
+        mountedRef.current
+        && activeRef.current
+        && opGenRef.current === opGen
+        && accountIdRef.current === targetId
+      ) {
         setFeedback({
           type: 'error',
           text: error instanceof Error ? error.message : '验证失败。',
@@ -159,16 +221,31 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
         void loadPartners();
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current && opGenRef.current === opGen) {
+        setBusy(false);
+      }
     }
   };
 
   const pollQrLoop = useCallback(
-    async (expected: PartnerQrStartResponse) => {
-      if (!mountedRef.current || flowRef.current?.flow_id !== expected.flow_id) return;
+    async (expected: PartnerQrStartResponse, gen: number) => {
+      if (
+        !mountedRef.current
+        || !activeRef.current
+        || qrGenRef.current !== gen
+        || flowRef.current?.flow_id !== expected.flow_id
+      ) {
+        return;
+      }
       try {
         const res = await pollPartnerQr(expected.flow_id);
-        if (!mountedRef.current || flowRef.current?.flow_id !== expected.flow_id || res.login_id !== accountIdRef.current) {
+        if (
+          !mountedRef.current
+          || !activeRef.current
+          || qrGenRef.current !== gen
+          || flowRef.current?.flow_id !== expected.flow_id
+          || res.login_id !== accountIdRef.current
+        ) {
           return;
         }
         setQrStatus(res.message || '等待官方确认…');
@@ -181,20 +258,29 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
         }
         if (res.state === 'expired' || res.state === 'closed') {
           await stopQr();
-          setFeedback({
-            type: 'info',
-            text: res.message || '本次二维码已结束，请重新获取。',
-          });
+          if (mountedRef.current && activeRef.current) {
+            setFeedback({
+              type: 'info',
+              text: res.message || '本次二维码已结束，请重新获取。',
+            });
+          }
           return;
         }
-        pollTimerRef.current = window.setTimeout(() => void pollQrLoop(expected), 1500);
+        pollTimerRef.current = window.setTimeout(() => void pollQrLoop(expected, gen), 1500);
       } catch (error) {
-        if (flowRef.current?.flow_id === expected.flow_id) {
+        if (
+          mountedRef.current
+          && activeRef.current
+          && qrGenRef.current === gen
+          && flowRef.current?.flow_id === expected.flow_id
+        ) {
           await stopQr();
-          setFeedback({
-            type: 'error',
-            text: error instanceof Error ? error.message : '扫码状态轮询失败。',
-          });
+          if (mountedRef.current && activeRef.current) {
+            setFeedback({
+              type: 'error',
+              text: error instanceof Error ? error.message : '扫码状态轮询失败。',
+            });
+          }
         }
       }
     },
@@ -202,29 +288,44 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
   );
 
   const handleStartQr = async (service: string) => {
-    if (busy || flowRef.current || !accountId) return;
+    if (busy || flowRef.current || !accountId || !activeRef.current) return;
+    const targetId = accountId;
+    const qrGen = ++qrGenRef.current;
+    const opGen = ++opGenRef.current;
     setBusy(true);
     setFeedback({ type: 'info', text: '正在从官方服务获取登录二维码…' });
     try {
-      const flow = await startPartnerQr(accountId, service);
-      if (accountIdRef.current !== accountId) {
-        await cancelPartnerQr(flow.flow_id).catch(() => {});
+      const flow = await startPartnerQr(targetId, service);
+      if (
+        !mountedRef.current
+        || !activeRef.current
+        || qrGenRef.current !== qrGen
+        || accountIdRef.current !== targetId
+      ) {
+        void cancelPartnerQr(flow.flow_id).catch(() => {});
         return;
       }
       flowRef.current = flow;
       setQrFlow(flow);
       setQrStatus(flow.message || '等待扫码确认');
       setFeedback({ type: 'info', text: '请用官方 APP 扫码，并在 APP 中确认此次登录。' });
-      pollTimerRef.current = window.setTimeout(() => void pollQrLoop(flow), 500);
+      pollTimerRef.current = window.setTimeout(() => void pollQrLoop(flow, qrGen), 500);
     } catch (error) {
-      if (accountIdRef.current === accountId) {
+      if (
+        mountedRef.current
+        && activeRef.current
+        && qrGenRef.current === qrGen
+        && accountIdRef.current === targetId
+      ) {
         setFeedback({
           type: 'error',
           text: error instanceof Error ? error.message : '获取二维码失败。',
         });
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current && opGenRef.current === opGen) {
+        setBusy(false);
+      }
     }
   };
 
@@ -236,7 +337,9 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
       });
       return;
     }
+    const targetId = accountIdRef.current;
     const text = await file.text();
+    if (!mountedRef.current || !activeRef.current || accountIdRef.current !== targetId) return;
     setImportText(text);
     setFeedback({ type: 'info', text: '资料已读取，点击“验证并更新”后才会保存。' });
   };
@@ -425,12 +528,14 @@ export function PartnersTab({ active, account, initialService }: PartnersTabProp
             size="small"
             icon={<CopyOutlined />}
             onClick={() =>
-              void copyToClipboard(model.data_directory!).then((ok) =>
-                setFeedback({
-                  type: ok ? 'success' : 'info',
-                  text: ok ? '数据目录路径已复制。' : '请选中数据目录路径手动复制。',
-                }),
-              )
+              void copyToClipboard(model.data_directory!).then((ok) => {
+                if (mountedRef.current) {
+                  setFeedback({
+                    type: ok ? 'success' : 'info',
+                    text: ok ? '数据目录路径已复制。' : '请选中数据目录路径手动复制。',
+                  });
+                }
+              })
             }
           >
             复制路径

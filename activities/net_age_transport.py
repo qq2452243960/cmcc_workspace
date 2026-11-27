@@ -12,8 +12,16 @@ import socketserver
 import time
 from threading import Lock, Thread
 from urllib.request import Request
+import warnings
 
 from workspace.http_transport import requests
+
+try:
+    from curl_cffi.utils import CurlCffiWarning as _CURL_CFFI_WARNING
+except ImportError:
+    _CURL_CFFI_WARNING = UserWarning
+
+_EXTRA_FP_WARNING_RE = r'^Extra fingerprints were altered after impersonated version was set\.$'
 
 
 TARGET = 'dev.coc.10086.cn'
@@ -32,6 +40,7 @@ CLAIM_HEADER_ORDER = ('content-length,sec-ch-ua-platform,sec-ch-ua,coc-aurora,se
     'sec-fetch-mode,sec-fetch-dest,referer,accept-encoding,accept-language,cookie,priority')
 _lock = Lock()
 _relay = None
+TUNNEL_IO_TIMEOUT = 30
 
 
 class _Tunnel(socketserver.BaseRequestHandler):
@@ -52,8 +61,8 @@ class _Tunnel(socketserver.BaseRequestHandler):
                 return
             upstream = socket.create_connection((TARGET, 443), timeout=8)
             self.request.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
-            self.request.settimeout(None)
-            upstream.settimeout(None)
+            self.request.settimeout(TUNNEL_IO_TIMEOUT)
+            upstream.settimeout(TUNNEL_IO_TIMEOUT)
             last_active = time.monotonic()
             while True:
                 ready, _, _ = select.select((self.request, upstream), (), (), 1)
@@ -95,7 +104,7 @@ def _proxy():
     with _lock:
         if _relay is None:
             server = _Relay(('127.0.0.1', 0), _Tunnel)
-            thread = Thread(target=server.serve_forever, kwargs={'poll_interval':.2}, daemon=True)
+            thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 1.0}, daemon=True)
             thread.start()
             _relay = server, thread
         return 'http://127.0.0.1:' + str(_relay[0].server_address[1])
@@ -123,6 +132,15 @@ class NetAgeSession(requests.Session):
             super().__init__(impersonate='chrome150',default_headers=False,
                 extra_fp={'http2_stream_weight':220,'http2_stream_exclusive':1},**options)
 
+    def _send_request(self, method, url, **kwargs):
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                'ignore',
+                message=_EXTRA_FP_WARNING_RE,
+                category=_CURL_CFFI_WARNING,
+            )
+            return super().request(method, url, **kwargs)
+
     def request(self, method, url, **kwargs):
         headers=({k.lower():v for k,v in {**dict(self.headers),**dict(kwargs.get('headers') or {})}.items()}
             if self.member else dict(kwargs.get('headers') or {}))
@@ -148,7 +166,7 @@ class NetAgeSession(requests.Session):
             self.headers={}
             try:
                 started=time.monotonic()
-                response=super().request(method,url,**kwargs)
+                response=self._send_request(method,url,**kwargs)
                 if url.endswith('/user/auth/checkSliderImg') and self.net_age_user_id:
                     self._observe_clock(response,started)
                 return response
@@ -158,7 +176,7 @@ class NetAgeSession(requests.Session):
             kwargs['proxy'] = _proxy()
             kwargs['extra_fp']={'http2_stream_weight':220,'http2_stream_exclusive':1,
                 'header_order':GDT_HEADER_ORDER if url.endswith('/gDT') else CLAIM_HEADER_ORDER}
-        return super().request(method, url, **kwargs)
+        return self._send_request(method, url, **kwargs)
 
     def _observe_clock(self, response, started):
         raw=next((value.split(';',1)[0].split('=',1)[1] for value in response.headers.get_list('set-cookie')

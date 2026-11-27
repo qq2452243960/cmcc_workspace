@@ -12,8 +12,11 @@ class NetworkAccessTests(unittest.TestCase):
         self.app = create_app(enable_recharge=True)
         self.http = self.app.test_client()
         self.app.extensions['access_security'].set_password('network-test-password', '')
+        base = 'http://192.168.31.176:5500'
+        remote = {'REMOTE_ADDR':'192.168.31.90'}
+        self.csrf = self.http.get('/api/csrf', base_url=base, environ_overrides=remote).json['csrf_token']
         response = self.http.post('/api/access/login', json={'password':'network-test-password'},
-            base_url='http://192.168.31.176:5500', environ_overrides={'REMOTE_ADDR':'192.168.31.90'})
+            base_url=base, environ_overrides=remote, headers={'Origin': base, 'X-CSRF-Token': self.csrf})
         self.assertEqual(response.status_code, 200)
 
     def test_host_validation_accepts_literal_ipv4_and_ipv6_addresses(self):
@@ -39,9 +42,9 @@ class NetworkAccessTests(unittest.TestCase):
 
     def test_same_origin_post_is_accepted_and_cross_origin_post_is_rejected(self):
         base = 'http://192.168.31.176:5500'
-        self.assertEqual(self.http.post('/api/logout',json={},base_url=base,headers={'Origin':base}).status_code,200)
-        for origin in ('https://evil.test','http://192.168.31.99:5500','http://192.168.31.176:5600'):
-            self.assertEqual(self.http.post('/api/logout',json={},base_url=base,headers={'Origin':origin}).status_code,403)
+        self.assertEqual(self.http.post('/api/logout',json={},base_url=base,headers={'Origin':base,'X-CSRF-Token':self.csrf}).status_code,200)
+        for origin in ('https://evil.test','https://192.168.31.176:5500','http://192.168.31.99:5500','http://192.168.31.176:5600'):
+            self.assertEqual(self.http.post('/api/logout',json={},base_url=base,headers={'Origin':origin,'X-CSRF-Token':self.csrf}).status_code,403)
 
     def test_mounted_recharge_lan_post_still_requires_csrf(self):
         from recharge.app import create_app as recharge_app

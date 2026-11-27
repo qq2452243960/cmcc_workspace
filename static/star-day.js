@@ -150,7 +150,7 @@
   $('star-sms-form').addEventListener('submit',e=>{e.preventDefault();mutate(async()=>{const v=await api('login/submit',{login_id:smsAccount.id,code:$('star-sms-code').value.trim()});$('star-sms').close();feedback(v.message);});});
   $('star-select-all').addEventListener('change',()=>{document.querySelectorAll('#star-account-options input:not(:disabled)').forEach(b=>b.checked=$('star-select-all').checked);updateAccountSelection();});
   $('star-calibrate').addEventListener('click',()=>mutate(async()=>{const result=await api('calibrate',{});feedback(result.state==='ready'?'统一时间校准完成，所有账号共用。':result.message||'正在统一校准。',result.state==='failed');}));
-  $('star-refresh').addEventListener('click',refresh);$('star-run').addEventListener('click',()=>runSign());
+  $('star-refresh').addEventListener('click',()=>refresh(true));$('star-run').addEventListener('click',()=>runSign());
   $('star-products-refresh').addEventListener('click',()=>mutate(async()=>{model.products=(await api('products')).products;if(!model.products.length)empty('star-products',5,'官方当前暂无权益。');render();feedback('官方权益列表已更新。');}));
   for(const name of ['accounts','benefits'])$('star-tab-'+name).addEventListener('click',()=>{for(const key of ['accounts','benefits']){$('star-tab-'+key).setAttribute('aria-selected',String(key===name));$('star-'+key+'-panel').hidden=key!==name;}});
   $('star-add-round').addEventListener('click',()=>{const values=offsetValues();renderOffsets([...values,Math.min(2000,values[values.length-1]+50)]);});
@@ -181,5 +181,5 @@
   }
   document.querySelectorAll('[data-star-close]').forEach(b=>b.addEventListener('click',()=>{const dialog=b.closest('dialog');if(canClose(dialog))dialog.close();}));
   document.querySelectorAll('dialog').forEach(d=>d.addEventListener('cancel',e=>{if(!canClose(d))e.preventDefault();}));
-  window.addEventListener('accounts-changed',refresh);window.addEventListener('focus',refresh);refresh(true);setInterval(updateSms,1000);setInterval(()=>{if(!document.hidden&&!working)refresh();},5000);
+  window.addEventListener('accounts-changed',()=>refresh(false));window.addEventListener('focus',()=>refresh(false));refresh(true);setInterval(updateSms,1000);setInterval(()=>{if(!document.hidden&&!working)refresh(false);},5000);
 })();

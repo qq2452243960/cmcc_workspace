@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import random
 import threading
 import time
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from .accounts import atomic_json
 from .cmcc import ActivityError, SHANGHAI, parse_server_time
+from workspace.accounts.pool import accounts_load_error
 from workspace.feature_runtime import feature_running
 
 ACTIVE = {'preparing', 'armed', 'running', 'cancelling'}
@@ -59,7 +61,7 @@ class ClaimScheduler:
         self.shared_accounts, self.ensure_shared_account, self.prepare_account = accounts, ensure_account, prepare_account
 
     def _sync_automatic(self):
-        if self.shared_accounts is None or self.load_error:
+        if self.shared_accounts is None or self.load_error or accounts_load_error(self.shared_accounts):
             return
         current = self.now()
         target = current.replace(hour=8, minute=0, second=0, microsecond=0)
@@ -69,68 +71,80 @@ class ClaimScheduler:
         known = {a['id'] for a in shared}
         by_id = {a['id']:a for a in shared}
         changed = False
-        with self.lock:
-            for account_id, job in list(self.jobs.items()):
-                account = self.manager.get(account_id)
-                if account.pool_login_id not in known and account_id not in self.workers:
-                    self.jobs.pop(account_id)
-                    if hasattr(account.client, 'close'):
-                        account.client.close()
-                    elif hasattr(account.client, 'logout'):
-                        account.client.logout()
-                    changed = True
-                elif account_id not in self.workers and by_id[account.pool_login_id]['status'] != 'active' and not job.get('blocked_login'):
-                    job.update(managed=True, enabled=False, next_run_at=None, state='failed', blocked_login=True,
-                               attempt_status=by_id[account.pool_login_id]['status'],
-                               message=LOGIN_REQUIRED_MESSAGE, updated_at=current.isoformat())
-                    changed = True
-            for item in shared:
-                if item['status'] != 'active':
-                    continue
-                account = self.ensure_shared_account(item)
-                if account.id in self.workers:
-                    continue
-                job = self.jobs.get(account.id)
-                if job is None:
-                    self.jobs[account.id] = {'account_id':account.id, 'managed':True,
-                        'enabled':True, 'state':'waiting', 'run_at':target.isoformat(),
-                        'next_run_at':target.isoformat(), 'weekly':True, 'immediate':False,
-                        **retry_policy({}), 'attempts':0, 'submissions':0, 'history':[], 'result':None,
-                        'message':'每周三 07:55 自动准备，08:00 开始领取', 'updated_at':current.isoformat()}
-                    changed = True
-                    continue
-                if not job.get('managed'):
-                    job.update(managed=True, weekly=True, immediate=False)
-                    finished = parse_server_time(job.get('finished_at'))
-                    if finished and job['state'] in {'success','completed','exhausted'}:
-                        job['completed_week'] = finished.date().isoformat()
-                    changed = True
-                account_hour = job.get('start_hour', 8)
-                account_target = target.replace(hour=account_hour) if account_hour in (8, 10) else target
-                next_at = account_target+timedelta(days=7) if week in (job.get('completed_week'), job.get('skip_week')) else account_target
-                retry_at = parse_server_time(job.get('retry_at'))
-                revision_changed = (job.get('attempt_revision') != item.get('credential_revision', 0)
-                                    or job.get('attempt_status') != item['status'])
-                blocked = (job.get('failed_week') == week and
-                           (job.get('failure_code') == 'DEVICE_AUTH_FAILED' or not revision_changed
-                            and (not job.get('retryable') or retry_at is not None and current < retry_at)))
-                if blocked:
-                    continue
-                login_recovered = bool(job.get('blocked_login'))
-                stale_login_message = job.get('message') == LOGIN_REQUIRED_MESSAGE
-                recovered_failure = (revision_changed and job.get('failure_code') in
-                                     {'APP_LOGIN_REQUIRED', 'GOTO_LOGIN', 'LOGIN_REQUIRED'})
-                if not job.get('enabled') or job.get('next_run_at') != next_at.isoformat() or login_recovered:
-                    job.update(enabled=True, next_run_at=next_at.isoformat(), run_at=next_at.isoformat(),
-                               state='waiting', blocked_login=False, updated_at=current.isoformat())
-                    changed = True
-                if login_recovered or stale_login_message or recovered_failure and job['state'] == 'waiting':
-                    job.update(message=LOGIN_RECOVERED_MESSAGE, updated_at=current.isoformat())
-                    if recovered_failure:
-                        job.pop('failure_code', None)
-                    changed = True
-            if changed:
-                self._save()
+        to_close = []
+        try:
+            with self.lock:
+                for account_id, job in list(self.jobs.items()):
+                    account = self.manager.get(account_id)
+                    if account.pool_login_id not in known:
+                        if not self.busy(account_id) and account.client.operation_lock.acquire(blocking=False):
+                            to_close.append((account.client, account.client.operation_lock))
+                            self.jobs.pop(account_id)
+                            changed = True
+                    elif account_id not in self.workers and by_id[account.pool_login_id]['status'] != 'active' and not job.get('blocked_login'):
+                        job.update(managed=True, enabled=False, next_run_at=None, state='failed', blocked_login=True,
+                                   attempt_status=by_id[account.pool_login_id]['status'],
+                                   message=LOGIN_REQUIRED_MESSAGE, updated_at=current.isoformat())
+                        changed = True
+                for item in shared:
+                    if item['status'] != 'active':
+                        continue
+                    account = self.ensure_shared_account(item)
+                    if account.id in self.workers:
+                        continue
+                    job = self.jobs.get(account.id)
+                    if job is None:
+                        self.jobs[account.id] = {'account_id':account.id, 'managed':True,
+                            'enabled':True, 'state':'waiting', 'run_at':target.isoformat(),
+                            'next_run_at':target.isoformat(), 'weekly':True, 'immediate':False,
+                            **retry_policy({}), 'attempts':0, 'submissions':0, 'history':[], 'result':None,
+                            'message':'每周三 07:55 自动准备，08:00 开始领取', 'updated_at':current.isoformat()}
+                        changed = True
+                        continue
+                    if not job.get('managed'):
+                        job.update(managed=True, weekly=True, immediate=False)
+                        finished = parse_server_time(job.get('finished_at'))
+                        if finished and job['state'] in {'success','completed','exhausted'}:
+                            job['completed_week'] = finished.date().isoformat()
+                        changed = True
+                    account_hour = job.get('start_hour', 8)
+                    account_target = target.replace(hour=account_hour) if account_hour in (8, 10) else target
+                    next_at = account_target+timedelta(days=7) if week in (job.get('completed_week'), job.get('skip_week')) else account_target
+                    retry_at = parse_server_time(job.get('retry_at'))
+                    revision_changed = (job.get('attempt_revision') != item.get('credential_revision', 0)
+                                        or job.get('attempt_status') != item['status'])
+                    blocked = (job.get('failed_week') == week and
+                               (job.get('failure_code') == 'DEVICE_AUTH_FAILED' or not revision_changed
+                                and (not job.get('retryable') or retry_at is not None and current < retry_at)))
+                    if blocked:
+                        continue
+                    login_recovered = bool(job.get('blocked_login'))
+                    stale_login_message = job.get('message') == LOGIN_REQUIRED_MESSAGE
+                    recovered_failure = (revision_changed and job.get('failure_code') in
+                                         {'APP_LOGIN_REQUIRED', 'GOTO_LOGIN', 'LOGIN_REQUIRED'})
+                    if not job.get('enabled') or job.get('next_run_at') != next_at.isoformat() or login_recovered:
+                        job.update(enabled=True, next_run_at=next_at.isoformat(), run_at=next_at.isoformat(),
+                                   state='waiting', blocked_login=False, updated_at=current.isoformat())
+                        changed = True
+                    if login_recovered or stale_login_message or recovered_failure and job['state'] == 'waiting':
+                        job.update(message=LOGIN_RECOVERED_MESSAGE, updated_at=current.isoformat())
+                        if recovered_failure:
+                            job.pop('failure_code', None)
+                        changed = True
+                if changed:
+                    self._save()
+            while to_close:
+                client, operation_lock = to_close.pop(0)
+                try:
+                    if hasattr(client, 'close'):
+                        client.close()
+                    elif hasattr(client, 'logout'):
+                        client.logout()
+                finally:
+                    operation_lock.release()
+        finally:
+            for _, operation_lock in to_close:
+                operation_lock.release()
 
     def _load(self):
         if not self.storage or not self.storage.exists():
@@ -305,6 +319,8 @@ class ClaimScheduler:
     def tick(self):
         """A deterministic dispatch boundary, also used by tests."""
         self._sync_automatic()
+        if accounts_load_error(self.shared_accounts):
+            return
         with self.lock:
             for account_id, job in list(self.jobs.items()):
                 if not job.get('enabled') or account_id in self.workers:
@@ -340,7 +356,7 @@ class ClaimScheduler:
                 self.tick()
             except Exception:
                 # A bad individual job must not terminate dispatch for other accounts.
-                pass
+                logging.getLogger(__name__).exception('周三充值日调度循环异常')
             self.wake.wait(self._idle_interval())
             self.wake.clear()
 

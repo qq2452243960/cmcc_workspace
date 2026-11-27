@@ -1,20 +1,37 @@
 """Finite campaign automation over the shared login pool, with durable intents."""
 from copy import deepcopy
 from datetime import datetime, timedelta
+import logging
 import math
 import re
 from threading import Event, RLock, Thread
 import time
 
-from checkin_flash import run_flash_burst
-from login_storage import LoginStorageError
-from feature_runtime import ThreadPoolExecutor, feature_running
+from features.checkin.flash import run_flash_burst
 from recharge.cmcc import SHANGHAI
+from workspace.accounts.pool import accounts_load_error
+from workspace.accounts.storage import LoginStorageError
+from workspace.feature_runtime import bind_regular_executor, feature_running, shutdown_regular_executor
 from .client import SevenDayClient, SevenDayError, DEFAULT_CAMPAIGN, DRAW_PRIZES, campaign_config
 
 DEFAULT_SETTINGS = {'signin_enabled': True, 'signin_time': '00:01', 'draw_enabled': True,
                     'burst_count': 5, 'burst_interval': .2,
                     'retry_interval_minutes': 5, 'max_attempts': 5}
+HISTORY_RETENTION_DAYS = 180
+_DAY_KEY = re.compile(r'\d{4}-\d{2}-\d{2}')
+_PROTECTED_STATES = frozenset({'running', 'submitted', 'unknown', 'uncertain', 'payment_required'})
+
+
+def _is_protected_record(record):
+    if not isinstance(record, dict):
+        return True
+    if record.get('uncertain') or record.get('state') in _PROTECTED_STATES:
+        return True
+    if (record.get('submitted') and not record.get('confirmed')
+            and record.get('state') not in ('failed', 'success')
+            and not (record.get('code') and record.get('uncertain') is False)):
+        return True
+    return False
 
 
 class SevenDayScheduler:
@@ -23,8 +40,10 @@ class SevenDayScheduler:
         self.credentials, self.accounts, self.storage = credentials, accounts, storage
         self.client_factory, self.config_loader = client_factory, config_loader
         self.now = now or (lambda: datetime.now(SHANGHAI))
-        self.lock, self.quit = RLock(), Event()
-        self.executor = executor or ThreadPoolExecutor(max_workers=8, thread_name_prefix='seven-day')
+        self.lock, self.quit, self.wake = RLock(), Event(), Event()
+        self.executor, self._owns_executor = bind_regular_executor(
+            executor, max_workers=8, thread_name_prefix='seven-day',
+        )
         self.thread = None
         self.running, self.pending, self.due, self.revisions = set(), {}, {}, {}
         self.prepared, self.config_due = {}, 0
@@ -54,9 +73,49 @@ class SevenDayScheduler:
                     if attempt.get('state') == 'ineligible':
                         attempt['state'] = 'failed'
 
+    def _prune_history(self, data):
+        cutoff = (self.now().date() - timedelta(days=HISTORY_RETENTION_DAYS)).isoformat()
+        records = data.get('records')
+        if isinstance(records, dict):
+            for login_id in list(records):
+                days = records[login_id]
+                if not isinstance(days, dict):
+                    continue
+                kept_days = {}
+                for day, day_records in days.items():
+                    if not (_DAY_KEY.fullmatch(str(day)) and str(day) < cutoff) or not isinstance(day_records, dict):
+                        kept_days[day] = day_records
+                        continue
+                    kept_kinds = {kind: rec for kind, rec in day_records.items() if _is_protected_record(rec)}
+                    if kept_kinds:
+                        kept_days[day] = kept_kinds
+                if kept_days:
+                    records[login_id] = kept_days
+                else:
+                    records.pop(login_id, None)
+        attempts = data.get('attempts')
+        if isinstance(attempts, dict):
+            for login_id in list(attempts):
+                days = attempts[login_id]
+                if not isinstance(days, dict):
+                    continue
+                kept_attempts = {
+                    day: attempt for day, attempt in days.items()
+                    if not (_DAY_KEY.fullmatch(str(day)) and str(day) < cutoff)
+                    or not isinstance(attempt, dict)
+                    or attempt.get('state') in _PROTECTED_STATES
+                    or bool(attempt.get('uncertain'))
+                    or bool(attempt.get('submitted'))
+                }
+                if kept_attempts:
+                    attempts[login_id] = kept_attempts
+                else:
+                    attempts.pop(login_id, None)
+
     def _commit(self, data):
         if self.load_error:
             raise SevenDayError(self.load_error, 'STORAGE_ERROR', 503)
+        self._prune_history(data)
         if self.storage is not None:
             self.storage.save_seven_day_data(data)
         self.data = data
@@ -98,6 +157,7 @@ class SevenDayScheduler:
             updated['settings'] = settings
             self._commit(updated)
             self.due.clear()
+        self.wake.set()
         return {'message': '自动设置已保存，所有有效账号统一使用', 'settings': settings}
 
     def _account(self, login_id):
@@ -118,6 +178,8 @@ class SevenDayScheduler:
 
     def forget(self, login_id):
         with self.lock:
+            if self.busy_login(login_id):
+                raise SevenDayError('该账号正在执行或等待短信验证，请完成后退出。', 'ACCOUNT_BUSY', 409)
             updated = deepcopy(self.data)
             updated['observations'].pop(login_id, None)
             updated['records'].pop(login_id, None)
@@ -127,9 +189,6 @@ class SevenDayScheduler:
             self.revisions.pop(login_id, None)
             self.prepared.pop(login_id, None)
             self.restored.discard(login_id)
-            pending = self.pending.pop(login_id, None)
-        if pending:
-            pending['client'].close()
 
     def _record(self, login_id, kind, **fields):
         with self.lock:
@@ -200,6 +259,7 @@ class SevenDayScheduler:
         # maintenance never enters here or resets the daily failure budget.
         with self.lock:
             self.restored.add(login_id)
+        self.wake.set()
 
     def failure_count(self):
         now, accounts = self.now(), self.accounts()
@@ -322,14 +382,16 @@ class SevenDayScheduler:
             with self.lock:
                 self.running.discard(login_id)
             raise
+        self.wake.set()
         return {'message': '已加入执行队列'}
 
     def _work(self, login_id, kind, target=None, attempt_day=None):
-        client = self.client_factory(lambda: self.credentials(login_id))
+        client = None
         failed, failure_code = False, ''
         try:
             if self.quit.is_set() or not feature_running():
                 return
+            client = self.client_factory(lambda: self.credentials(login_id))
             self._available()
             client.connect()
             observation = client.inspect(self.now())
@@ -412,18 +474,25 @@ class SevenDayScheduler:
             failed = True
             self.warning = str(error)
         finally:
-            client.close()
-            with self.lock:
-                if attempt_day is not None:
-                    updated = deepcopy(self.data)
-                    attempt = updated['attempts'][login_id][attempt_day]
-                    attempt.update(state='ineligible' if failed and failure_code == 'INELIGIBLE' else 'failed' if failed else 'success',
-                                   finished_at=self.now().isoformat())
-                    if not failed:
-                        attempt['failed_attempts'] -= 1
-                    self._commit(updated)
-                self.running.discard(login_id)
-                self.due[login_id] = self.now()+timedelta(minutes=self.data['settings']['retry_interval_minutes'])
+            try:
+                if client is not None:
+                    client.close()
+            finally:
+                with self.lock:
+                    try:
+                        if attempt_day is not None:
+                            updated = deepcopy(self.data)
+                            attempt = updated['attempts'].get(login_id, {}).get(attempt_day)
+                            if attempt is not None:
+                                attempt.update(state='ineligible' if failed and failure_code == 'INELIGIBLE' else 'failed' if failed else 'success',
+                                               finished_at=self.now().isoformat())
+                                if not failed and attempt.get('failed_attempts', 0) > 0:
+                                    attempt['failed_attempts'] -= 1
+                                self._commit(updated)
+                    finally:
+                        self.running.discard(login_id)
+                        self.due[login_id] = self.now()+timedelta(minutes=self.data['settings']['retry_interval_minutes'])
+                self.wake.set()
 
     def send_sms(self, login_id):
         self._available(reward=True)
@@ -490,7 +559,7 @@ class SevenDayScheduler:
 
     def tick(self):
         now = self.now()
-        if self.metadata()['ended']:
+        if self.metadata()['ended'] or accounts_load_error(self.accounts):
             return
         if time.monotonic() >= self.config_due:
             self.config_due = time.monotonic()+300
@@ -507,8 +576,12 @@ class SevenDayScheduler:
             return
         accounts = self.accounts()
         known = {a['id'] for a in accounts}
-        for login_id in set(self.data['observations'])-known:
-            self.forget(login_id)
+        with self.lock:
+            stale = set(self.data['observations'])-known
+        for login_id in stale:
+            with self.lock:
+                if not self.busy_login(login_id):
+                    self.forget(login_id)
         settings = self.data['settings']
         for account in accounts:
             login_id = account['id']
@@ -543,6 +616,45 @@ class SevenDayScheduler:
             if signin_due or draw_due:
                 self.run(login_id, 'automatic')
 
+    def _idle_interval(self):
+        if self.quit.is_set():
+            return 0.0
+        now = self.now()
+        accounts = [] if accounts_load_error(self.accounts) else self.accounts()
+        with self.lock:
+            campaign = self.data['campaign']
+            start = datetime.fromisoformat(campaign['start_at'])
+            end = datetime.fromisoformat(campaign['end_at'])
+            if now >= end:
+                return 0.0
+            if now < start:
+                delta = (start - now).total_seconds()
+                return 0.5 if delta <= 45 else min(delta, 5.0)
+            if self.restored:
+                return 0.5
+            settings = self.data['settings']
+            midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            if settings['draw_enabled'] and 0 <= (midnight - now).total_seconds() <= 60:
+                return 0.5
+            if settings['signin_enabled'] and not campaign.get('sold_out'):
+                hour, minute = map(int, settings['signin_time'].split(':'))
+                signin_at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                if 0 < (signin_at - now).total_seconds() <= 45:
+                    return 0.5
+            for account in accounts:
+                login_id = account['id']
+                if account['status'] != 'active' or login_id in self.running or login_id in self.pending:
+                    continue
+                if self._done_today(login_id, now):
+                    continue
+                due = self.due.get(login_id)
+                retry_due = self._retry_due(login_id, now)
+                if retry_due and (due is None or retry_due > due):
+                    due = retry_due
+                if due is not None and 0 < (due - now).total_seconds() <= 45:
+                    return 0.5
+        return 5.0
+
     def start(self):
         if self.thread and self.thread.is_alive():
             return
@@ -551,20 +663,27 @@ class SevenDayScheduler:
 
     def _loop(self):
         while not self.quit.is_set():
-            if self.metadata()['ended']:
-                self.quit.set()
-                break
+            self.wake.clear()
             try:
+                if self.metadata()['ended']:
+                    self.quit.set()
+                    break
                 self.tick()
             except (SevenDayError, LoginStorageError) as error:
                 self.warning = str(error)
-            self.quit.wait(.5)
+            except Exception:
+                logging.getLogger(__name__).exception('七日活动调度循环异常')
+                self.warning = '七日活动后台调度发生异常，请查看日志。'
+            if self.quit.is_set():
+                break
+            self.wake.wait(self._idle_interval())
 
     def shutdown(self, wait=False):
         self.quit.set()
+        self.wake.set()
         if self.thread:
             self.thread.join(timeout=2)
-        self.executor.shutdown(wait=wait, cancel_futures=True)
+        shutdown_regular_executor(self.executor, owns_executor=self._owns_executor, wait=wait, cancel_futures=True)
         with self.lock:
             pending, self.pending = self.pending, {}
         for value in pending.values():

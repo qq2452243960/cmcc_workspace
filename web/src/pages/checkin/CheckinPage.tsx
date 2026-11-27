@@ -47,6 +47,7 @@ import type { FeatureItem } from '../../api/types';
 import { AccountRail } from '../../components/AccountRail';
 import { getPageContext } from '../../core/meta';
 import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../core/events';
+import { safeStorageGet, safeStorageSet } from '../../core/storage';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { useVisibilityPoll } from '../../shell/hooks/useVisibilityPoll';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
@@ -145,7 +146,7 @@ export function CheckinPage() {
   const [model, setModel] = useState<CheckinStatusResponse | null>(null);
   const [features, setFeatures] = useState<FeatureItem[]>([]);
   const [selectedId, setSelectedId] = useState(
-    () => window.sessionStorage.getItem('checkin:selected-account') || '',
+    () => safeStorageGet('session', 'checkin:selected-account') || '',
   );
   const [activeTab, setActiveTab] = useState('overview');
   const [partnerServiceFocus, setPartnerServiceFocus] = useState<string | undefined>(undefined);
@@ -191,7 +192,7 @@ export function CheckinPage() {
       if (next !== prev) {
         setSelectedId(next);
         selectedIdRef.current = next;
-        window.sessionStorage.setItem('checkin:selected-account', next);
+        safeStorageSet('session', 'checkin:selected-account', next);
       }
     } catch (error) {
       setFeedback({
@@ -218,7 +219,7 @@ export function CheckinPage() {
     if (working) return;
     setSelectedId(id);
     selectedIdRef.current = id;
-    window.sessionStorage.setItem('checkin:selected-account', id);
+    safeStorageSet('session', 'checkin:selected-account', id);
     void refresh(id);
   };
 

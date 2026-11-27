@@ -3,14 +3,123 @@
   const page = document.body.dataset.workspace;
   if (!page) return;
   const currentFeature=document.body.dataset.checkinChannel?document.body.dataset.checkinChannel+'-checkin':({'chat':'lingxi','lingxi-tasks':'lingxi','recharge-tasks':'recharge'}[page]||page);
-  const workspaceFetch=window.fetch.bind(window);
-  let featureReloading=false;
-  window.fetch=async(...args)=>{
-    const response=await workspaceFetch(...args);
-    if(response.headers.get('X-Workspace-Access'))location.replace('/access?next='+encodeURIComponent(location.pathname+location.search));
-    if(response.headers.get('X-Workspace-Feature-Disabled')===currentFeature&&!featureReloading){featureReloading=true;location.reload();}
-    return response;
-  };
+  if (!window.__lingxiWorkspaceFetchWrapped__) {
+    window.__lingxiWorkspaceFetchWrapped__ = true;
+    const workspaceFetch = window.fetch.bind(window);
+    const safeMethods = new Set(['GET', 'HEAD', 'OPTIONS']);
+    let featureReloading = false;
+    let cachedCsrfToken = null;
+    let pendingCsrfRefresh = null;
+
+    const readCsrfToken = () => {
+      if (cachedCsrfToken) return cachedCsrfToken;
+      const token = document.querySelector?.('meta[name="workspace-csrf-token"]')?.content?.trim() || '';
+      if (token) cachedCsrfToken = token;
+      return token;
+    };
+    const writeCsrfToken = token => {
+      const meta = document.querySelector?.('meta[name="workspace-csrf-token"]');
+      if (meta) meta.setAttribute('content', token);
+    };
+    const clearCsrfCache = () => {
+      cachedCsrfToken = null;
+      writeCsrfToken('');
+    };
+    const refreshCsrfToken = () => {
+      if (pendingCsrfRefresh) return pendingCsrfRefresh;
+      pendingCsrfRefresh = (async () => {
+        try {
+          const res = await workspaceFetch('/api/csrf', {
+            method: 'GET',
+            credentials: 'same-origin',
+            cache: 'no-store',
+          });
+          if (!res || !res.ok) return '';
+          const data = typeof res.json === 'function' ? await res.json().catch(() => null) : null;
+          const token = typeof data?.csrf_token === 'string' ? data.csrf_token.trim() : '';
+          if (token) {
+            cachedCsrfToken = token;
+            writeCsrfToken(token);
+            return token;
+          }
+          return '';
+        } catch {
+          return '';
+        }
+      })().finally(() => {
+        pendingCsrfRefresh = null;
+      });
+      return pendingCsrfRefresh;
+    };
+    const resolveCsrfTarget = (input, init) => {
+      const method = (
+        (init && init.method)
+        || (input && typeof input === 'object' && typeof input.method === 'string' && input.method)
+        || 'GET'
+      ).toUpperCase();
+      if (safeMethods.has(method)) return false;
+      const rawUrl = typeof input === 'string'
+        ? input
+        : (input && typeof input.href === 'string'
+            ? input.href
+            : (input && typeof input.url === 'string' ? input.url : ''));
+      if (!rawUrl) return false;
+      if (typeof URL === 'function' && location?.href) {
+        try {
+          const parsed = new URL(rawUrl, location.href);
+          if (parsed.origin !== location.origin) return false;
+          if (parsed.pathname === '/recharge' || parsed.pathname.startsWith('/recharge/')) return false;
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      if (!rawUrl.startsWith('/') || rawUrl.startsWith('//')) return false;
+      return !(rawUrl === '/recharge' || rawUrl.startsWith('/recharge/'));
+    };
+    const hasCsrfHeader = (input, init) => {
+      if (typeof Headers === 'function') {
+        if (init && init.headers && new Headers(init.headers).has('X-CSRF-Token')) return true;
+        if (typeof Request === 'function' && input instanceof Request && input.headers.has('X-CSRF-Token')) return true;
+        return false;
+      }
+      const headers = (init && init.headers) || {};
+      return Object.keys(headers).some(key => key.toLowerCase() === 'x-csrf-token');
+    };
+    const attachCsrfHeader = (input, init, token) => {
+      if (typeof Headers === 'function') {
+        const merged = new Headers(
+          (typeof Request === 'function' && input instanceof Request) ? input.headers : undefined
+        );
+        if (init && init.headers) {
+          new Headers(init.headers).forEach((value, key) => merged.set(key, value));
+        }
+        merged.set('X-CSRF-Token', token);
+        return { ...(init || {}), headers: merged };
+      }
+      return { ...(init || {}), headers: { ...((init && init.headers) || {}), 'X-CSRF-Token': token } };
+    };
+
+    window.fetch = async (input, init) => {
+      let nextInit = init;
+      const needsCsrf = resolveCsrfTarget(input, init);
+      if (needsCsrf && !hasCsrfHeader(input, init)) {
+        const token = readCsrfToken() || await refreshCsrfToken();
+        if (token) nextInit = attachCsrfHeader(input, init, token);
+      }
+      const response = nextInit === undefined ? await workspaceFetch(input) : await workspaceFetch(input, nextInit);
+      if (response.headers.get('X-Workspace-Access')) location.replace('/access?next=' + encodeURIComponent((location.pathname || '') + (location.search || '')));
+      if (response.headers.get('X-Workspace-Feature-Disabled') === currentFeature && !featureReloading) { featureReloading = true; location.reload(); }
+      if (needsCsrf && response.status === 403 && typeof response.clone === 'function') {
+        const payload = await response.clone().json().catch(() => null);
+        if (payload && payload.code === 'CSRF_REJECTED') {
+          clearCsrfCache();
+          void refreshCsrfToken().catch(() => {});
+        }
+      }
+      return response;
+    };
+  }
   const localHost=['localhost','127.0.0.1','[::1]'].includes(location.hostname);
   if(new URLSearchParams(location.search).get('desktop')==='1')sessionStorage.setItem('desktop-client','1');
   if(localHost&&sessionStorage.getItem('desktop-client')==='1')import('/static/desktop-window.js');

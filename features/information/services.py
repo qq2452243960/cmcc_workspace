@@ -281,38 +281,19 @@ class ServiceCancellations:
                        for session in self.sessions.values())
 
     def forget(self, login_id):
-        if self.busy_login(login_id):
-            raise ServicesError('该账号正在业务退订验证中，请完成后退出。', 'SERVICES_BUSY', 409)
         closed = []
         with self.lock:
+            if self.busy_login(login_id):
+                raise ServicesError('该账号正在业务退订验证中，请完成后退出。', 'SERVICES_BUSY', 409)
             for cid, sess in list(self.sessions.items()):
-                if sess.get('login_id') == login_id:
-                    closed.append(self.sessions.pop(cid))
-            for key in [k for k in self.prepared if isinstance(k, tuple) and k[0] == login_id]:
-                self.prepared.pop(key, None)
-            self.actions.pop(login_id, None)
-            for key in [k for k in self.outcomes if isinstance(k, tuple) and k[0] == login_id]:
-                self.outcomes.pop(key, None)
-            for key in [k for k in self.operation_locks if isinstance(k, tuple) and k[0] == login_id]:
-                self.operation_locks.pop(key, None)
-        for sess in closed:
-            if sess.get('flow') is not None:
-                sess['flow'].transport.close()
-
-    def forget(self, login_id):
-        if self.busy_login(login_id):
-            raise ServicesError('该账号正在业务退订验证中，请完成后退出。', 'SERVICES_BUSY', 409)
-        closed = []
-        with self.lock:
-            for cid, sess in list(self.sessions.items()):
-                if sess.get('login_id') == login_id:
+                if sess['login_id'] == login_id:
                     closed.append(self.sessions.pop(cid))
             for key in [k for k in self.prepared if k[0] == login_id]:
                 self.prepared.pop(key, None)
             self.actions.pop(login_id, None)
-            for key in [k for k in self.outcomes if isinstance(k, tuple) and k[0] == login_id]:
+            for key in [k for k in self.outcomes if k[0] == login_id]:
                 self.outcomes.pop(key, None)
-            for key in [k for k in self.operation_locks if isinstance(k, tuple) and k[0] == login_id]:
+            for key in [k for k in self.operation_locks if k[0] == login_id]:
                 self.operation_locks.pop(key, None)
         for sess in closed:
             if sess.get('flow') is not None:

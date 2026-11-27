@@ -271,6 +271,36 @@ class ProtocolTests(unittest.TestCase):
         with DramaClient(lambda:{},None,auth=auth,load_route=lambda:route,save_route=save).connect():pass
         self.assertEqual(auth._follow.call_count,2)
 
+    def test_ensure_entry_missing_session_token_invalidates_cache_and_raises_401(self):
+        # Missing token before route follow.
+        cache=Mock()
+        session=SimpleNamespace(headers={},cookies=SimpleNamespace(jar=[]),_credential_binding=('scope',{},lambda:None,(),'gen'))
+        @contextmanager
+        def connected():yield session,{'id':'a','credential_revision':1}
+        auth=SimpleNamespace(_session=connected,_follow=Mock(return_value=SimpleNamespace(url=ENTRY)))
+        client=DramaClient(lambda:{},cache,auth=auth)
+        with self.assertRaises(CheckinError) as caught:
+            with client.connect():pass
+        self.assertEqual((caught.exception.code,caught.exception.status),('ACTIVITY_LOGIN_REQUIRED',401))
+        cache.invalidate.assert_called_once_with(session)
+        auth._follow.assert_not_called()
+
+        # Missing token after route follow drops cookie.
+        cache2=Mock()
+        jar=[SimpleNamespace(name='QWHD_SESSION_TOKEN',value='initial-token')]
+        session2=SimpleNamespace(headers={},cookies=SimpleNamespace(jar=jar),_credential_binding=('scope',{},lambda:None,(),'gen'))
+        @contextmanager
+        def connected2():yield session2,{'id':'a','credential_revision':1}
+        def drop_cookie(*_args,**_kwargs):
+            jar.clear()
+            return SimpleNamespace(url=ENTRY)
+        auth2=SimpleNamespace(_session=connected2,_follow=Mock(side_effect=drop_cookie))
+        client2=DramaClient(lambda:{},cache2,auth=auth2)
+        with self.assertRaises(CheckinError) as caught2:
+            with client2.connect():pass
+        self.assertEqual((caught2.exception.code,caught2.exception.status),('ACTIVITY_LOGIN_REQUIRED',401))
+        cache2.invalidate.assert_called_once_with(session2)
+
     def test_invite_link_must_be_the_official_owned_invitation(self):
         url='https://wx.10086.cn/qwhdhub/diy-client/1126082530?inviteId=owned&verCode=code'
         self.assertEqual(invitation_link('点击邀请 '+url+'。'),url)
@@ -389,6 +419,32 @@ class VisitPolicyTests(unittest.TestCase):
         with patch('activities.sunday_drama.visits.NetAgeClient',return_value=client):
             with self.assertRaises(CheckinError) as error:target.v5()
         self.assertEqual(error.exception.code,'QUALIFICATION_UNCONFIRMED')
+
+    def test_gift_session_handles_none_cache_load_without_type_error(self):
+        for initial_meta, expected_issued in (({'identity_created_at': 900}, 900), ({}, 1000)):
+            with self.subTest(initial_meta=initial_meta):
+                target=self.target()
+                target.cache.load.return_value=None
+                fake_client=Mock()
+                fake_client.post.return_value=SimpleNamespace(
+                    status_code=200,
+                    json=lambda:{'status':'1','data':{'phone':'138****0001','userLevel':'5','levelName':'全球通钻卡'}},
+                )
+                def fake_connect(scope,snap,client,initialize,**kw):
+                    client._credential_data=dict(initial_meta)
+                target.cache.connect.side_effect=fake_connect
+                drama=SimpleNamespace(snapshot={'id':'a','phone':'13800000001'},automatic=False,_call=Mock())
+                with patch('activities.sunday_drama.visits.requests.Session') as session_cls:
+                    session_cls.return_value.__enter__.return_value=fake_client
+                    with target.gift_session(drama) as (session, profile):
+                        self.assertIs(session, fake_client)
+                        self.assertEqual(profile['userLevel'], '5')
+                target.cache.sync.assert_called_once()
+                synced=target.cache.sync.call_args.kwargs['data']
+                self.assertEqual(synced['identity_created_at'], expected_issued)
+                self.assertTrue(synced['phone_verified'])
+                self.star.sessions.save.assert_called_once_with(
+                    'a', '13800000001', fake_client, source='app', created_at=expected_issued)
 
 
 if __name__=='__main__':unittest.main()

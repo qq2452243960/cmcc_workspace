@@ -6,14 +6,14 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from importlib import import_module, invalidate_caches
 from importlib.util import module_from_spec, spec_from_file_location
-from ipaddress import ip_address
+import logging
 import os
 from pathlib import Path
 import shutil
 import sys
 from threading import Event, RLock, Thread
 
-from flask import Flask, jsonify, render_template, request, send_file
+from flask import Flask, has_request_context, jsonify, render_template, request, send_file
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from activity_packages import (ActivityPackages, ActivityPackageStorage, BUNDLED_ACTIVITY_IDS, MAX_ARCHIVE,
@@ -21,7 +21,7 @@ from activity_packages import (ActivityPackages, ActivityPackageStorage, BUNDLED
 from activities.coc_client import COC_SCOPE
 from workspace.accounts.credentials import CredentialCache
 from workspace.accounts.storage import LoginStorageError
-from workspace.network_access import classify_access_host
+from workspace.feature_runtime import SharedBackgroundPool, SharedExecutorLease, regular_executor_scope
 from workspace.ui_assets import render_ui_page
 
 SHANGHAI = timezone(timedelta(hours=8))
@@ -35,6 +35,31 @@ PACKAGE_SAFE_EXTENSIONS = (
     'services_queries',
     'star_day_scheduler',
 )
+# Static cleanup map for bundled activities so permanent deletion cleans all
+# dedicated storage keys, prefixes, and credential scopes even in `pending`
+# (unloaded) state. Shared scopes (e.g. COC_SCOPE used by net-age) are NEVER listed.
+BUILTIN_CLEANUP = {
+    'wechat-checkin': {
+        'storage_keys': ('wechat-checkin', 'wechat-checkin-accounts'),
+        'storage_prefixes': (),
+        'credential_scopes': ('wechat-checkin', 'wechat-checkin:1021122301'),
+    },
+    'sunday-drama': {
+        'storage_keys': ('sunday-drama',),
+        'storage_prefixes': (),
+        'credential_scopes': ('sunday-drama', 'global-tone:privileges'),
+    },
+    'daily-gold': {
+        'storage_keys': ('daily-gold',),
+        'storage_prefixes': (),
+        'credential_scopes': ('daily-gold',),
+    },
+    'seven-day': {
+        'storage_keys': ('seven-day',),
+        'storage_prefixes': (),
+        'credential_scopes': (),
+    },
+}
 
 
 class PackageRegistration(Flask):
@@ -46,20 +71,24 @@ class PackageRegistration(Flask):
 
 class PlatformManager:
     def __init__(self, app, *, root_dir, package_dir=None, storage=None, credentials=None, accounts=None,
-                 now=None, features=None):
+                 now=None, features=None, regular_executor=None):
         self.app, self.root_dir, self.storage = app, Path(root_dir).resolve(), storage
         self.now = now or (lambda: datetime.now(SHANGHAI))
         self.features = features
+        self.regular_executor = regular_executor if regular_executor is not None else app.extensions.get('regular_executor')
         self.lock, self.quit, self.thread = RLock(), Event(), None
-        self.platforms, self.registry, self.warning = {}, {}, ''
+        self.platforms, self.registry, self.warning, self.load_error = {}, {}, '', ''
         self.packages = ActivityPackages(package_dir) if package_dir is not None else None
         self.catalog, self.releases, self.failures = {}, {}, {}
         if storage is not None:
-            saved = storage.load_platform_registry()
-            if saved is not None:
-                if not isinstance(saved, dict):
-                    raise LoginStorageError('平台管理记录格式无效，已保留原数据库。')
-                self.registry = saved
+            try:
+                saved = storage.load_platform_registry()
+                if saved is not None:
+                    if not isinstance(saved, dict):
+                        raise ValueError('平台管理记录格式无效，已保留原数据库。')
+                    self.registry = saved
+            except (LoginStorageError, ValueError) as error:
+                self.load_error = self.warning = str(error)
         for folder in sorted(self.root_dir.glob('*')):
             manifest_path = folder / 'manifest.json'
             if not manifest_path.is_file():
@@ -121,8 +150,9 @@ class PlatformManager:
             self._register_entry(self._entry(release, controller, namespace=namespace, metadata=metadata))
             return
         if builtin is not None:
-            controller = import_module(builtin.module).register(self.app, credentials, accounts,
-                                                               self._package_storage(platform_id))
+            with regular_executor_scope(self.regular_executor):
+                controller = import_module(builtin.module).register(self.app, credentials, accounts,
+                                                                   self._package_storage(platform_id))
             self._register_entry(self._entry(builtin, controller, namespace=builtin.module.rsplit('.', 1)[0]))
 
     def _validate_identity(self, manifest, current=None):
@@ -148,6 +178,14 @@ class PlatformManager:
             raise PlatformError('活动入口与平台已有路由冲突。', 409)
 
     def _register_package(self, manifest, credentials, accounts):
+        # Security boundary: installed activity plugins are executed in-process via
+        # `spec.loader.exec_module` inside the host Python interpreter (high-trust
+        # boundary, NOT a Python sandbox). `PACKAGE_SAFE_EXTENSIONS` and
+        # `ActivityPackageStorage` provide namespace separation against accidental
+        # cross-activity state collisions, not OS/runtime isolation against malicious
+        # code; package trust is enforced prior to installation by fail-closed
+        # Ed25519 signature verification (`verify_package_signature`) and local-only
+        # package management (`can_manage_packages`).
         # Each release has its own Python namespace. Relative imports and Flask resource paths
         # work with the same source layout in a checkout and in packaged clients.
         directory_key = sha256(str(manifest.folder).encode('utf-8')).hexdigest()[:16]
@@ -161,12 +199,18 @@ class PlatformManager:
         for key in PACKAGE_SAFE_EXTENSIONS:
             if key in self.app.extensions:
                 staging.extensions[key] = self.app.extensions[key]
+        package_executor = (self.regular_executor.lease(manifest.id)
+                            if isinstance(self.regular_executor, SharedBackgroundPool)
+                            else self.regular_executor)
+        if package_executor is not None:
+            staging.extensions['regular_executor'] = package_executor
         storage = self._package_storage(manifest.id)
         if isinstance(storage, ActivityPackageStorage):
             staging.extensions['credential_cache'] = CredentialCache(storage)
         try:
             spec.loader.exec_module(package)
-            controller = import_module(namespace + '.plugin').register(staging, credentials, accounts, storage)
+            with regular_executor_scope(package_executor):
+                controller = import_module(namespace + '.plugin').register(staging, credentials, accounts, storage)
             metadata = controller.metadata()
             if (not isinstance(metadata, dict) or not callable(controller.scheduler.start)
                     or any(not callable(getattr(controller, name)) for name in ('busy_login', 'forget', 'stop'))):
@@ -178,11 +222,24 @@ class PlatformManager:
                     controller.stop(wait=True)
                 except Exception:
                     self.app.logger.exception('Activity %s cleanup failed', manifest.id)
+            elif isinstance(package_executor, SharedExecutorLease):
+                package_executor.shutdown(wait=False, cancel_futures=True)
             self._unload(namespace)
             raise
         return controller, namespace, metadata
 
+    def _is_bundled_activity(self, platform_id: str) -> bool:
+        return (
+            platform_id in BUNDLED_ACTIVITY_IDS
+            or platform_id in BUILTIN_CLEANUP
+            or platform_id in self.catalog
+        )
+
     def _package_storage(self, platform_id):
+        # Raw host storage is only exposed to legacy built-in activities so verified
+        # official upgrades preserve keys such as `wechat-checkin-accounts` and
+        # `COC_SCOPE`; unsigned packages are unconditionally forbidden from
+        # overwriting any bundled activity ID in `install()`.
         builtin = self.catalog.get(platform_id)
         if self.storage is None or platform_id in BUNDLED_ACTIVITY_IDS or builtin and builtin.version == '0.0.0':
             return self.storage
@@ -236,20 +293,7 @@ class PlatformManager:
             return jsonify(platforms=self.public(), warning=self.warning, server_time=self.now().isoformat())
 
         def is_local_management():
-            if request.environ.get('workspace.local_access', False):
-                return True
-            if Path('/.dockerenv').exists() or os.environ.get('LINGXI_DOCKER') == '1':
-                _, local_name = classify_access_host(request.host)
-                if local_name:
-                    try:
-                        peer = ip_address(request.remote_addr or '')
-                        if peer.version == 6 and peer.ipv4_mapped is not None:
-                            peer = peer.ipv4_mapped
-                        if peer.is_loopback or peer.is_private:
-                            return True
-                    except ValueError:
-                        pass
-            return False
+            return bool(request.environ.get('workspace.local_access', False))
 
         def can_manage_packages():
             return self.packages is not None and is_local_management()
@@ -265,8 +309,8 @@ class PlatformManager:
                 payload = request.get_data(cache=False)
             except RequestEntityTooLarge as error:
                 raise PlatformError('活动 ZIP 包不能超过 16 MB。', 413) from error
-            verify_package_signature(payload, request.headers.get('X-Package-Signature'))
-            manifest = self.install(payload)
+            signature_verified = bool(verify_package_signature(payload, request.headers.get('X-Package-Signature')))
+            manifest = self.install(payload, signature_verified=signature_verified)
             return jsonify(message=f'{manifest.title} {manifest.version} 已导入，退出并重新启动工具台后生效。'), 201
 
         @self.app.get('/api/platforms/<platform_id>/package')
@@ -294,9 +338,17 @@ class PlatformManager:
             self.delete(platform_id)
             return jsonify(platforms=self.public(), message='活动已永久移除，任务、活动数据和模块均已清理。')
 
-    def install(self, payload):
+    def install(self, payload, *, signature_verified: bool | None = None):
+        # HTTP uploads always pass an explicit bool from `verify_package_signature()`;
+        # fail closed inside any request context if omitted, while preserving direct
+        # in-process Python calls outside HTTP requests.
+        verified = signature_verified if signature_verified is not None else (not has_request_context())
         with self.lock:
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
             def validate(manifest):
+                if not verified and self._is_bundled_activity(manifest.id):
+                    raise PlatformError('禁止未签名活动包覆盖内置活动，请使用官方签名包。', 403)
                 builtin = self.catalog.get(manifest.id)
                 releases = self.releases.get(manifest.id, [])
                 available = [*releases, builtin] if builtin else releases
@@ -391,6 +443,9 @@ class PlatformManager:
                 self.tick()
             except (PlatformError, LoginStorageError) as error:
                 self.warning = str(error)
+            except Exception:
+                logging.getLogger(__name__).exception('平台管理调度循环异常')
+                self.warning = '平台管理后台调度发生异常，请查看日志。'
 
     def shutdown(self):
         self.quit.set()
@@ -421,8 +476,31 @@ class PlatformManager:
         for callback in callbacks:
             callback(login_id)
 
+    @staticmethod
+    def _cleanup_spec(platform_id, controller, metadata, *, allow_controller_spec):
+        builtin = BUILTIN_CLEANUP.get(platform_id, {})
+        storage_keys = list(builtin.get('storage_keys', ()))
+        storage_prefixes = list(builtin.get('storage_prefixes', ()))
+        credential_scopes = list(builtin.get('credential_scopes', ()))
+        if allow_controller_spec:
+            for source in (controller, metadata):
+                if source is None:
+                    continue
+                getter = source.get if isinstance(source, dict) else (lambda name, default=(): getattr(source, name, default))
+                storage_keys.extend(k for k in (getter('cleanup_storage_keys', ()) or ()) if isinstance(k, str) and k)
+                storage_prefixes.extend(p for p in (getter('cleanup_storage_prefixes', ()) or ()) if isinstance(p, str) and p)
+                credential_scopes.extend(s for s in (getter('cleanup_credential_scopes', ()) or ()) if isinstance(s, str) and s)
+        # Preserve shared COC_SCOPE credentials still used by permanent net-age feature.
+        return (
+            list(dict.fromkeys(storage_keys)),
+            list(dict.fromkeys(storage_prefixes)),
+            [scope for scope in dict.fromkeys(credential_scopes) if scope != COC_SCOPE],
+        )
+
     def delete(self, platform_id):
         with self.lock:
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
             entry = self.platforms.get(platform_id)
             if entry is None:
                 releases = self.releases.get(platform_id)
@@ -439,14 +517,39 @@ class PlatformManager:
                 entry['stopped'] = True
             elif controller is not None:
                 controller.deleted = True
-            if self.storage is not None:
-                storage = self._package_storage(platform_id) if self.packages is not None else self.storage
+            host_cache = self.app.extensions.get('credential_cache')
+            ctrl_cache = getattr(controller, 'cache', None) if controller is not None else None
+            storage = (self._package_storage(platform_id) if self.packages is not None else self.storage) if self.storage is not None else None
+            is_package_storage = isinstance(storage, ActivityPackageStorage)
+            allow_controller_spec = (not is_package_storage) or (platform_id in BUILTIN_CLEANUP)
+            cleanup_keys, cleanup_prefixes, cleanup_scopes = self._cleanup_spec(
+                platform_id, controller, entry.get('metadata'), allow_controller_spec=allow_controller_spec,
+            )
+            if not is_package_storage and platform_id not in BUILTIN_CLEANUP and platform_id != COC_SCOPE:
+                if platform_id not in cleanup_scopes:
+                    cleanup_scopes.append(platform_id)
+            if storage is not None:
                 storage.delete_activity_data(platform_id)
-                if isinstance(storage, ActivityPackageStorage):
+                if is_package_storage:
                     storage.delete_credentials(scope=None)
-                elif platform_id != COC_SCOPE:
-                    # Preserve shared COC_SCOPE credentials still used by permanent net-age feature.
-                    storage.delete_credentials(scope=platform_id)
+            if self.storage is not None:
+                for key in cleanup_keys:
+                    self.storage.delete_activity_data(key)
+                for prefix in cleanup_prefixes:
+                    if hasattr(self.storage, 'delete_activity_data_prefix'):
+                        self.storage.delete_activity_data_prefix(prefix)
+                    elif hasattr(self.storage, 'activity_data_keys'):
+                        for key in self.storage.activity_data_keys(prefix):
+                            self.storage.delete_activity_data(key)
+            if is_package_storage and ctrl_cache is not None and ctrl_cache is not host_cache and hasattr(ctrl_cache, 'forget'):
+                ctrl_cache.forget()
+            for scope in cleanup_scopes:
+                if host_cache is not None and hasattr(host_cache, 'forget'):
+                    host_cache.forget(scope=scope)
+                if self.storage is not None and (host_cache is None or getattr(host_cache, 'storage', None) is not self.storage):
+                    self.storage.delete_credentials(scope=scope)
+                if ctrl_cache is not None and ctrl_cache is not host_cache and hasattr(ctrl_cache, 'forget'):
+                    ctrl_cache.forget(scope=scope)
             tombstone = {key: entry[key] for key in ('title', 'home', 'temporary')}
             tombstone.update(deleted_at=self.now().isoformat())
             updated = {**self.registry, platform_id: tombstone}

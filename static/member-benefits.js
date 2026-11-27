@@ -31,11 +31,27 @@
     return data;
   }
 
+  function safeHttpsUrl(url) {
+    return typeof url === 'string' && /^https:\/\//i.test(url.trim()) ? url.trim() : '';
+  }
+
+  function applyOfficialHref(link, url) {
+    const safeUrl = safeHttpsUrl(url);
+    if (safeUrl) {
+      link.href = safeUrl;
+      link.hidden = false;
+      return;
+    }
+    if (typeof link.removeAttribute === 'function') link.removeAttribute('href');
+    else delete link.href;
+    link.hidden = true;
+  }
+
   function officialLink(url, label) {
     const link = element('a', label, 'secondary');
-    link.href = url;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
+    applyOfficialHref(link, url);
     return link;
   }
 
@@ -388,9 +404,8 @@
             if (!active()) return;
             const {eligible, message} = checked.eligibility;
             showStatus(message, eligible ? '' : 'error');
-            link.href = checked.url || url;
             link.textContent = eligible ? '到官方确认' : '官方详情';
-            link.hidden = false;
+            applyOfficialHref(link, checked.url || url);
           } catch (error) {
             if (active()) showStatus(error.message, 'error');
           } finally {

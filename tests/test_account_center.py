@@ -101,9 +101,12 @@ class AccountCenterTests(unittest.TestCase):
         checkin = self.app.extensions['checkin_scheduler']
         for saved in (self.a, self.b):
             checkin.save({'login_ids': [saved.id], 'signin_enabled': True, 'flash_enabled': False})
+        a_state = self.states()[self.a.id]
         response = self.http.post('/api/logins/logout', json={'id': self.a.id})
         self.assertEqual(response.status_code, 200)
-        self.assertFalse(self.states()[self.a.id].auth_code)
+        self.assertNotIn(self.a.id, self.states())
+        self.assertFalse(any(key[1] == self.a.id for key in self.app.extensions['lingxi_chat_states']))
+        self.assertFalse(a_state.auth_code)
         self.assertTrue(self.states()[self.b.id].auth_code)
         self.assertEqual(self.http.get('/api/status').json['phone_masked'], '199****0002')
         self.assertEqual(len(self.http.get('/api/logins').json['accounts']), 1)
@@ -428,6 +431,214 @@ class AccountCenterTests(unittest.TestCase):
             with self.assertRaises(AppLoginError):
                 self.app.extensions['app_identity_recover'](snapshot)
             refresh.assert_not_called()
+
+    @patch('app.verify_token')
+    def test_logout_returns_409_json_for_all_busy_submodules_on_both_endpoints(self, verify):
+        self.http.post('/api/login/select', json={'id': self.a.id})
+        attached = self.http.post('/recharge/api/login/attach', json={'login_id': self.a.id}, headers=self.headers).json
+        account_id = attached['account_id']
+        store = self.app.extensions['unified_logins']
+        beans = self.app.extensions['checkin_beans']
+        busy_targets = (
+            ('star_scheduler', self.app.extensions['star_day_scheduler']),
+            ('monthly_scheduler', self.app.extensions['monthly_coupon_scheduler']),
+            ('checkin_scheduler', self.app.extensions['checkin_scheduler']),
+            ('mobile_rights', self.app.extensions['mobile_rights']),
+            ('platform_manager', self.app.extensions['platform_manager']),
+        )
+        for name, target in busy_targets:
+            with self.subTest(module=name):
+                with patch.object(target, 'busy_login', side_effect=lambda lid: lid == self.a.id):
+                    for route, payload, headers in (
+                        ('/api/logins/logout', {'id': self.a.id}, {}),
+                        ('/recharge/api/logout', {'account_id': account_id}, self.headers),
+                        ('/api/logout', {}, {}),
+                    ):
+                        resp = self.http.post(route, json=payload, headers=headers)
+                        self.assertEqual(resp.status_code, 409, (name, route))
+                        self.assertTrue(resp.is_json, (name, route))
+                        self.assertEqual(resp.json['code'], 'ACCOUNT_BUSY', (name, route))
+                        self.assertTrue(resp.json.get('error'), (name, route))
+                        self.assertIsNotNone(store.get_id(self.a.id))
+                        self.assertEqual(self.manager.get(account_id).pool_login_id, self.a.id)
+                        self.assertEqual(self.clients[0].mode, 'app')
+        # Exercise the real CheckinBeans.busy_login() path (self.running).
+        with beans.lock:
+            beans.running.add(self.a.id)
+        try:
+            self.assertTrue(beans.busy_login(self.a.id))
+            self.assertFalse(beans.busy_login(self.b.id))
+            for route, payload, headers in (
+                ('/api/logins/logout', {'id': self.a.id}, {}),
+                ('/recharge/api/logout', {'account_id': account_id}, self.headers),
+                ('/api/logout', {}, {}),
+            ):
+                resp = self.http.post(route, json=payload, headers=headers)
+                self.assertEqual(resp.status_code, 409, route)
+                self.assertTrue(resp.is_json, route)
+                self.assertEqual(resp.json['code'], 'ACCOUNT_BUSY', route)
+                self.assertIsNotNone(store.get_id(self.a.id))
+                self.assertEqual(self.clients[0].mode, 'app')
+        finally:
+            with beans.lock:
+                beans.running.discard(self.a.id)
+        self.assertFalse(beans.busy_login(self.a.id))
+
+    def test_logout_converts_submodule_forget_409_and_storage_503_to_json(self):
+        from features.checkin.client import CheckinError
+        from features.checkin.scheduler import CheckinTaskError
+        from features.monthly_coupon.scheduler import MonthlyTaskError
+        from features.star_day.client import StarDayError
+        from workspace.accounts.storage import LoginStorageError
+
+        store = self.app.extensions['unified_logins']
+        cases = (
+            ('checkin_beans', CheckinError('AI 豆任务运行中', 'TASK_BUSY', 409), 409, 'TASK_BUSY'),
+            ('monthly_coupon_scheduler', MonthlyTaskError('每月话费券运行中', 409), 409, 'ACCOUNT_BUSY'),
+            ('star_day_scheduler', StarDayError('星动日运行中', 'ACCOUNT_BUSY', 409), 409, 'ACCOUNT_BUSY'),
+            ('checkin_scheduler', CheckinTaskError('签到运行中', 409), 409, 'TASK_ERROR'),
+            ('mobile_rights', LoginStorageError('数据库只读'), 503, 'STORAGE_ERROR'),
+        )
+        for ext_name, exc, expected_status, expected_code in cases:
+            with self.subTest(ext=ext_name, status=expected_status):
+                attached = self.http.post('/recharge/api/login/attach', json={'login_id': self.a.id}, headers=self.headers).json
+                account_id = attached['account_id']
+                with patch.object(self.app.extensions[ext_name], 'forget', side_effect=exc):
+                    resp = self.http.post('/api/logins/logout', json={'id': self.a.id})
+                    self.assertEqual(resp.status_code, expected_status)
+                    self.assertTrue(resp.is_json)
+                    self.assertEqual(resp.json['code'], expected_code)
+                    self.assertIsNotNone(store.get_id(self.a.id))
+                # Re-attach in case previous race-path logout cleared recharge client before clear_login_states raised.
+                attached = self.http.post('/recharge/api/login/attach', json={'login_id': self.a.id}, headers=self.headers).json
+                account_id = attached['account_id']
+                with patch.object(self.app.extensions[ext_name], 'forget', side_effect=exc):
+                    resp = self.http.post('/recharge/api/logout', json={'account_id': account_id}, headers=self.headers)
+                    self.assertEqual(resp.status_code, expected_status)
+                    self.assertTrue(resp.is_json)
+                    self.assertEqual(resp.json['code'], expected_code)
+                    self.assertIsNotNone(store.get_id(self.a.id))
+
+        # Verify enable_recharge=False also enforces unified busy checks & 409/503 conversion cleanly.
+        plain_app = create_app(enable_recharge=False)
+        plain_app.testing = True
+        plain_http = plain_app.test_client()
+        plain_store = plain_app.extensions['unified_logins']
+        saved = plain_store.remember('19900000099', 'JSESSIONID=plain', {}, 'tok', '无充值')
+        plain_beans = plain_app.extensions['checkin_beans']
+        with plain_beans.lock:
+            plain_beans.running.add(saved.id)
+        try:
+            resp = plain_http.post('/api/logins/logout', json={'id': saved.id})
+            self.assertEqual(resp.status_code, 409)
+            self.assertEqual(resp.json['code'], 'ACCOUNT_BUSY')
+            self.assertIsNotNone(plain_store.get_id(saved.id))
+        finally:
+            with plain_beans.lock:
+                plain_beans.running.discard(saved.id)
+        with patch.object(plain_beans, 'forget', side_effect=CheckinError('忙碌', 'TASK_BUSY', 409)):
+            resp = plain_http.post('/api/logins/logout', json={'id': saved.id})
+            self.assertEqual(resp.status_code, 409)
+            self.assertEqual(resp.json['code'], 'TASK_BUSY')
+            self.assertIsNotNone(plain_store.get_id(saved.id))
+        with patch.object(plain_beans, 'forget', side_effect=LoginStorageError('存储异常')):
+            resp = plain_http.post('/api/logins/logout', json={'id': saved.id})
+            self.assertEqual(resp.status_code, 503)
+            self.assertEqual(resp.json['code'], 'STORAGE_ERROR')
+            self.assertIsNotNone(plain_store.get_id(saved.id))
+
+    @patch('app.verify_token')
+    def test_logout_frees_chat_states_for_both_recharge_modes_and_checks_busy_inside_phone_lock(self, verify):
+        import threading
+
+        # 1. enable_recharge=True across multiple browser sessions.
+        second_http = self.app.test_client()
+        second_http.get('/')
+        self.http.post('/api/login/select', json={'id': self.a.id})
+        self.http.post('/api/login/select', json={'id': self.b.id})
+        second_http.post('/api/login/select', json={'id': self.a.id})
+        states_before = [v for k, v in self.app.extensions['lingxi_chat_states'].items() if k[1] == self.a.id]
+        self.assertEqual(len(states_before), 2)
+        resp = self.http.post('/api/logins/logout', json={'id': self.a.id})
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(any(k[1] == self.a.id for k in self.app.extensions['lingxi_chat_states']))
+        self.assertTrue(all(not s.auth_code and not s.app_phone for s in states_before))
+        self.assertTrue(any(k[1] == self.b.id for k in self.app.extensions['lingxi_chat_states']))
+
+        # 2. enable_recharge=False: busy check executes INSIDE unified.phone_lock(phone) and clears chat_states.
+        plain_app = create_app(enable_recharge=False)
+        plain_app.testing = True
+        plain_http = plain_app.test_client()
+        plain_http.get('/')
+        plain_store = plain_app.extensions['unified_logins']
+        plain_a = plain_store.remember('19900000091', 'JSESSIONID=pa', {}, 'tok-pa', '无充值A')
+        plain_b = plain_store.remember('19900000092', 'JSESSIONID=pb', {}, 'tok-pb', '无充值B')
+        plain_http.post('/api/login/select', json={'id': plain_a.id})
+        plain_http.post('/api/login/select', json={'id': plain_b.id})
+        plain_a_state = next(v for k, v in plain_app.extensions['lingxi_chat_states'].items() if k[1] == plain_a.id)
+
+        lock_held_during_busy_check = []
+        busy_flag = {'value': True}
+
+        def check_busy(login_id):
+            if login_id != plain_a.id:
+                return False
+            probe = {}
+
+            def try_lock():
+                lock = plain_store.phone_lock(plain_a.phone)
+                acquired = lock.acquire(blocking=False)
+                if acquired:
+                    lock.release()
+                probe['held_by_caller'] = not acquired
+
+            t = threading.Thread(target=try_lock)
+            t.start()
+            t.join(2)
+            lock_held_during_busy_check.append(probe['held_by_caller'])
+            return busy_flag['value']
+
+        with patch.object(plain_app.extensions['checkin_beans'], 'busy_login', side_effect=check_busy):
+            blocked = plain_http.post('/api/logins/logout', json={'id': plain_a.id})
+            self.assertEqual(blocked.status_code, 409)
+            self.assertEqual(blocked.json['code'], 'ACCOUNT_BUSY')
+            self.assertIsNotNone(plain_store.get_id(plain_a.id))
+            self.assertTrue(any(k[1] == plain_a.id for k in plain_app.extensions['lingxi_chat_states']))
+
+            busy_flag['value'] = False
+            ok = plain_http.post('/api/logins/logout', json={'id': plain_a.id})
+            self.assertEqual(ok.status_code, 200)
+        self.assertEqual(lock_held_during_busy_check, [True, True])
+        self.assertFalse(any(k[1] == plain_a.id for k in plain_app.extensions['lingxi_chat_states']))
+        self.assertFalse(plain_a_state.auth_code)
+        self.assertTrue(any(k[1] == plain_b.id for k in plain_app.extensions['lingxi_chat_states']))
+
+    def test_no_shadowed_duplicate_methods_across_codebase(self):
+        import ast
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        duplicates = []
+        for target in ('app.py', 'workspace', 'features', 'activities', 'recharge'):
+            path = root / target
+            files = [path] if path.is_file() else sorted(path.rglob('*.py'))
+            for py_file in files:
+                tree = ast.parse(py_file.read_text('utf-8'), filename=str(py_file))
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.ClassDef):
+                        continue
+                    seen = {}
+                    for item in node.body:
+                        if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            continue
+                        if any(isinstance(d, ast.Attribute) and d.attr in ('setter', 'deleter')
+                               for d in item.decorator_list):
+                            continue
+                        if item.name in seen:
+                            duplicates.append((str(py_file.relative_to(root)), node.name, item.name, seen[item.name], item.lineno))
+                        else:
+                            seen[item.name] = item.lineno
+        self.assertEqual(duplicates, [], f'Found shadowed duplicate methods: {duplicates}')
 
 
 if __name__ == '__main__':

@@ -28,6 +28,7 @@ import type { ChatAccountState } from '../../api/lingxiChat';
 import type { AccountPublic } from '../../api/types';
 import { AccountRail } from '../../components/AccountRail';
 import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../core/events';
+import { safeStorageGet, safeStorageSet } from '../../core/storage';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { useVisibilityPoll } from '../../shell/hooks/useVisibilityPoll';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
@@ -88,16 +89,32 @@ export function LingxiChatPage() {
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollBoxRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
   const chosenIdRef = useRef(chosenId);
   chosenIdRef.current = chosenId;
   const accountsRef = useRef(accounts);
   accountsRef.current = accounts;
-  const streamingRef = useRef(streaming);
-  streamingRef.current = streaming;
-  const switchingRef = useRef(switching);
-  switchingRef.current = switching;
+  const streamingRef = useRef(false);
+  const switchingRef = useRef(false);
+
+  const setStreamingSync = useCallback((next: boolean) => {
+    streamingRef.current = next;
+    if (mountedRef.current) setStreaming(next);
+  }, []);
+
+  const setSwitchingSync = useCallback((next: boolean) => {
+    switchingRef.current = next;
+    if (mountedRef.current) setSwitching(next);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const scrollToBottomIfNear = useCallback((force = false) => {
     const box = scrollBoxRef.current;
@@ -109,10 +126,10 @@ export function LingxiChatPage() {
   }, []);
 
   const refreshStatus = useCallback(async (loginId: string) => {
-    if (!loginId) return;
+    if (!loginId || !mountedRef.current) return;
     try {
       const state = await fetchChatStatus(loginId);
-      if (selectedIdRef.current === loginId) {
+      if (mountedRef.current && selectedIdRef.current === loginId) {
         setAccountState(state);
       }
     } catch {
@@ -121,36 +138,44 @@ export function LingxiChatPage() {
   }, []);
 
   const connectAccount = useCallback(async (loginId: string) => {
+    if (!mountedRef.current) return;
     const record = accountsRef.current.find((item) => item.id === loginId);
     if (!record || record.status === 'login_required' || streamingRef.current || switchingRef.current) {
       return;
     }
+    chosenIdRef.current = loginId;
     setChosenId(loginId);
-    setSwitching(true);
+    setSwitchingSync(true);
     setAccountFeedback('正在连接所选账号…');
     try {
       const state = await selectChatLogin(loginId);
+      if (!mountedRef.current) return;
+      selectedIdRef.current = loginId;
       setSelectedId(loginId);
-      window.sessionStorage.setItem('lingxi-login', loginId);
+      safeStorageSet('session', 'lingxi-login', loginId);
       setAccountState(state);
       setAccountFeedback('');
     } catch (error) {
+      if (!mountedRef.current) return;
       setAccountFeedback(error instanceof Error ? error.message : '连接账号失败。');
-      setChosenId(selectedIdRef.current || loginId);
+      const fallback = selectedIdRef.current || loginId;
+      chosenIdRef.current = fallback;
+      setChosenId(fallback);
     } finally {
-      setSwitching(false);
+      setSwitchingSync(false);
     }
-  }, []);
+  }, [setSwitchingSync]);
 
   const loadAccounts = useRefreshQueue<boolean>(async (autoConnect = true) => {
     try {
       const data = await fetchLogins();
+      if (!mountedRef.current) return;
       accountsRef.current = data.accounts;
       setAccounts(data.accounts);
       const previous =
         selectedIdRef.current
         || chosenIdRef.current
-        || window.sessionStorage.getItem('lingxi-login')
+        || safeStorageGet('session', 'lingxi-login')
         || '';
       const validIds = new Set(data.accounts.map((row) => row.id));
       const chosen =
@@ -159,17 +184,21 @@ export function LingxiChatPage() {
         ?? data.accounts.find((row) => row.status !== 'login_required')
         ?? data.accounts[0];
       const nextChosen = chosen?.id ?? '';
+      chosenIdRef.current = nextChosen;
       setChosenId(nextChosen);
       if (selectedIdRef.current && !validIds.has(selectedIdRef.current)) {
+        selectedIdRef.current = '';
         setSelectedId('');
         setAccountState({ has_credentials: false, verified: false });
         setAccountFeedback('该账号已退出，请重新选择。');
       }
-      if (autoConnect && !selectedIdRef.current && chosen && chosen.status !== 'login_required') {
+      if (mountedRef.current && autoConnect && !selectedIdRef.current && chosen && chosen.status !== 'login_required') {
         await connectAccount(chosen.id);
       }
     } catch (error) {
-      setAccountFeedback(error instanceof Error ? error.message : '账号列表读取失败。');
+      if (mountedRef.current) {
+        setAccountFeedback(error instanceof Error ? error.message : '账号列表读取失败。');
+      }
     }
   });
 
@@ -187,7 +216,7 @@ export function LingxiChatPage() {
     const onFocus = () => {
       if (!streamingRef.current && !switchingRef.current) {
         void loadAccounts(true).then(() => {
-          if (selectedIdRef.current) void refreshStatus(selectedIdRef.current);
+          if (mountedRef.current && selectedIdRef.current) void refreshStatus(selectedIdRef.current);
         });
       }
     };
@@ -223,10 +252,11 @@ export function LingxiChatPage() {
   const messages = histories[selectedId] ?? [];
 
   const handleSelectAccount = (id: string) => {
-    if (streaming || switching) return;
+    if (streamingRef.current || switchingRef.current) return;
     const record = accounts.find((item) => item.id === id);
     if (!record) return;
     if (record.status === 'login_required') {
+      chosenIdRef.current = id;
       setChosenId(id);
       setAccountFeedback('该账号需要重新登录，请先在账号管理完成验证。');
       return;
@@ -235,13 +265,16 @@ export function LingxiChatPage() {
   };
 
   const handleNewChat = async () => {
-    if (!selectedId || streaming || switching) return;
+    if (!selectedId || streamingRef.current || switchingRef.current) return;
     try {
       await startNewConversation(selectedId);
+      if (!mountedRef.current) return;
       setHistories((prev) => ({ ...prev, [selectedId]: [] }));
       setChatFeedback('已开始新对话。');
     } catch (error) {
-      setChatFeedback(error instanceof Error ? error.message : '新建对话失败。');
+      if (mountedRef.current) {
+        setChatFeedback(error instanceof Error ? error.message : '新建对话失败。');
+      }
     }
   };
 
@@ -256,7 +289,7 @@ export function LingxiChatPage() {
       const replyMsgId = `a-${Date.now() + 1}`;
       setDraft('');
       setChatFeedback('');
-      setStreaming(true);
+      setStreamingSync(true);
       setHistories((prev) => ({
         ...prev,
         [loginId]: [
@@ -272,6 +305,7 @@ export function LingxiChatPage() {
       let received = false;
 
       const updateReply = (updater: (msg: ChatMessage) => ChatMessage) => {
+        if (!mountedRef.current) return;
         setHistories((prev) => ({
           ...prev,
           [loginId]: (prev[loginId] ?? []).map((msg) =>
@@ -286,6 +320,7 @@ export function LingxiChatPage() {
           { message: text, login_id: loginId },
           controller.signal,
           (event) => {
+            if (!mountedRef.current) return;
             if (event.type === 'clear') {
               received = false;
               updateReply((msg) => ({ ...msg, text: '', cards: [] }));
@@ -313,11 +348,13 @@ export function LingxiChatPage() {
             }
           },
         );
+        if (!mountedRef.current) return;
         if (!ended) {
           throw new Error('连接已中断，回复可能不完整。');
         }
         updateReply((msg) => ({ ...msg, streaming: false }));
       } catch (error) {
+        if (!mountedRef.current) return;
         const isAbort = error instanceof DOMException && error.name === 'AbortError';
         const hint = isAbort
           ? '已停止接收。'
@@ -332,11 +369,15 @@ export function LingxiChatPage() {
         setChatFeedback(hint);
       } finally {
         abortRef.current = null;
-        setStreaming(false);
-        void loadAccounts(false).then(() => refreshStatus(loginId));
+        setStreamingSync(false);
+        if (mountedRef.current) {
+          void loadAccounts(false).then(() => {
+            if (mountedRef.current) void refreshStatus(loginId);
+          });
+        }
       }
     },
-    [hasCredentials, loadAccounts, refreshStatus, scrollToBottomIfNear],
+    [hasCredentials, loadAccounts, refreshStatus, scrollToBottomIfNear, setStreamingSync],
   );
 
   const railItems = useMemo(

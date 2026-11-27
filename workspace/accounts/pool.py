@@ -6,8 +6,18 @@ import secrets
 import time
 import re
 from threading import Event, RLock, Thread
+from weakref import WeakValueDictionary
 
+from workspace.accounts.credentials import _WeakRLock
 from workspace.accounts.storage import LoginStorageError
+
+
+def accounts_load_error(accounts) -> str:
+    return str(
+        getattr(accounts, 'load_error', '')
+        or getattr(getattr(accounts, '__self__', None), 'load_error', '')
+        or ''
+    )
 
 
 @dataclass
@@ -37,7 +47,7 @@ class UnifiedLogins:
         self.lock = RLock()
         self.records = {}
         self.pending = {}
-        self.phone_locks = {}
+        self.phone_locks = WeakValueDictionary()
         self.credential_revisions = {}
         self.storage, self.warning, self.load_error = storage, '', ''
         if storage is not None:
@@ -93,7 +103,11 @@ class UnifiedLogins:
 
     def phone_lock(self, phone):
         with self.lock:
-            return self.phone_locks.setdefault(phone, RLock())
+            lock = self.phone_locks.get(phone)
+            if lock is None:
+                lock = _WeakRLock()
+                self.phone_locks[phone] = lock
+            return lock
 
     def get(self, phone):
         with self.lock:
@@ -114,6 +128,8 @@ class UnifiedLogins:
 
     def remember(self, phone, cookie, profile, token, name='', *, app_context=None):
         with self.lock:
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
             old = self.records.get(phone)
             if old is not None:
                 record = old

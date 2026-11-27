@@ -24,9 +24,11 @@ class UiAssetsIntegrationTests(unittest.TestCase):
         self.client = self.app.test_client()
 
     def authenticate(self):
+        csrf = self.client.get('/api/csrf').json['csrf_token']
         response = self.client.post(
             '/api/access/password',
             json={'password': PASSWORD, 'confirmation': PASSWORD},
+            headers={'X-CSRF-Token': csrf},
         )
         self.assertEqual(response.status_code, 200)
 

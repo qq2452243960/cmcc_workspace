@@ -1,11 +1,13 @@
 """Independent daily progress and durable sign-in intents for the web channel."""
 from copy import deepcopy
 from datetime import datetime, timedelta
+import logging
 import re
 from threading import Event, RLock, Thread
 
+from workspace.accounts.pool import accounts_load_error
 from workspace.accounts.storage import LoginStorageError
-from workspace.feature_runtime import ThreadPoolExecutor
+from workspace.feature_runtime import bind_regular_executor, shutdown_regular_executor
 from recharge.cmcc import SHANGHAI
 from .client import WebCheckinClient, WebCheckinError
 
@@ -28,7 +30,9 @@ class WebCheckinScheduler:
         self.independent = independent
         self.shared_references = shared_references
         self.now = now or (lambda: datetime.now(SHANGHAI))
-        self.executor = executor or ThreadPoolExecutor(max_workers=12, thread_name_prefix='checkin-web')
+        self.executor, self._owns_executor = bind_regular_executor(
+            executor, max_workers=12, thread_name_prefix='checkin-web',
+        )
         self.lock, self.quit, self.thread = RLock(), Event(), None
         self.running, self.pending_login, self.readiness = set(), set(), {}
         self.warning = self.load_error = ''
@@ -46,7 +50,7 @@ class WebCheckinScheduler:
                 known = {account['id'] for account in self.accounts()}
                 updated = deepcopy(self.data)
                 has_persisted = any(updated[k] for k in ('observations', 'records', 'attempts'))
-                if not getattr(self.accounts, 'load_error', '') and (known or not has_persisted):
+                if not accounts_load_error(self.accounts) and (known or not has_persisted):
                     for key in ('observations', 'records', 'attempts'):
                         updated[key] = {login_id: value for login_id, value in updated[key].items() if login_id in known}
                 for days in updated['attempts'].values():
@@ -198,75 +202,86 @@ class WebCheckinScheduler:
                 updated['attempts'][owner] = {date: item for date, item in days.items() if date >= cutoff}
             self._commit(updated)
             self.running.add(login_id)
-        self.executor.submit(self._perform, login_id, kind, day)
+        try:
+            self.executor.submit(self._perform, login_id, kind, day)
+        except RuntimeError:
+            with self.lock:
+                self.running.discard(login_id)
+            raise
         return True
 
     def _perform(self, login_id, kind, day):
-        submitted, result, state, message, code = False, {}, 'ready', '已核对官方网页签到状态。', ''
-        with self.lock:
-            previous = deepcopy(self.data['attempts'][login_id][day])
-        uncertain = bool(previous.get('uncertain') or previous.get('submitted'))
-
-        def before_submit():
-            nonlocal submitted
-            self._account(login_id)
-            with self.lock:
-                if self.quit.is_set():
-                    raise WebCheckinError('任务已停止，本次没有提交。', 'STOPPED', 409)
-                updated = deepcopy(self.data)
-                updated['attempts'][login_id][day].update(submitted=True, uncertain=True)
-                self._commit(updated)
-                submitted = True
-
+        pending = False
         try:
-            client = self.client_factory(lambda: self.credentials(login_id))
-            result = (client.signin(before_submit=before_submit)
-                      if kind in ('signin', 'automatic') and not uncertain else client.status())
-            signed = result.get('today_signed') and result.get('sign_date') == day
-            if signed:
-                state, message, uncertain = 'signed', result.get('message') or '今日已签到。', False
-            elif result.get('cycle_complete'):
-                state, message, uncertain = 'completed', '本周期签到已完成。', False
-            elif uncertain:
-                state, message = 'unknown_result', '上次签到结果待核实，官方尚未确认今日签到；不会自动重复提交。'
-            elif kind in ('signin', 'automatic'):
-                state, message, uncertain = 'unknown_result', result.get('message') or '签到已提交，等待官方确认。', True
-            else:
-                message = result.get('message') or '今日尚未签到。'
-        except (WebCheckinError, LoginStorageError) as error:
-            code = str(getattr(error, 'code', 'STORAGE_ERROR'))
-            uncertain = bool(getattr(error, 'uncertain', False) or uncertain)
-            if uncertain:
-                state = 'unknown_result'
-            elif getattr(error, 'status', None) == 401 or code in ('LOGIN_REQUIRED', 'ACTIVITY_LOGIN_REQUIRED'):
-                state = 'login_required'
-            elif code in ('INELIGIBLE', 'ACTIVITY_UNAVAILABLE', 'NOT_ELIGIBLE', 'USER_LIMITED'):
-                state = 'ineligible'
-            elif code == '-800' or re.search(r'FREQUEN|LIMIT|TOO_MANY|RISK|CAPTCHA|VERIFY|429', code):
-                state = 'rate_limited'
-            else:
-                state = 'failed'
-            message = str(error)
-        with self.lock:
-            updated = deepcopy(self.data)
-            observation = updated['observations'].setdefault(login_id, {})
-            observation.update({key: deepcopy(result[key]) for key in OBSERVATION_FIELDS if key in result})
-            observation.update(message=_message(message), last_at=self.now().isoformat())
-            attempt = updated['attempts'][login_id][day]
-            failures = attempt.get('failures', 0)+(state in ('failed', 'unknown_result', 'ineligible', 'rate_limited'))
-            attempt.update(state=state, message=_message(message), finished_at=self.now().isoformat(),
-                           failures=failures, submitted=submitted and uncertain, uncertain=uncertain, code=code)
-            records = updated['records'].setdefault(login_id, [])
-            records.append({'kind': kind, 'state': state, 'message': _message(message), 'at': self.now().isoformat()})
-            updated['records'][login_id] = records[-120:]
-            self._commit(updated)
-            self.running.discard(login_id)
-            pending = login_id in self.pending_login
-            self.pending_login.discard(login_id)
+            submitted, result, state, message, code = False, {}, 'ready', '已核对官方网页签到状态。', ''
+            with self.lock:
+                previous = deepcopy(self.data['attempts'][login_id][day])
+            uncertain = bool(previous.get('uncertain') or previous.get('submitted'))
+
+            def before_submit():
+                nonlocal submitted
+                self._account(login_id)
+                with self.lock:
+                    if self.quit.is_set():
+                        raise WebCheckinError('任务已停止，本次没有提交。', 'STOPPED', 409)
+                    updated = deepcopy(self.data)
+                    updated['attempts'][login_id][day].update(submitted=True, uncertain=True)
+                    self._commit(updated)
+                    submitted = True
+
+            try:
+                client = self.client_factory(lambda: self.credentials(login_id))
+                result = (client.signin(before_submit=before_submit)
+                          if kind in ('signin', 'automatic') and not uncertain else client.status())
+                signed = result.get('today_signed') and result.get('sign_date') == day
+                if signed:
+                    state, message, uncertain = 'signed', result.get('message') or '今日已签到。', False
+                elif result.get('cycle_complete'):
+                    state, message, uncertain = 'completed', '本周期签到已完成。', False
+                elif uncertain:
+                    state, message = 'unknown_result', '上次签到结果待核实，官方尚未确认今日签到；不会自动重复提交。'
+                elif kind in ('signin', 'automatic'):
+                    state, message, uncertain = 'unknown_result', result.get('message') or '签到已提交，等待官方确认。', True
+                else:
+                    message = result.get('message') or '今日尚未签到。'
+            except (WebCheckinError, LoginStorageError) as error:
+                code = str(getattr(error, 'code', 'STORAGE_ERROR'))
+                uncertain = bool(getattr(error, 'uncertain', False) or uncertain)
+                if uncertain:
+                    state = 'unknown_result'
+                elif getattr(error, 'status', None) == 401 or code in ('LOGIN_REQUIRED', 'ACTIVITY_LOGIN_REQUIRED'):
+                    state = 'login_required'
+                elif code in ('INELIGIBLE', 'ACTIVITY_UNAVAILABLE', 'NOT_ELIGIBLE', 'USER_LIMITED'):
+                    state = 'ineligible'
+                elif code == '-800' or re.search(r'FREQUEN|LIMIT|TOO_MANY|RISK|CAPTCHA|VERIFY|429', code):
+                    state = 'rate_limited'
+                else:
+                    state = 'failed'
+                message = str(error)
+            with self.lock:
+                updated = deepcopy(self.data)
+                observation = updated['observations'].setdefault(login_id, {})
+                observation.update({key: deepcopy(result[key]) for key in OBSERVATION_FIELDS if key in result})
+                observation.update(message=_message(message), last_at=self.now().isoformat())
+                attempt = updated['attempts'].setdefault(login_id, {}).setdefault(day, {})
+                failures = attempt.get('failures', 0)+(state in ('failed', 'unknown_result', 'ineligible', 'rate_limited'))
+                attempt.update(state=state, message=_message(message), finished_at=self.now().isoformat(),
+                               failures=failures, submitted=submitted and uncertain, uncertain=uncertain, code=code)
+                records = updated['records'].setdefault(login_id, [])
+                records.append({'kind': kind, 'state': state, 'message': _message(message), 'at': self.now().isoformat()})
+                updated['records'][login_id] = records[-120:]
+                self._commit(updated)
+        finally:
+            with self.lock:
+                self.running.discard(login_id)
+                pending = login_id in self.pending_login
+                self.pending_login.discard(login_id)
         if pending and not self.quit.is_set():
             self.logged_in(login_id)
 
     def tick(self):
+        if accounts_load_error(self.accounts):
+            return
         now, day, accounts = self.now(), self.now().date().isoformat(), self.accounts()
         with self.lock:
             settings = dict(self.data['settings'])
@@ -318,6 +333,9 @@ class WebCheckinScheduler:
                     self.tick()
                 except (WebCheckinError, LoginStorageError) as error:
                     self.warning = str(error)
+                except Exception:
+                    logging.getLogger(__name__).exception('网页签到调度循环异常')
+                    self.warning = '网页签到后台调度发生异常，请查看日志。'
                 self.quit.wait(1)
 
         self.thread = Thread(target=loop, daemon=True, name='web-checkin-daily')
@@ -327,4 +345,4 @@ class WebCheckinScheduler:
         self.quit.set()
         if self.thread is not None:
             self.thread.join(timeout=2)
-        self.executor.shutdown(wait=wait)
+        shutdown_regular_executor(self.executor, owns_executor=self._owns_executor, wait=wait, cancel_futures=True)

@@ -113,7 +113,7 @@ def _keychain():
         raise KeychainError('无法加载 macOS 钥匙串服务。') from error
 
 
-def crypt_credentials(data: bytes, *, decrypt=False) -> bytes:
+def crypt_credentials(data: bytes, *, decrypt=False, create=True) -> bytes:
     nonce_start = len(_FORMAT)
     nonce_end = nonce_start + _NONCE_SIZE
     if decrypt and (not data.startswith(_FORMAT) or len(data) < nonce_end + _TAG_SIZE):
@@ -121,7 +121,7 @@ def crypt_credentials(data: bytes, *, decrypt=False) -> bytes:
 
     keychain = _keychain()
     key = keychain.read()
-    if key is None and not decrypt:
+    if key is None and not decrypt and create:
         candidate = AESGCM.generate_key(bit_length=_KEY_SIZE * 8)
         # SecItemAdd never replaces another process's key on a duplicate item.
         key = candidate if keychain.add(candidate) else keychain.read()

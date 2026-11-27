@@ -1,9 +1,9 @@
 # Only send runtime source and public assets to the image builder.
 **
-!/*.py
+!/app.py
+!/activity_packages.py
+!/runtime_paths.py
 !/requirements.txt
-!/package.json
-!/package-lock.json
 !/workspace/
 !/workspace/**
 !/features/
@@ -19,6 +19,10 @@
 !/web/
 !/web/**
 
+/desktop.py
+/package.json
+/package-lock.json
+/recharge/member_benefits_runtime/assets/wheel-0.0.8/
 /static/ui/
 **/tests/
 **/__pycache__/

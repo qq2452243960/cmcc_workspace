@@ -33,6 +33,7 @@ class DatabaseTests(unittest.TestCase):
         self.path = Path(self.directory.name) / 'accounts.sqlite3'
         self.codec = Fernet(Fernet.generate_key())
         self.storage = DatabaseLoginStorage(self.path, protect=self.codec.encrypt, unprotect=self.codec.decrypt)
+        self.addCleanup(self.storage.close)
         self.pool = UnifiedLogins(self.storage)
 
     def remember(self, phone='19900000001'):
@@ -74,7 +75,10 @@ class DatabaseTests(unittest.TestCase):
         self.storage.unprotect = Mock(side_effect=LoginStorageError('无法解密本机登录态'))
         restored = UnifiedLogins(self.storage)
         self.assertTrue(restored.warning)
-        restored.remember('19900000003', 'JSESSIONID=new', {}, 'new')
+        self.assertTrue(restored.load_error)
+        with self.assertRaises(LoginStorageError):
+            restored.remember('19900000003', 'JSESSIONID=new', {}, 'new')
+        self.assertIsNone(restored.get('19900000003'))
         with closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute('SELECT login_id,payload FROM account_sessions').fetchall(), [(saved.id,b'corrupt')])
 
@@ -118,6 +122,7 @@ class MacOSCredentialStorageTests(unittest.TestCase):
         self.enterContext(patch.object(account_storage, 'os', SimpleNamespace(name='posix', environ={})))
         self.enterContext(patch.object(macos_keychain, '_keychain', return_value=self.keychain))
         self.storage = DatabaseLoginStorage(self.path)
+        self.addCleanup(self.storage.close)
 
     def test_macos_persists_and_restores_accounts_and_activity_credentials(self):
         account = UnifiedLogins(self.storage).remember('19900000001', 'fixture-cookie', {}, 'fixture-token')

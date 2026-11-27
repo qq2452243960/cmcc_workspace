@@ -1,10 +1,18 @@
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import Mock, patch
+import warnings
 
+from curl_cffi.utils import CurlCffiWarning
 import features.member_benefits.protocol as protocol_module
+from workspace.accounts.storage import DatabaseLoginStorage
 from workspace.http_transport import RequestException
 
 from features.member_benefits.protocol import (
@@ -169,6 +177,84 @@ class MemberBenefitsProtocolTests(unittest.TestCase):
             self.assertEqual(list(saved.values()), [{'cache': 'fixture'}])
             self.assertEqual(list(Path(directory).iterdir()), [])
 
+    def test_concurrent_prepare_preserves_both_accounts_dfp_state_in_database_storage(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            storage = DatabaseLoginStorage(
+                root / 'accounts.sqlite3',
+                protect=lambda data: b'enc:' + data,
+                unprotect=lambda data: data.removeprefix(b'enc:'),
+            )
+            existing_key = sha256(b'account-existing').hexdigest()[:24]
+            storage.save_activity_data(DFP_STATE_SCOPE, {existing_key: {'cache': 'existing-cache'}})
+
+            local = threading.local()
+            dfp_barrier = threading.Barrier(2, timeout=5)
+            wheel_barrier = threading.Barrier(2, timeout=5)
+            lock_free_during_dfp = []
+            lock_free_during_wheel = []
+
+            def probe_storage_lock_free(record):
+                acquired = []
+
+                def probe():
+                    got = storage.lock.acquire(blocking=False)
+                    if got:
+                        storage.lock.release()
+                    acquired.append(got)
+
+                thread = threading.Thread(target=probe)
+                thread.start()
+                thread.join(timeout=5)
+                record.append(acquired == [True])
+
+            def dfp_runtime(*, state_path, **_kwargs):
+                if dfp_barrier.wait() == 0:
+                    probe_storage_lock_free(lock_free_during_dfp)
+                dfp_barrier.wait()
+                state_path.write_text(
+                    json.dumps({'cache': f'cache-{local.account_id}'}),
+                    encoding='utf-8',
+                )
+                return dfp_result()
+
+            def wheel_runtime(*_args, **_kwargs):
+                if wheel_barrier.wait() == 0:
+                    probe_storage_lock_free(lock_free_during_wheel)
+                wheel_barrier.wait()
+                return wheel_result()
+
+            protocol = CampusRiskProtocol(
+                storage, root / 'member-benefits',
+                transport_factory=ProtocolTransport,
+                dfp_runtime=dfp_runtime,
+                wheel_runtime=wheel_runtime,
+            )
+
+            def run_for(account_id, token):
+                local.account_id = account_id
+                return protocol.prepare((), token, '', '', account_id=account_id)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                future_a = pool.submit(run_for, 'account-a', 'a' * 36)
+                future_b = pool.submit(run_for, 'account-b', 'b' * 36)
+                result_a = future_a.result(timeout=10)
+                result_b = future_b.result(timeout=10)
+
+            self.assertEqual(result_a['risk_token'], 'p' * 40)
+            self.assertEqual(result_b['risk_token'], 'p' * 40)
+            self.assertEqual(lock_free_during_dfp, [True])
+            self.assertEqual(lock_free_during_wheel, [True])
+
+            saved = storage.load_activity_data(DFP_STATE_SCOPE)
+            key_a = sha256(b'account-a').hexdigest()[:24]
+            key_b = sha256(b'account-b').hexdigest()[:24]
+            self.assertEqual(saved, {
+                existing_key: {'cache': 'existing-cache'},
+                key_a: {'cache': 'cache-account-a'},
+                key_b: {'cache': 'cache-account-b'},
+            })
+
     def test_member_runtime_uses_its_official_page_as_referer_and_wheel_location(self):
         for path in ('halfprize?memberId=1447', 'zero?memberId=1'):
             with self.subTest(path=path), TemporaryDirectory() as directory:
@@ -186,6 +272,56 @@ class MemberBenefitsProtocolTests(unittest.TestCase):
                     protocol.prepare((), 't' * 36, '', page, order={'smsCode': 'cipher'})
                 self.assertEqual(send.call_args.kwargs['headers']['Referer'], page)
                 self.assertEqual(wheel_runtime.call_args.args[2], page)
+
+    def test_risk_transport_request_preserves_chrome150_impersonate_with_zero_curl_cffi_warnings(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        worker = threading.Thread(target=server.handle_request, daemon=True)
+        worker.start()
+        local_url = f'http://127.0.0.1:{server.server_address[1]}/gettoken'
+        try:
+            with patch.object(protocol_module, 'GETTOKEN_URL', local_url), \
+                    warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter('always')
+                with protocol_module._RiskTransport() as transport:
+                    self.assertEqual(transport.session.impersonate, 'chrome150')
+                    self.assertEqual(transport.session.ja3, protocol_module.EDGE157_JA3)
+                    self.assertEqual(transport.session.akamai, protocol_module.EDGE157_AKAMAI)
+                    result = transport.request({'method': 'POST', 'url': local_url, 'body': '{}'})
+            self.assertEqual(result['status'], 200)
+            self.assertEqual(result['body'], '{}')
+            curl_warnings = [item for item in caught if issubclass(item.category, CurlCffiWarning)]
+            self.assertEqual(curl_warnings, [])
+
+            # Non-matching CurlCffiWarning must NOT be suppressed.
+            with patch.object(protocol_module, 'GETTOKEN_URL', local_url), \
+                    warnings.catch_warnings(record=True) as unrelated:
+                warnings.simplefilter('always')
+                with protocol_module._RiskTransport() as transport:
+                    def warn_other(*_args, **_kwargs):
+                        warnings.warn('Wrote bytes != received bytes.', CurlCffiWarning)
+                        return Mock(status_code=200, headers={}, text='{}')
+
+                    with patch.object(transport.session, 'request', side_effect=warn_other):
+                        transport.request({'method': 'POST', 'url': local_url, 'body': '{}'})
+            self.assertEqual(
+                [str(item.message) for item in unrelated if issubclass(item.category, CurlCffiWarning)],
+                ['Wrote bytes != received bytes.'],
+            )
+        finally:
+            server.server_close()
+            worker.join(timeout=2)
 
 
 if __name__ == '__main__':

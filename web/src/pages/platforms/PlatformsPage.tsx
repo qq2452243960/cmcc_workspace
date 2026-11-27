@@ -111,6 +111,9 @@ export function PlatformsPage() {
     type: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
+  const [packageSignature, setPackageSignature] = useState('');
+  const packageSignatureRef = useRef('');
+  packageSignatureRef.current = packageSignature;
   const [deleteTarget, setDeleteTarget] = useState<PlatformItem | null>(null);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [deleteError, setDeleteError] = useState('');
@@ -154,10 +157,16 @@ export function PlatformsPage() {
   const [updatesBusy, setUpdatesBusy] = useState(false);
   const [updatesError, setUpdatesError] = useState('');
 
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
   const netDirtyRef = useRef(netDirty);
   netDirtyRef.current = netDirty;
-  const featuresWorkingRef = useRef(featuresWorking);
-  featuresWorkingRef.current = featuresWorking;
+  const featuresWorkingRef = useRef(false);
+
+  const setFeaturesWorkingSync = useCallback((value: boolean) => {
+    featuresWorkingRef.current = value;
+    setFeaturesWorking(value);
+  }, []);
 
   const refreshPlatforms = useRefreshQueue(async () => {
     if (featuresWorkingRef.current) return;
@@ -202,9 +211,9 @@ export function PlatformsPage() {
     }
   });
 
-  const refreshNetwork = useRefreshQueue(async () => {
+  const refreshNetwork = useRefreshQueue<boolean | undefined>(async (force) => {
     try {
-      const data = await fetchNetworkStatusFull();
+      const data = await fetchNetworkStatusFull(Boolean(force));
       setNetwork(data);
       if (!netDirtyRef.current) {
         setNetIpv4(data.settings.ipv4);
@@ -252,12 +261,14 @@ export function PlatformsPage() {
 
   useEffect(() => {
     void refreshPlatforms();
-    void refreshNetwork();
+    void refreshNetwork(false);
     void refreshAccess();
     void refreshUpdates(false);
     const onFocus = () => {
       void refreshPlatforms();
-      void refreshNetwork();
+      if (activeTabRef.current === 'network') {
+        void refreshNetwork(false);
+      }
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
@@ -265,7 +276,9 @@ export function PlatformsPage() {
 
   useVisibilityPoll(() => {
     void refreshPlatforms();
-    if (!netSaving) void refreshNetwork();
+    if (activeTab === 'network' && !netSaving) {
+      void refreshNetwork(false);
+    }
   }, 5000);
 
   useEffect(() => {
@@ -292,8 +305,8 @@ export function PlatformsPage() {
 
   const handleSaveOrder = useCallback(
     async (ids: string[]) => {
-      if (featuresWorking) return;
-      setFeaturesWorking(true);
+      if (featuresWorkingRef.current) return;
+      setFeaturesWorkingSync(true);
       try {
         const res = await saveFeatureOrder(ids);
         setPlatformFeedback({ type: 'success', text: res.message || '功能顺序已保存。' });
@@ -305,17 +318,17 @@ export function PlatformsPage() {
           text: error instanceof Error ? error.message : '排序保存失败。',
         });
       } finally {
-        setFeaturesWorking(false);
+        setFeaturesWorkingSync(false);
         await refreshPlatforms();
       }
     },
-    [featuresWorking, refreshPlatforms],
+    [refreshPlatforms, setFeaturesWorkingSync],
   );
 
   const handleToggleFeature = useCallback(
     async (record: PlatformItem, enabled: boolean) => {
-      if (featuresWorking) return;
-      setFeaturesWorking(true);
+      if (featuresWorkingRef.current) return;
+      setFeaturesWorkingSync(true);
       try {
         const res = await toggleFeatureEnabled(record.id, enabled);
         setPlatformFeedback({ type: 'success', text: res.message || '开关已更新。' });
@@ -327,26 +340,31 @@ export function PlatformsPage() {
           text: error instanceof Error ? error.message : '开关保存失败。',
         });
       } finally {
-        setFeaturesWorking(false);
+        setFeaturesWorkingSync(false);
         await refreshPlatforms();
       }
     },
-    [featuresWorking, refreshPlatforms],
+    [refreshPlatforms, setFeaturesWorkingSync],
   );
 
   const handleImportPackage = async (file: File) => {
-    if (featuresWorking) return;
+    if (featuresWorkingRef.current) return;
+    const signature = packageSignatureRef.current.trim();
+    const signatureNotice = signature
+      ? '本次导入将附带您填写的 Ed25519 签名（X-Package-Signature）进行验签。'
+      : '当前未填写 Ed25519 签名（默认会拒绝未签名活动包，仅在显式开启本地开发调试模式时允许未签名第三方包）。';
     if (
       !window.confirm(
-        `确定导入活动包「${file.name}」？活动包包含将在本机执行的 Python 插件代码，请仅导入来自受信任官方渠道的文件。`,
+        `确定导入活动包「${file.name}」？\n\n安全提示：活动包将在工具台主 Python 进程内直接加载执行（高信任边界，非沙箱隔离），请仅导入受信任官方渠道文件。${signatureNotice}`,
       )
     ) {
       return;
     }
-    setFeaturesWorking(true);
+    setFeaturesWorkingSync(true);
     setPackageFeedback({ type: 'info', text: '正在校验并导入活动包…' });
     try {
-      const res = await uploadActivityPackage(file);
+      const res = await uploadActivityPackage(file, signature || undefined);
+      setPackageSignature('');
       setPackageFeedback({ type: 'success', text: res.message });
     } catch (error) {
       setPackageFeedback({
@@ -354,14 +372,14 @@ export function PlatformsPage() {
         text: error instanceof Error ? error.message : '活动包导入失败。',
       });
     } finally {
-      setFeaturesWorking(false);
+      setFeaturesWorkingSync(false);
       await refreshPlatforms();
     }
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget || deleteConfirmText !== deleteTarget.id || featuresWorking) return;
-    setFeaturesWorking(true);
+    if (!deleteTarget || deleteConfirmText !== deleteTarget.id || featuresWorkingRef.current) return;
+    setFeaturesWorkingSync(true);
     setDeleteError('');
     try {
       const res = await deletePlatform(deleteTarget.id, deleteConfirmText);
@@ -372,7 +390,7 @@ export function PlatformsPage() {
     } catch (error) {
       setDeleteError(error instanceof Error ? error.message : '活动移除未完成。');
     } finally {
-      setFeaturesWorking(false);
+      setFeaturesWorkingSync(false);
       await refreshPlatforms();
     }
   };
@@ -717,7 +735,7 @@ export function PlatformsPage() {
             icon={<ReloadOutlined />}
             onClick={() => {
               void refreshPlatforms();
-              void refreshNetwork();
+              void refreshNetwork(activeTab === 'network');
               void refreshAccess();
               void refreshUpdates(false);
             }}
@@ -789,7 +807,12 @@ export function PlatformsPage() {
         <Card size="small">
           <Tabs
             activeKey={activeTab}
-            onChange={setActiveTab}
+            onChange={(key) => {
+              setActiveTab(key);
+              if (key === 'network' && !netSaving) {
+                void refreshNetwork(false);
+              }
+            }}
             items={[
               {
                 key: 'features',
@@ -832,6 +855,46 @@ export function PlatformsPage() {
                         </Button>
                       </Space>
                     </Flex>
+
+                    {managePackages && (
+                      <Flex
+                        vertical
+                        gap={6}
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 8,
+                          border: `1px solid ${token.colorBorderSecondary}`,
+                          background: token.colorFillAlter,
+                        }}
+                      >
+                        <label htmlFor="platforms-package-signature">
+                          <Text strong style={{ fontSize: 12 }}>
+                            活动包 Ed25519 签名（可选，粘贴 .sig 文本）
+                          </Text>
+                        </label>
+                        <Input
+                          id="platforms-package-signature"
+                          size="small"
+                          allowClear
+                          disabled={featuresWorking}
+                          autoComplete="off"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          aria-describedby="platforms-package-trust-note"
+                          placeholder="粘贴 .sig 文件中的 Base64/Hex 签名，随后点击“导入活动包”选择 ZIP 文件"
+                          value={packageSignature}
+                          onChange={(event) => setPackageSignature(event.target.value)}
+                        />
+                        <Text
+                          id="platforms-package-trust-note"
+                          type="secondary"
+                          style={{ fontSize: 12 }}
+                        >
+                          安全提示：活动包将在工具台主 Python 进程内直接加载执行（高信任边界，非沙箱隔离），请仅导入受信任来源的官方签名包；默认禁止未签名导入，且任何情况下均禁止未签名包覆盖内置活动。
+                        </Text>
+                      </Flex>
+                    )}
 
                     {platformFeedback && (
                       <Alert type={platformFeedback.type} showIcon title={platformFeedback.text} />
@@ -978,7 +1041,7 @@ export function PlatformsPage() {
                       >
                         保存监听设置
                       </Button>
-                      <Button onClick={() => void refreshNetwork()}>刷新地址</Button>
+                      <Button onClick={() => void refreshNetwork(true)}>刷新地址</Button>
                     </Space>
 
                     {network && (

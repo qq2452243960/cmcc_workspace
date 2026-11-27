@@ -40,6 +40,24 @@ class CainiaoProtocolTests(unittest.TestCase):
         with self.assertRaises(CheckinError):self.adapter.complete(self.item,self.info,before_submit=Mock())
         self.adapter._call.assert_not_called()
 
+    def test_network_error_is_mapped_and_unexpected_error_or_bad_result_is_not_swallowed(self):
+        from workspace.http_transport import requests
+
+        self.adapter._call=Mock(return_value={'result':None})
+        with self.assertRaises(CheckinError) as fmt:
+            self.adapter.complete(self.item,self.info,before_submit=Mock())
+        self.assertEqual(fmt.exception.code,'UPSTREAM_FORMAT')
+
+        self.adapter._call=Mock(return_value={'result':{'accountType':'taobao'}})
+        self.client.get.side_effect=requests.RequestsError('network down')
+        with self.assertRaises(CheckinError) as net:
+            self.adapter.complete(self.item,self.info,before_submit=Mock())
+        self.assertEqual(net.exception.code,'UPSTREAM_NETWORK')
+
+        self.client.get.side_effect=RuntimeError('bug not network')
+        with self.assertRaises(RuntimeError):
+            self.adapter.complete(self.item,self.info,before_submit=Mock())
+
 
 class CainiaoBeanIntegrationTests(unittest.TestCase):
     def setUp(self):

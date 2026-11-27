@@ -7,11 +7,22 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 from urllib.parse import urlsplit
+import warnings
 
 from workspace.http_transport import RequestException, requests
 from features.member_benefits.risk_runtime import run_dfp, run_wheel
 from runtime_paths import DATA_DIR
+
+try:
+    from curl_cffi.utils import CurlCffiWarning as _CURL_CFFI_WARNING
+except ImportError:
+    _CURL_CFFI_WARNING = UserWarning
+
+_ALTERED_FINGERPRINT_WARNING_RE = (
+    r'^(?:JA3|Akamai|Extra) fingerprints? (?:was|were) altered after impersonated version was set\.$'
+)
 
 
 ORIGIN = 'https://dev.coc.10086.cn'
@@ -57,7 +68,13 @@ class _RiskTransport:
         kwargs = {'headers': headers, 'timeout': 20, 'allow_redirects': False}
         if body is not None:
             kwargs['data'] = str(body).encode()
-        response = self.session.request(method, url, **kwargs)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                'ignore',
+                message=_ALTERED_FINGERPRINT_WARNING_RE,
+                category=_CURL_CFFI_WARNING,
+            )
+            response = self.session.request(method, url, **kwargs)
         return {'status': response.status_code,
                 'headers': {'content-type': response.headers.get('content-type', 'application/json'),
                             'etag': response.headers.get('etag', '')},
@@ -77,6 +94,51 @@ class CampusRiskProtocol:
         self.transport_factory = transport_factory
         self.dfp_runtime = dfp_runtime
         self.wheel_runtime = wheel_runtime
+        self._state_lock = Lock()
+
+    @staticmethod
+    def account_key(identity: str) -> str:
+        return sha256(identity.encode()).hexdigest()[:24]
+
+    def _update_dfp_state(self, account_key: str, state: dict) -> dict:
+        if not self.storage:
+            return {account_key: state}
+        lock = getattr(self.storage, 'lock', None)
+        if lock is None:
+            lock = self._state_lock
+        with lock:
+            latest = self.storage.load_activity_data(DFP_STATE_SCOPE)
+            if not isinstance(latest, dict):
+                latest = {}
+            merged = {**latest, account_key: state}
+            self.storage.save_activity_data(DFP_STATE_SCOPE, merged)
+            return merged
+
+    def forget(self, login_id: str, phone: str = '', *, tokens=()) -> None:
+        identities = []
+        for candidate in (login_id, phone, *tokens):
+            if isinstance(candidate, str) and candidate.strip():
+                value = candidate.strip()
+                if value not in identities:
+                    identities.append(value)
+        if not identities:
+            return
+        keys = {self.account_key(identity) for identity in identities}
+        if self.storage is not None:
+            lock = getattr(self.storage, 'lock', None)
+            if lock is None:
+                lock = self._state_lock
+            with lock:
+                latest = self.storage.load_activity_data(DFP_STATE_SCOPE)
+                if isinstance(latest, dict):
+                    filtered = {key: value for key, value in latest.items() if key not in keys}
+                    if len(filtered) != len(latest):
+                        self.storage.save_activity_data(DFP_STATE_SCOPE, filtered)
+        for key in keys:
+            try:
+                (self.state_dir / f'dfp-{key}.json').unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def prepare(self, _cookies, token, _user_agent, entry, *, order=None, before_submit=None, account_id=None):
         if not isinstance(token, str) or len(token) != 36:
@@ -97,7 +159,8 @@ class CampusRiskProtocol:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         identity = str(account_id) if isinstance(account_id, str) and account_id.strip() else token
         account_key = sha256(identity.encode()).hexdigest()[:24]
-        saved_states = (self.storage.load_activity_data(DFP_STATE_SCOPE) or {}) if self.storage else {}
+        loaded_states = self.storage.load_activity_data(DFP_STATE_SCOPE) if self.storage else None
+        saved_states = loaded_states if isinstance(loaded_states, dict) else {}
         legacy = self.state_dir / f'dfp-{account_key}.json'
         if self.storage and account_key not in saved_states and legacy.is_file():
             try:
@@ -105,9 +168,8 @@ class CampusRiskProtocol:
             except (OSError, ValueError):
                 legacy_state = None
             if isinstance(legacy_state, dict):
-                saved_states = {**saved_states, account_key: legacy_state}
-                self.storage.save_activity_data(DFP_STATE_SCOPE, saved_states)
-                legacy.unlink()
+                saved_states = self._update_dfp_state(account_key, legacy_state)
+                legacy.unlink(missing_ok=True)
         with self.transport_factory() as transport, TemporaryDirectory(dir=self.state_dir) as temporary:
             state = Path(temporary) / 'dfp-state.json'
             if isinstance(saved_states.get(account_key), dict):
@@ -124,7 +186,7 @@ class CampusRiskProtocol:
                 except (OSError, ValueError):
                     pass
             if self.storage and isinstance(current_state, dict):
-                self.storage.save_activity_data(DFP_STATE_SCOPE, {**saved_states, account_key: current_state})
+                self._update_dfp_state(account_key, current_state)
             details = dfp.get('result') or {}
             p3 = details.get('gr-risk-p3')
             if dfp.get('schema_version') != 1 or dfp.get('ok') is not True or not isinstance(p3, str) or len(p3) != 40:
@@ -182,8 +244,14 @@ class CampusRiskProtocol:
             if before_submit is not None:
                 before_submit()
             try:
-                response = transport.session.post(ORDER_URL, headers=headers, json=payload,
-                                                  timeout=30, allow_redirects=False)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        'ignore',
+                        message=_ALTERED_FINGERPRINT_WARNING_RE,
+                        category=_CURL_CFFI_WARNING,
+                    )
+                    response = transport.session.post(ORDER_URL, headers=headers, json=payload,
+                                                      timeout=30, allow_redirects=False)
             except RequestException as error:
                 raise CampusProtocolError('未收到官方领取回执，请刷新核对领取状态。', uncertain=True) from error
             body = None

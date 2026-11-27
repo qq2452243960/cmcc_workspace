@@ -178,10 +178,44 @@ export function RechargePage() {
   const deepLinkHandledRef = useRef(false);
   const dataRef = useRef(data);
   dataRef.current = data;
+  const prizesSeqRef = useRef(0);
+  const inviteSeqRef = useRef(0);
+  const mutationRef = useRef(false);
+  const mountedRef = useRef(true);
+  const prevSelectedLoginRef = useRef(selectedLogin);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      prizesSeqRef.current += 1;
+      inviteSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevSelectedLoginRef.current === selectedLogin) return;
+    prevSelectedLoginRef.current = selectedLogin;
+    prizesSeqRef.current += 1;
+    inviteSeqRef.current += 1;
+    setPrizesDrawer(null);
+    setInviteModal(null);
+  }, [selectedLogin]);
+
+  const closePrizesDrawer = () => {
+    prizesSeqRef.current += 1;
+    setPrizesDrawer(null);
+  };
+
+  const closeInviteModal = () => {
+    inviteSeqRef.current += 1;
+    setInviteModal(null);
+  };
 
   const refresh = useRefreshQueue(async () => {
     try {
       const next = await fetchRechargeAccounts();
+      if (!mountedRef.current) return;
       setData(next);
       dataRef.current = next;
       setSelectedLogin((prev) =>
@@ -196,12 +230,13 @@ export function RechargePage() {
         }
       }
     } catch (error) {
+      if (!mountedRef.current) return;
       setFeedback({
         type: 'error',
         text: error instanceof Error ? error.message : '周三充值日状态读取失败。',
       });
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   });
 
@@ -214,7 +249,7 @@ export function RechargePage() {
   }, [refresh]);
 
   useVisibilityPoll(() => {
-    if (!mutation) void refresh();
+    if (!mutationRef.current) void refresh();
   }, 4000);
 
   const handleTabChange = (nextKey: string) => {
@@ -269,6 +304,8 @@ export function RechargePage() {
 
   const handleQueryAccount = async (login: AccountPublic, withStatus: boolean, openDrawer: boolean) => {
     if (busyLogins.has(login.id)) return;
+    const seq = openDrawer ? ++prizesSeqRef.current : 0;
+    const targetLoginId = login.id;
     setBusyLogins((prev) => new Set(prev).add(login.id));
     if (openDrawer) {
       setPrizesDrawer({ login, loading: true, items: [], error: '' });
@@ -288,32 +325,54 @@ export function RechargePage() {
       }
       if (accId) {
         const res = await fetchRechargePrizes(accId);
-        if (openDrawer) {
-          setPrizesDrawer({ login, loading: false, items: res.prizes, error: '' });
+        if (openDrawer && mountedRef.current && seq === prizesSeqRef.current) {
+          setPrizesDrawer((prev) =>
+            prev && prev.login.id === targetLoginId
+              ? { login, loading: false, items: res.prizes, error: '' }
+              : prev,
+          );
         }
+      } else if (openDrawer && mountedRef.current && seq === prizesSeqRef.current) {
+        setPrizesDrawer((prev) =>
+          prev && prev.login.id === targetLoginId ? { ...prev, loading: false } : prev,
+        );
       }
-      setFeedback(null);
+      if (!mountedRef.current) return;
+      if (!openDrawer || seq === prizesSeqRef.current) {
+        setFeedback(null);
+      }
       await refresh();
     } catch (error) {
+      if (!mountedRef.current) return;
       const msg = error instanceof Error ? error.message : '查询失败。';
-      if (openDrawer) {
-        setPrizesDrawer({ login, loading: false, items: [], error: msg });
+      if (openDrawer && seq === prizesSeqRef.current) {
+        setPrizesDrawer((prev) =>
+          prev && prev.login.id === targetLoginId
+            ? { login, loading: false, items: [], error: msg }
+            : prev,
+        );
       }
-      setFeedback({ type: 'error', text: msg });
+      if (!openDrawer || seq === prizesSeqRef.current) {
+        setFeedback({ type: 'error', text: msg });
+      }
     } finally {
-      setBusyLogins((prev) => {
-        const next = new Set(prev);
-        next.delete(login.id);
-        return next;
-      });
+      if (mountedRef.current) {
+        setBusyLogins((prev) => {
+          const next = new Set(prev);
+          next.delete(login.id);
+          return next;
+        });
+      }
     }
   };
 
   const handleRunWeeklyClaims = async () => {
-    if (mutation || weeklyClaimAccountIds.length === 0) return;
+    if (mutationRef.current || weeklyClaimAccountIds.length === 0) return;
+    mutationRef.current = true;
     setMutation(true);
     try {
       const res = await runRechargeNow(weeklyClaimAccountIds);
+      if (!mountedRef.current) return;
       const msgs = [
         res.started.length
           ? `已启动 ${res.started.length} 个账号的抢券任务`
@@ -324,14 +383,17 @@ export function RechargePage() {
         msgs.push(`${acc?.name || '账号'} ${skipped.message}`);
       }
       await refresh();
+      if (!mountedRef.current) return;
       setFeedback({ type: 'success', text: msgs.join('；') });
     } catch (error) {
+      if (!mountedRef.current) return;
       setFeedback({
         type: 'error',
         text: error instanceof Error ? error.message : '手动抢券启动失败。',
       });
     } finally {
-      setMutation(false);
+      mutationRef.current = false;
+      if (mountedRef.current) setMutation(false);
     }
   };
 
@@ -393,6 +455,8 @@ export function RechargePage() {
   };
 
   const handleOpenInvite = async (login: AccountPublic) => {
+    const seq = ++inviteSeqRef.current;
+    const targetLoginId = login.id;
     setInviteModal({
       account: login,
       loading: true,
@@ -404,8 +468,9 @@ export function RechargePage() {
     });
     try {
       const res = await fetchRechargeInvite(login.id);
+      if (!mountedRef.current || seq !== inviteSeqRef.current) return;
       setInviteModal((prev) =>
-        prev
+        prev && prev.account.id === targetLoginId
           ? {
               ...prev,
               loading: false,
@@ -414,35 +479,59 @@ export function RechargePage() {
               commandError: res.invite_command ? '' : res.invite_command_error || '官方暂未返回邀请口令。',
               message: '请分享给本月未登录中国移动 APP 的好友。对方助力后，点「查询进度」确认。',
             }
-          : null,
+          : prev,
       );
     } catch (error) {
+      if (!mountedRef.current || seq !== inviteSeqRef.current) return;
       setInviteModal((prev) =>
-        prev
+        prev && prev.account.id === targetLoginId
           ? {
               ...prev,
               loading: false,
               message: error instanceof Error ? error.message : '获取邀请链接失败。',
             }
-          : null,
+          : prev,
       );
     }
   };
 
   const handleConfirmStop = async () => {
-    if (!stopIds || mutation) return;
+    if (!stopIds || mutationRef.current) return;
+    mutationRef.current = true;
     setMutation(true);
     setStopError('');
     try {
       await cancelRechargeSchedules(stopIds);
+      if (!mountedRef.current) return;
       setStopIds(null);
       setSelectedTaskIds([]);
       setFeedback({ type: 'success', text: '已停止本周的后续请求，下周三会自动恢复。' });
       await refresh();
     } catch (error) {
+      if (!mountedRef.current) return;
       setStopError(error instanceof Error ? error.message : '停止失败。');
     } finally {
-      setMutation(false);
+      mutationRef.current = false;
+      if (mountedRef.current) setMutation(false);
+    }
+  };
+
+  const handleSaveCheckinSettings = async () => {
+    if (mutationRef.current) return;
+    mutationRef.current = true;
+    setMutation(true);
+    setCheckinConfigError('');
+    try {
+      await saveRechargeCheckinSettings({ enabled: checkinEnabled, time: checkinTime });
+      if (!mountedRef.current) return;
+      setCheckinSettingsOpen(false);
+      await refresh();
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setCheckinConfigError(error instanceof Error ? error.message : '保存失败。');
+    } finally {
+      mutationRef.current = false;
+      if (mountedRef.current) setMutation(false);
     }
   };
 
@@ -1174,7 +1263,7 @@ export function RechargePage() {
             : '官方奖品记录'
         }
         size={520}
-        onClose={() => setPrizesDrawer(null)}
+        onClose={closePrizesDrawer}
         destroyOnHidden
       >
         {prizesDrawer?.error && (
@@ -1259,7 +1348,7 @@ export function RechargePage() {
         okButtonProps={{ danger: true, loading: mutation }}
         onOk={() => void handleConfirmStop()}
         onCancel={() => {
-          if (!mutation) setStopIds(null);
+          if (!mutationRef.current) setStopIds(null);
         }}
       >
         <Flex vertical gap={10}>
@@ -1276,21 +1365,9 @@ export function RechargePage() {
         okText="保存设置"
         cancelText="取消"
         confirmLoading={mutation}
-        onOk={async () => {
-          setMutation(true);
-          setCheckinConfigError('');
-          try {
-            await saveRechargeCheckinSettings({ enabled: checkinEnabled, time: checkinTime });
-            setCheckinSettingsOpen(false);
-            await refresh();
-          } catch (error) {
-            setCheckinConfigError(error instanceof Error ? error.message : '保存失败。');
-          } finally {
-            setMutation(false);
-          }
-        }}
+        onOk={() => void handleSaveCheckinSettings()}
         onCancel={() => {
-          if (!mutation) setCheckinSettingsOpen(false);
+          if (!mutationRef.current) setCheckinSettingsOpen(false);
         }}
       >
         <Flex vertical gap={12}>
@@ -1313,8 +1390,8 @@ export function RechargePage() {
       <Modal
         open={inviteModal !== null}
         title={`好友助力邀请 · ${inviteModal?.account.phone_masked ?? ''}`}
-        footer={<Button onClick={() => setInviteModal(null)}>关闭</Button>}
-        onCancel={() => setInviteModal(null)}
+        footer={<Button onClick={closeInviteModal}>关闭</Button>}
+        onCancel={closeInviteModal}
       >
         {inviteModal && (
           <Flex vertical gap={12}>
@@ -1329,15 +1406,18 @@ export function RechargePage() {
                     <Input readOnly value={inviteModal.url} />
                     <Button
                       icon={<CopyOutlined />}
-                      onClick={() =>
-                        void copyToClipboard(inviteModal.url).then((ok) =>
+                      onClick={() => {
+                        const seq = inviteSeqRef.current;
+                        const targetLoginId = inviteModal.account.id;
+                        void copyToClipboard(inviteModal.url).then((ok) => {
+                          if (!mountedRef.current || seq !== inviteSeqRef.current) return;
                           setInviteModal((prev) =>
-                            prev
+                            prev && prev.account.id === targetLoginId
                               ? { ...prev, copyStatus: ok ? '邀请链接已复制。' : '请手动复制链接。' }
-                              : null,
-                          ),
-                        )
-                      }
+                              : prev,
+                          );
+                        });
+                      }}
                     >
                       复制
                     </Button>
@@ -1352,15 +1432,18 @@ export function RechargePage() {
                       <Input readOnly value={inviteModal.command} />
                       <Button
                         icon={<CopyOutlined />}
-                        onClick={() =>
-                          void copyToClipboard(inviteModal.command).then((ok) =>
+                        onClick={() => {
+                          const seq = inviteSeqRef.current;
+                          const targetLoginId = inviteModal.account.id;
+                          void copyToClipboard(inviteModal.command).then((ok) => {
+                            if (!mountedRef.current || seq !== inviteSeqRef.current) return;
                             setInviteModal((prev) =>
-                              prev
+                              prev && prev.account.id === targetLoginId
                                 ? { ...prev, copyStatus: ok ? '邀请口令已复制。' : '请手动复制口令。' }
-                                : null,
-                            ),
-                          )
-                        }
+                                : prev,
+                            );
+                          });
+                        }}
                       >
                         复制
                       </Button>

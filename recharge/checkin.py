@@ -8,7 +8,9 @@ from threading import RLock
 from urllib.parse import quote, urlencode, urlsplit
 
 from workspace.accounts.login import AppLoginError, AppLoginSession
-from workspace.feature_runtime import ThreadPoolExecutor, feature_running
+from workspace.accounts.pool import accounts_load_error
+from workspace.accounts.storage import LoginStorageError
+from workspace.feature_runtime import bind_regular_executor, feature_running, shutdown_regular_executor
 from workspace.http_transport import RequestException
 from .cmcc import ActivityClient, ActivityError, ENTRY, SHANGHAI, public_prize
 
@@ -85,33 +87,56 @@ def sign_state(data, now):
 
 
 class ContinuousCheckin:
-    def __init__(self, accounts, ensure_account, *, storage=None, now=None, shutdown=None, weekly_busy=None):
+    def __init__(self, accounts, ensure_account, *, storage=None, now=None, shutdown=None, weekly_busy=None, executor=None):
         self.accounts,self.ensure_account,self.storage=accounts,ensure_account,storage
         self.now=now or (lambda:datetime.now(SHANGHAI))
-        self.shutdown=shutdown
+        self._shutdown_event=shutdown
         self.weekly_busy=weekly_busy or (lambda account_id:False)
         self.lock,self.active=RLock(),set()
-        self.pool=ThreadPoolExecutor(max_workers=4,thread_name_prefix='wed-checkin')
-        self.data=(storage.load_activity_data('wed-checkin') if storage else None) or {
-            'settings':{'enabled':True,'time':'00:01'},'records':{}}
+        self.pool,self._owns_executor=bind_regular_executor(executor,max_workers=4,thread_name_prefix='wed-checkin')
+        self.load_error=''
+        self.data={'settings':{'enabled':True,'time':'00:01'},'records':{}}
+        if storage is not None:
+            try:
+                saved=storage.load_activity_data('wed-checkin')
+                if saved is not None:
+                    if (not isinstance(saved,dict) or not isinstance(saved.get('settings'),dict)
+                            or not isinstance(saved.get('records'),dict)):
+                        raise ValueError('周三连续打卡记录格式无效，已保留原数据库。')
+                    self.data=saved
+            except (LoginStorageError,ValueError) as error:
+                self.load_error=str(error)
         self.next_scan=None
 
-    def _save(self):
-        if self.storage:self.storage.save_activity_data('wed-checkin',self.data)
+    def _save(self, data=None):
+        if self.load_error:
+            raise LoginStorageError(self.load_error)
+        target = self.data if data is None else data
+        if self.storage:
+            self.storage.save_activity_data('wed-checkin', target)
+        if data is not None:
+            self.data = target
 
     def forget(self, login_id):
         with self.lock:
-            self.data['records'].pop(login_id,None);self._save()
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
+            updated = deepcopy(self.data)
+            updated['records'].pop(login_id, None)
+            self._save(updated)
 
     def shutdown(self):
-        self.pool.shutdown(wait=False, cancel_futures=True)
+        shutdown_regular_executor(self.pool, owns_executor=self._owns_executor, wait=False, cancel_futures=True)
 
     def snapshots(self):
         known={a['id'] for a in self.accounts()}
         with self.lock:
-            removed=set(self.data['records'])-known
-            for login_id in removed:self.data['records'].pop(login_id)
-            if removed:self._save()
+            if not self.load_error and not accounts_load_error(self.accounts):
+                removed=set(self.data['records'])-known
+                if removed:
+                    updated=deepcopy(self.data)
+                    for login_id in removed:updated['records'].pop(login_id,None)
+                    self._save(updated)
             result=deepcopy(self.data)
             result['active']=list(self.active)
             return result
@@ -120,41 +145,85 @@ class ContinuousCheckin:
         if type(data.get('enabled')) is not bool or not isinstance(data.get('time'),str) or not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',data['time']):
             raise ActivityError('请选择是否自动打卡，并填写有效时间。','INVALID_SIGN_SETTINGS')
         with self.lock:
-            self.data['settings']={'enabled':data['enabled'],'time':data['time']};self._save();self.next_scan=None
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
+            updated=deepcopy(self.data)
+            updated['settings']={'enabled':data['enabled'],'time':data['time']}
+            self._save(updated)
+            self.next_scan=None
         return self.snapshots()
 
     def _update(self, login_id, **fields):
         with self.lock:
-            record=self.data['records'].setdefault(login_id,{})
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
+            updated=deepcopy(self.data)
+            record=updated['records'].setdefault(login_id,{})
             record.update(fields)
-            self._save()
+            self._save(updated)
 
     def tick(self):
-        now=self.now()
-        if self.next_scan and now<self.next_scan:return
-        self.next_scan=now+timedelta(seconds=10)
-        snapshot=self.snapshots();settings=snapshot['settings']
-        if not settings['enabled'] or not feature_running():return
-        hour,minute=map(int,settings['time'].split(':'))
-        if now<now.replace(hour=hour,minute=minute,second=0,microsecond=0):return
-        for login in self.accounts():
-            if login['status']!='active':continue
-            record=snapshot['records'].get(login['id'],{});state=record.get('progress',{})
-            if state.get('month')==now.strftime('%Y-%m') and (state.get('received') or state.get('action')=='closed'):continue
-            if state.get('date')==now.date().isoformat() and state.get('action') in {'done','manual'}:continue
-            if record.get('attempt_date')==now.date().isoformat():
-                recovered=(record.get('error_code') in {'APP_LOGIN_REQUIRED','LOGIN_REQUIRED','GOTO_LOGIN'}
-                           and record.get('attempt_revision')!=login.get('credential_revision'))
-                if not recovered:
-                    if record.get('attempts',0)>=5 or record.get('blocked'):continue
-                    if record.get('next_at') and now<datetime.fromisoformat(record['next_at']):continue
-            account=self.ensure_account(login)
-            if self.weekly_busy(account.id):continue
+        if self.load_error:
+            return
+        now = self.now()
+        if self.next_scan and now < self.next_scan:
+            return
+        self.next_scan = now + timedelta(seconds=10)
+        if not feature_running():
+            return
+        with self.lock:
+            settings = self.data['settings']
+            if not settings['enabled']:
+                return
+            hour, minute = map(int, settings['time'].split(':'))
+            if now < now.replace(hour=hour, minute=minute, second=0, microsecond=0):
+                return
+        accounts = self.accounts()
+        known = {a['id'] for a in accounts}
+        month_str, day_str = now.strftime('%Y-%m'), now.date().isoformat()
+        candidates = []
+        with self.lock:
+            if not self.load_error and not accounts_load_error(self.accounts):
+                removed = set(self.data['records']) - known
+                if removed:
+                    updated = deepcopy(self.data)
+                    for login_id in removed:
+                        updated['records'].pop(login_id, None)
+                    self._save(updated)
+            for login in accounts:
+                if login['status'] != 'active':
+                    continue
+                record = self.data['records'].get(login['id'], {})
+                state = record.get('progress', {})
+                if state.get('month') == month_str and (state.get('received') or state.get('action') == 'closed'):
+                    continue
+                if state.get('date') == day_str and state.get('action') in {'done', 'manual'}:
+                    continue
+                if record.get('attempt_date') == day_str:
+                    recovered = (record.get('error_code') in {'APP_LOGIN_REQUIRED', 'LOGIN_REQUIRED', 'GOTO_LOGIN'}
+                                 and record.get('attempt_revision') != login.get('credential_revision'))
+                    if not recovered:
+                        if record.get('attempts', 0) >= 5 or record.get('blocked'):
+                            continue
+                        if record.get('next_at') and now < datetime.fromisoformat(record['next_at']):
+                            continue
+                candidates.append(login)
+        for login in candidates:
+            account = self.ensure_account(login)
+            if self.weekly_busy(account.id):
+                continue
             with self.lock:
-                if len(self.active)>=4:break
-                if login['id'] in self.active:continue
+                if len(self.active) >= 4:
+                    break
+                if login['id'] in self.active:
+                    continue
                 self.active.add(login['id'])
-            self.pool.submit(self._execute,login,account,True,automatic=True)
+            try:
+                self.pool.submit(self._execute, login, account, True, automatic=True)
+            except RuntimeError:
+                with self.lock:
+                    self.active.discard(login['id'])
+                raise
 
     def run(self, login_id, *, submit=False, invite=False):
         login=next((a for a in self.accounts() if a['id']==login_id),None)
@@ -174,8 +243,28 @@ class ContinuousCheckin:
             client.ensure_browser()  # Existing account-bound device preparation runs without a browser.
         if not client.const_id:
             raise ActivityError('官方设备校验尚未就绪，请稍后获取邀请链接。', 'SIGN_INVITE_DEVICE_REQUIRED', 409)
-        result = client.call('getInviteCode', {'constId': client.const_id})
-        client.check_result(result)
+        result = None
+        for attempt in range(2):
+            try:
+                result = client.call('getInviteCode', {'constId': client.const_id})
+                client.check_result(result)
+                break
+            except ActivityError as error:
+                if (attempt == 0 and ActivityClient._is_device_rejection(error)
+                        and not getattr(client, '_const_id_refreshed', False)):
+                    if hasattr(client, '_const_id_refreshed'):
+                        client._const_id_refreshed = True
+                    if hasattr(client, '_invalidate_const_id'):
+                        client._invalidate_const_id()
+                    else:
+                        client.const_id = ''
+                    client.ensure_browser(force=True)
+                    if not client.const_id:
+                        raise ActivityError('官方设备校验尚未就绪，请稍后获取邀请链接。', 'SIGN_INVITE_DEVICE_REQUIRED', 409)
+                    continue
+                raise
+        if hasattr(client, '_const_id_refreshed'):
+            client._const_id_refreshed = False
         code = result.get('data')
         if not isinstance(code, str) or not code.strip():
             raise ActivityError('官方未返回有效邀请码，请稍后重试。', 'SIGN_INVITE_FORMAT', 502)
@@ -215,8 +304,8 @@ class ContinuousCheckin:
                         if parts.scheme!='https' or parts.netloc!='wx.10086.cn' or parts.path!='/qwhdhub/qwhdmark/1021122301':
                             raise ActivityError('官方浏览任务地址已变化，请先核对新任务。','SIGN_TASK_CHANGED',409)
                         ActivityClient._follow(client.http,url)
-                        if self.shutdown is not None:
-                            if self.shutdown.wait(5):raise ActivityError('服务正在停止，尚未提交打卡。','SIGN_STOPPED',409)
+                        if self._shutdown_event is not None:
+                            if self._shutdown_event.wait(5):raise ActivityError('服务正在停止，尚未提交打卡。','SIGN_STOPPED',409)
                         else:
                             import time
                             time.sleep(5)

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>官方用券安全校验</title></head><body><script>(function(){
+'use strict';
+if(!window.parent||window.parent===window)return;
+var APP_ID='e1f92650d20263d38dbe327e7237f516';
+var SDK_SRC='/coupon-verification/wallet/index-private-web_a54cc0c.js';
+var SERVER_RE=/^\/coupon-verification\/wallet\/udid\/c1(?:\?[^#\s]*)?$/;
+var started=false,finished=false,requestId='';
+function isSameOrigin(event){
+  try{
+    if(typeof Origin==='function'&&typeof Origin.from==='function'){
+      var sender;
+      try{sender=Origin.from(event);}catch(_){sender=Origin.from(event.origin);}
+      return sender.isSameOrigin(Origin.from(window));
+    }
+  }catch(_){return false;}
+  return event.origin!=='null'&&event.origin===window.location.origin;
+}
+function send(payload){
+  if(finished)return;
+  finished=true;
+  if(window.location.origin&&window.location.origin!=='null'){
+    window.parent.postMessage(Object.assign({type:'coupon-risk-result',requestId:requestId},payload),window.location.origin);
+  }
+}
+window.addEventListener('message',function(event){
+  if(started||event.source!==window.parent||!isSameOrigin(event))return;
+  var data=event.data;
+  if(!data||data.type!=='coupon-risk-start')return;
+  if(typeof data.requestId!=='string'||!data.requestId||data.requestId.length>128)return;
+  if(typeof data.sdkServer!=='string'||!SERVER_RE.test(data.sdkServer))return;
+  started=true;
+  requestId=data.requestId;
+  var sdkServer=data.sdkServer;
+  var script=document.createElement('script');
+  script.src=SDK_SRC;
+  script.onerror=function(){
+    send({error:'官方用券组件加载失败，请重新打开用券窗口。'});
+  };
+  script.onload=function(){
+    if(!window._zw||typeof window._zw.ConstID!=='function'){
+      send({error:'官方用券校验组件未初始化，请重试；已通过的短信校验会保留。'});
+      return;
+    }
+    try{
+      window._zw.ConstID(
+        {appId:APP_ID,server:window.location.origin+sdkServer,cache:false},
+        function(error,token){
+          if(error||typeof token!=='string'||!token||token.length>8192||/[\r\n;]/.test(token)){
+            send({error:'官方用券校验未完成，请重试；已通过的短信校验会保留。'});
+            return;
+          }
+          var lidMatch=document.cookie.match(/(?:^|;\s*)_zw_kvani5r=([^;]*)/);
+          if(!lidMatch||!lidMatch[1]||lidMatch[1].length>8192||/[\r\n;]/.test(lidMatch[1])){
+            send({error:'官方用券校验未完成，请重试；已通过的短信校验会保留。'});
+            return;
+          }
+          send({token:token,lid:lidMatch[1]});
+        }
+      );
+    }catch(_){
+      send({error:'官方用券校验未完成，请重试；已通过的短信校验会保留。'});
+    }
+  };
+  document.head.appendChild(script);
+});
+if(window.location.origin&&window.location.origin!=='null'){
+  window.parent.postMessage({type:'coupon-risk-ready'},window.location.origin);
+}
+})();</script></body></html>

@@ -321,5 +321,21 @@ class RecurringTests(unittest.TestCase):
         self.assertFalse(self.reads)
         self.assertFalse(self.queue.jobs)
 
+    def test_month_claimed_preserves_benefit_confirmation_while_clearing_unconfirmed_sign_marker(self):
+        self.claimed.add(('a','202611'))
+        data=deepcopy(self.scheduler.data)
+        data['actions']['a:benefit:202611']={'submitted':True,'confirmed':True,'time':self.now.isoformat()}
+        data['actions']['a:signin:20261101']={'submitted':True,'time':self.now.isoformat()}
+        self.scheduler._commit(data)
+        original_inspect=self.factory.inspect
+        def pending_inspect(client):
+            result=original_inspect(client)
+            result['today_state']='pending'
+            return result
+        self.factory.inspect=pending_inspect
+        self.scheduler.run(['a'],inspect=True);self.queue.drain()
+        self.assertNotIn('a:signin:20261101',self.scheduler.data['actions'])
+        self.assertTrue(self.scheduler.data['actions']['a:benefit:202611']['confirmed'])
+
 
 if __name__=='__main__':unittest.main()

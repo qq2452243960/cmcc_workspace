@@ -1,11 +1,13 @@
 """CMLIVE task login, actual media playback and official progress reporting."""
 import base64
 from contextlib import contextmanager
+from ipaddress import ip_address
 import json
 import os
+import socket
 import subprocess
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
@@ -26,21 +28,91 @@ VIDEO_TASKS = {
     '看直播0元领会员': ('10', '3', 'v.cmcc-cs.cn', '/cmlive/live/room'),
 }
 LIVE_MEDIA_HOST_SUFFIXES = ('.cmcc-cs.cn', '.10086.cn', '.migucloud.com', '.miguvideo.com')
+MAX_MEDIA_REDIRECTS = 3
+MEDIA_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
 def _valid_live_media_url(url):
-    if not isinstance(url, str):
+    if not isinstance(url, str) or not 0 < len(url) <= 4096:
         return False
-    parts = urlsplit(url)
+    if any(ord(char) <= 0x20 or ord(char) == 0x7f or char.isspace() for char in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
     host = (parts.hostname or '').lower()
-    if parts.scheme != 'https' or parts.username is not None or parts.password is not None or not host:
+    if (parts.scheme != 'https' or parts.username is not None or parts.password is not None
+            or port not in (None, 443) or not host):
         return False
+    try:
+        ip_address(host)
+        return False
+    except ValueError:
+        pass
     return any(host == suffix[1:] or host.endswith(suffix) for suffix in LIVE_MEDIA_HOST_SUFFIXES)
 
 
-def play_media(url, seconds, *, loop=False, stopped=None):
-    if not _valid_live_media_url(url):
+def _ensure_public_media_host(host):
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError as error:
+        raise CheckinError('无法解析官方媒体服务器地址。', 'VIDEO_CONTENT_UNAVAILABLE') from error
+    addresses = [info[4][0] for info in infos if info and len(info) > 4 and info[4]]
+    if not addresses:
+        raise CheckinError('官方媒体服务器未返回可用网络地址。', 'VIDEO_CONTENT_UNAVAILABLE')
+    for raw in addresses:
+        try:
+            ip = ip_address(str(raw).split('%', 1)[0])
+        except ValueError as error:
+            raise CheckinError('官方媒体服务器返回了无效网络地址。', 'VIDEO_CONTENT_UNAVAILABLE') from error
+        if not ip.is_global or ip.is_multicast:
+            raise CheckinError('官方媒体地址解析到非公网地址，已拒绝播放。', 'VIDEO_CONTENT_UNAVAILABLE')
+
+
+def _resolve_safe_media_url(url):
+    current = url
+    if not _valid_live_media_url(current):
         raise CheckinError('官方媒体地址不在受信任的 HTTPS 域名范围内。', 'VIDEO_CONTENT_UNAVAILABLE')
+    with requests.Session(impersonate='chrome', headers={'User-Agent': APP_UA}) as client:
+        for hop in range(MAX_MEDIA_REDIRECTS + 1):
+            _ensure_public_media_host(urlsplit(current).hostname)
+            try:
+                response = client.get(
+                    current,
+                    headers={'Range': 'bytes=0-0'},
+                    timeout=(5, 10),
+                    allow_redirects=False,
+                    stream=True,
+                )
+            except requests.RequestsError as error:
+                raise CheckinError('官方媒体地址核验失败，未开始播放。', 'PLAYBACK_INCOMPLETE') from error
+            try:
+                status = response.status_code
+                headers = getattr(response, 'headers', {}) or {}
+                location = (next((v for k, v in headers.items() if str(k).lower() == 'location'), None)
+                            if hasattr(headers, 'items') else None)
+            finally:
+                if hasattr(response, 'close'):
+                    response.close()
+            if status in MEDIA_REDIRECT_STATUSES:
+                if hop >= MAX_MEDIA_REDIRECTS:
+                    raise CheckinError('官方媒体地址重定向次数过多，已拒绝播放。', 'VIDEO_CONTENT_UNAVAILABLE')
+                if (not isinstance(location, str) or not location
+                        or any(ord(char) <= 0x20 or ord(char) == 0x7f or char.isspace() for char in location)):
+                    raise CheckinError('官方媒体重定向目标地址无效。', 'VIDEO_CONTENT_UNAVAILABLE')
+                next_url = urljoin(current, location)
+                if not _valid_live_media_url(next_url):
+                    raise CheckinError('官方媒体重定向目标不在受信任的 HTTPS 域名范围内。', 'VIDEO_CONTENT_UNAVAILABLE')
+                current = next_url
+                continue
+            return current
+    raise CheckinError('官方媒体地址重定向次数过多，已拒绝播放。', 'VIDEO_CONTENT_UNAVAILABLE')
+
+
+def play_media(url, seconds, *, loop=False, stopped=None):
+    url = _resolve_safe_media_url(url)
     check_stopped = stopped or (lambda: False)
     if os.environ.get('LINGXI_ANDROID') == '1':
         from threading import Event
@@ -264,7 +336,8 @@ class CheckinVideo:
             feed = self._call(client, 'POST', 'video/video/mixFeedList', payload)
             clips = [clip for clip in feed['feedVideoList']
                      if str(clip.get('videoSource')) == '0'
-                     and clip.get('videoUrl', '').startswith('https://activity.cmcc-cs.cn/')][:4]
+                     and clip.get('videoUrl', '').startswith('https://activity.cmcc-cs.cn/')
+                     and _valid_live_media_url(clip.get('videoUrl'))][:4]
             if len(clips) != 4:
                 raise CheckinError('未取得任务需要的四个可播放视频。', 'VIDEO_CONTENT_UNAVAILABLE')
             playback = []

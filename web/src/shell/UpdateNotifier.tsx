@@ -3,26 +3,24 @@ import { Alert, Badge, Button, Flex, Modal, Space, Typography } from 'antd';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchUpdates } from '../api/shell';
 import type { UpdateStatus } from '../api/types';
+import { safeStorageGet, safeStorageSet } from '../core/storage';
 
 const { Paragraph, Text } = Typography;
 const DISMISS_KEY = 'workspace-update-dismissed';
 const STATUS_CACHE_KEY = 'workspace-update-status-cache';
 
 function readCachedStatus(): UpdateStatus | null {
+  const raw = safeStorageGet('session', STATUS_CACHE_KEY);
+  if (!raw) return null;
   try {
-    const raw = window.sessionStorage.getItem(STATUS_CACHE_KEY);
-    return raw ? (JSON.parse(raw) as UpdateStatus) : null;
+    return JSON.parse(raw) as UpdateStatus;
   } catch {
     return null;
   }
 }
 
 function writeCachedStatus(value: UpdateStatus): void {
-  try {
-    window.sessionStorage.setItem(STATUS_CACHE_KEY, JSON.stringify(value));
-  } catch {
-    // Ignore storage quota / privacy mode errors.
-  }
+  safeStorageSet('session', STATUS_CACHE_KEY, JSON.stringify(value));
 }
 
 const PLATFORM_GUIDE: Record<string, string> = {
@@ -44,7 +42,7 @@ export function UpdateNotifier() {
   const [errorText, setErrorText] = useState('');
   const [cooldown, setCooldown] = useState(0);
   const [dismissedVersion, setDismissedVersion] = useState(
-    () => window.localStorage.getItem(DISMISS_KEY) ?? '',
+    () => safeStorageGet('local', DISMISS_KEY) ?? '',
   );
   const timerRef = useRef<number | null>(null);
   const loadingRef = useRef(false);
@@ -128,7 +126,7 @@ export function UpdateNotifier() {
 
   const openDetails = () => {
     if (status?.available && status.release) {
-      window.localStorage.setItem(DISMISS_KEY, status.release.version);
+      safeStorageSet('local', DISMISS_KEY, status.release.version);
       setDismissedVersion(status.release.version);
     }
     setModalOpen(true);
@@ -136,7 +134,7 @@ export function UpdateNotifier() {
 
   const dismissNotice = () => {
     if (status?.release) {
-      window.localStorage.setItem(DISMISS_KEY, status.release.version);
+      safeStorageSet('local', DISMISS_KEY, status.release.version);
       setDismissedVersion(status.release.version);
     }
   };

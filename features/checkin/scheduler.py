@@ -11,6 +11,7 @@ from threading import Event, RLock, Thread
 
 from features.checkin.client import CheckinClient, CheckinError, FLASH_LIMIT_CODES, FLASH_PRODUCT, LEGACY_FLASH_PRODUCT, flash_period
 from features.checkin.flash import BURST_DEFAULTS, PREPARE_SECONDS, calibrate_flash_clock
+from workspace.accounts.pool import accounts_load_error
 from workspace.accounts.storage import LoginStorageError
 from workspace.feature_runtime import ThreadPoolExecutor, feature_running
 from recharge.cmcc import SHANGHAI
@@ -46,7 +47,7 @@ class CheckinScheduler:
         self.client_factory = client_factory
         self.clock_calibrator = clock_calibrator
         self.now = now or (lambda: datetime.now(SHANGHAI))
-        self.lock, self.quit = RLock(), Event()
+        self.lock, self.quit, self.wake = RLock(), Event(), Event()
         self.executor = executor or ThreadPoolExecutor(max_workers=12, thread_name_prefix='checkin')
         self.thread = None
         self.account_locks, self.refreshing, self.checked = {}, set(), {}
@@ -76,7 +77,7 @@ class CheckinScheduler:
                 recovered = deepcopy(self.data)
                 known = {account['id'] for account in self.accounts()}
                 has_persisted = bool(recovered['tasks'] or recovered['observations'] or recovered['daily'])
-                if not getattr(self.accounts, 'load_error', '') and (known or not has_persisted):
+                if not accounts_load_error(self.accounts) and (known or not has_persisted):
                     recovered['tasks'] = {key: task for key, task in recovered['tasks'].items() if task['login_id'] in known}
                     recovered['observations'] = {key: value for key, value in recovered['observations'].items() if key in known}
                     recovered['daily'] = {key: value for key, value in recovered['daily'].items() if key.split(':', 1)[0] in known}
@@ -223,6 +224,7 @@ class CheckinScheduler:
                         task['burst_workers'] = workers
                         affected += 1
             self._commit(updated)
+            self.wake.set()
             return {'settings': deepcopy(updated['settings']), 'affected_tasks': affected,
                     'message': f'单账号预热连接数已设为 {workers}'+(f'，已同步 {affected} 个秒杀任务' if apply_existing else '')+'；正在执行的本轮保持原设置'}
 
@@ -298,6 +300,7 @@ class CheckinScheduler:
                     if kind == 'flash':
                         task.update(burst)
             self._commit(updated)
+        self.wake.set()
         return '自动任务已保存，默认应用于所有有效账号，新增或恢复登录后自动纳入' if global_settings else '所选账号的自动任务已保存'
 
     def stop(self, ids):
@@ -313,6 +316,7 @@ class CheckinScheduler:
                 task.update(enabled=False, next_run_at=None, cancel_requested=True,
                             state='stopping' if running else 'stopped')
             self._commit(updated)
+        self.wake.set()
 
     def run(self, ids):
         accounts = {a['id']: a for a in self.accounts()}
@@ -322,6 +326,7 @@ class CheckinScheduler:
             raise CheckinTaskError('所选账号需要校验或重新登录。', 409)
         accepted = sum(self._enqueue(i, 'signin', retry=True,
             revision=accounts[i].get('credential_revision', 0)) for i in dict.fromkeys(ids))
+        self.wake.set()
         return f'已安排 {accepted} 个账号签到；今日已完成或正在执行的账号不会重复提交'
 
     def _enqueue(self, login_id, kind, *, scheduled_at=None, retry=False, revision=0,
@@ -442,6 +447,7 @@ class CheckinScheduler:
                     observation.update(last_signin_at=record['time'], signin_message=message)
                 self._commit(updated)
                 self.checked[login_id] = now_done
+        self.wake.set()
 
     def _shared_flash_start(self, due_time):
         key = due_time.isoformat()
@@ -473,39 +479,48 @@ class CheckinScheduler:
             with self.lock:
                 if self.calibrating_round == key:
                     self.calibrating_round = None
+            self.wake.set()
 
     def tick(self):
+        if accounts_load_error(self.accounts):
+            return
         accounts, now = self.accounts(), self.now()
         self._ensure_accounts(accounts)
         active = {a['id']: a for a in accounts if a['status'] == 'active'}
         previous, self.readiness = self.readiness, {a['id']: (a['status'], a.get('credential_revision', 0)) for a in accounts}
+        prepare_cutoff = now + timedelta(seconds=PREPARE_SECONDS)
         with self.lock:
             if self.load_error:
                 return
-            signins = [deepcopy(t) for t in self.data['tasks'].values() if t['enabled'] and t['kind'] == 'signin'
+            signins = [(t['login_id'], t['clock']) for t in self.data['tasks'].values()
+                       if t['enabled'] and t['kind'] == 'signin'
                        and t['login_id'] in active and t['state'] not in ('preparing', 'running', 'stopping')]
-            due = [deepcopy(t) for t in self.data['tasks'].values() if t['enabled'] and t['next_run_at']
+            due = [(t['id'], t['login_id'], t['next_run_at']) for t in self.data['tasks'].values()
+                   if t['enabled'] and t['next_run_at']
                    and t['kind'] == 'flash' and t['login_id'] in active
-                   and datetime.fromisoformat(t['next_run_at']) <= now+timedelta(seconds=PREPARE_SECONDS)
+                   and datetime.fromisoformat(t['next_run_at']) <= prepare_cutoff
                    and t['state'] not in ('preparing', 'running', 'stopping')]
-        for task in signins:
-            login_id = task['login_id']
-            hour, minute = map(int, task['clock'].split(':'))
+        today_str = now.strftime('%Y%m%d')
+        for login_id, clock in signins:
+            hour, minute = map(int, clock.split(':'))
             today_start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if now < today_start:
                 continue
             with self.lock:
-                old = deepcopy(self.data['daily'].get(f'{login_id}:signin:{now:%Y%m%d}'))
                 observed = self.data['observations'].get(login_id, {})
-                today_str = now.strftime('%Y%m%d')
                 if observed.get('date') == today_str and observed.get('today_state') == 'signed':
                     continue
-                if observed.get('ineligible_date') == today_str or (old and old.get('code') == 'ACTIVITY_UNAVAILABLE'):
+                raw_old = self.data['daily'].get(f'{login_id}:signin:{today_str}')
+                if observed.get('ineligible_date') == today_str or (raw_old and raw_old.get('code') == 'ACTIVITY_UNAVAILABLE'):
                     continue
+                has_old = bool(raw_old)
+                old_time = raw_old['time'] if has_old else None
+                has_old_rev = has_old and 'credential_revision' in raw_old
+                old_rev = raw_old['credential_revision'] if has_old_rev else None
             recovered = previous.get(login_id) != self.readiness[login_id]
             revision = active[login_id].get('credential_revision', 0)
-            changed_credentials = old and old.get('credential_revision', revision) != revision
-            if old and not recovered and not changed_credentials and (now-datetime.fromisoformat(old['time'])).total_seconds() < 300:
+            changed_credentials = has_old and has_old_rev and old_rev != revision
+            if has_old and not recovered and not changed_credentials and (now-datetime.fromisoformat(old_time)).total_seconds() < 300:
                 continue
             if not self._enqueue(login_id, 'signin', scheduled_at=today_start, retry=True,
                     revision=revision):
@@ -514,10 +529,10 @@ class CheckinScheduler:
                     if login_id not in self.refreshing and (recovered or checked is None or (now-checked).total_seconds() >= 300):
                         self.refreshing.add(login_id)
                         self.executor.submit(self._refresh, login_id, self.account_locks.setdefault(login_id, RLock()))
-        for task in due:
-            due_time = datetime.fromisoformat(task['next_run_at'])
+        for task_id, login_id, next_run_at in due:
+            due_time = datetime.fromisoformat(next_run_at)
             with self.lock:
-                if _flash_resume_at(self.data['observations'].get(task['login_id'], {}), self.now()):
+                if _flash_resume_at(self.data['observations'].get(login_id, {}), self.now()):
                     continue
             missed = (self.now() - due_time).total_seconds() > FLASH_LATE_SECONDS
             if not missed:
@@ -528,16 +543,16 @@ class CheckinScheduler:
                 with self.lock:
                     if self.now() < shared['next_prepare_at']:
                         continue
-                    if self._enqueue(task['login_id'], 'flash', scheduled_at=due_time,
+                    if self._enqueue(login_id, 'flash', scheduled_at=due_time,
                             start_monotonic=shared['start_monotonic'], calibration=shared['calibration']):
                         shared['next_prepare_at'] = self.now() + FLASH_PREPARE_INTERVAL
                         continue
             with self.lock:
-                current = self.data['tasks'].get(task['id'])
-                if current is None or current['next_run_at'] != task['next_run_at']:
+                current = self.data['tasks'].get(task_id)
+                if current is None or current['next_run_at'] != next_run_at:
                     continue
                 updated = deepcopy(self.data)
-                pending = updated['tasks'][task['id']]
+                pending = updated['tasks'][task_id]
                 observation = updated['observations'].get(pending['login_id'], {})
                 pending['next_run_at'] = self._next_flash(pending['clock'], observation, max(self.now(), due_time))
                 if missed:
@@ -558,9 +573,11 @@ class CheckinScheduler:
                 return False
             if login_id in self.refreshing:
                 self.refresh_again.add(login_id)
+                self.wake.set()
                 return False
             self.refreshing.add(login_id)
             self.executor.submit(self._refresh,login_id,self.account_locks.setdefault(login_id,RLock()), True)
+        self.wake.set()
         return True
 
     def _refresh(self, login_id, account_lock, explicit=False):
@@ -698,6 +715,42 @@ class CheckinScheduler:
         if self.beans is not None:
             self.beans.forget(login_id)
 
+    def _idle_interval(self):
+        if self.quit.is_set():
+            return 0.0
+        now = self.now()
+        today_str = now.strftime('%Y%m%d')
+        with self.lock:
+            if self.load_error:
+                return 5.0
+            if self.calibrating_round is not None:
+                return 0.5
+            for task in self.data['tasks'].values():
+                if not task['enabled'] or task['state'] in ('preparing', 'running', 'stopping'):
+                    continue
+                observed = self.data['observations'].get(task['login_id'], {})
+                if task['kind'] == 'flash' and task.get('next_run_at'):
+                    if _flash_resume_at(observed, now):
+                        continue
+                    delta = (datetime.fromisoformat(task['next_run_at']) - now).total_seconds()
+                    if -FLASH_LATE_SECONDS - 5 <= delta <= PREPARE_SECONDS + 15:
+                        return 0.5
+                elif task['kind'] == 'signin':
+                    if (observed.get('date') == today_str and observed.get('today_state') == 'signed'
+                            or observed.get('ineligible_date') == today_str):
+                        continue
+                    hour, minute = map(int, task['clock'].split(':'))
+                    today_start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                    delta = (today_start - now).total_seconds()
+                    if 0 < delta <= 60:
+                        return 0.5
+                    if delta <= 0:
+                        raw_old = self.data['daily'].get(f"{task['login_id']}:signin:{today_str}")
+                        if raw_old and raw_old.get('code') != 'ACTIVITY_UNAVAILABLE':
+                            if (now - datetime.fromisoformat(raw_old['time'])).total_seconds() >= 285:
+                                return 0.5
+        return 5.0
+
     def start(self):
         if self.thread is not None:
             return
@@ -706,7 +759,11 @@ class CheckinScheduler:
                 self.check_startup()
             except Exception as error:
                 self.warning = str(error)
-            while not self.quit.wait(0.5):
+            while not self.quit.is_set():
+                self.wake.wait(self._idle_interval())
+                self.wake.clear()
+                if self.quit.is_set():
+                    break
                 try:
                     self.tick()
                 except Exception as error:
@@ -722,25 +779,28 @@ class CheckinScheduler:
                 return
             active = {a['id'] for a in self.accounts() if a['status'] == 'active'}
             today_str = self.now().strftime('%Y%m%d')
-            tasks = [deepcopy(t) for t in self.data['tasks'].values() if t['enabled'] and t['kind'] == 'signin'
+            tasks = [(t['id'], t['login_id'], t['clock']) for t in self.data['tasks'].values()
+                     if t['enabled'] and t['kind'] == 'signin'
                      and t['login_id'] in active and t['state'] not in ('preparing', 'running', 'stopping')
                      and self.data['observations'].get(t['login_id'], {}).get('ineligible_date') != today_str]
-        for task in tasks:
+        for task_id, login_id, clock in tasks:
             now = self.now()
-            hour, minute = map(int, task['clock'].split(':'))
+            hour, minute = map(int, clock.split(':'))
             today_start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if now >= today_start and self._enqueue(task['login_id'], 'signin', scheduled_at=today_start):
+            if now >= today_start and self._enqueue(login_id, 'signin', scheduled_at=today_start):
                 continue
             with self.lock:
-                if task['id'] not in self.data['tasks']:
+                if task_id not in self.data['tasks']:
                     continue
-                login_id = task['login_id']
                 if login_id not in self.refreshing:
                     self.refreshing.add(login_id)
                     self.executor.submit(self._refresh, login_id, self.account_locks.setdefault(login_id, RLock()))
 
     def shutdown(self):
         self.quit.set()
+        self.wake.set()
         if self.thread is not None:
             self.thread.join(timeout=2)
         self.executor.shutdown(wait=False, cancel_futures=True)
+        if self.beans is not None:
+            self.beans.shutdown()

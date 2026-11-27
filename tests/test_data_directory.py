@@ -1,11 +1,22 @@
 from contextlib import closing
+from datetime import datetime
+import errno
 import json
 from pathlib import Path
+import re
+import shutil
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from workspace.data_directory import migrate_data,prepare_default_data,DataDirectoryError
+from workspace.data_directory import (
+    DataDirectoryError,
+    _open_readonly_sqlite,
+    database_digest,
+    migrate_data,
+    prepare_default_data,
+)
 
 
 class DataDirectoryTests(unittest.TestCase):
@@ -95,6 +106,189 @@ class DataDirectoryTests(unittest.TestCase):
         self.assertFalse((self.source/'credentials.key').exists())
         backup_key=Path(report['original_database_backup']).with_name('credentials.key')
         self.assertEqual(backup_key.read_bytes(),b'linux-fernet-key-material-0123456789abcdef==')
+
+    def test_migrating_temp_files_are_removed_on_digest_failure(self):
+        self.database(self.source)
+        (self.source/'credentials.key').write_bytes(b'key-material-for-digest-test')
+        with patch('workspace.data_directory.database_digest', side_effect=['digest-old', 'digest-mismatch']):
+            with self.assertRaises(DataDirectoryError):
+                migrate_data(self.source, self.target)
+        self.assertEqual(list(self.target.glob('*.migrating')), [])
+        self.assertFalse((self.target/'accounts.sqlite3').exists())
+        self.assertFalse((self.target/'credentials.key').exists())
+        self.assertTrue((self.source/'accounts.sqlite3').is_file())
+        self.assertTrue((self.source/'credentials.key').is_file())
+
+    def test_exdev_cross_filesystem_move_and_full_retry_after_mid_migration_failure(self):
+        self.database(self.source)
+        (self.source/'credentials.key').write_bytes(b'exdev-key-material-0123456789abcdef==')
+        recharge = self.root/'project/recharge/.local'
+        recharge.mkdir(parents=True)
+        (recharge/'schedules.json').write_text('{"job":"weekly"}', encoding='utf-8')
+        for name in ('member-benefits', 'mobile-rights'):
+            (self.source/name).mkdir()
+            (self.source/name/'state.json').write_text(json.dumps({'dir': name}), encoding='utf-8')
+        private = self.source/'audit/account.dpapi'
+        private.parent.mkdir()
+        private.write_bytes(b'exdev-private-backup-bytes')
+
+        real_rename = Path.rename
+        fail_member_benefits = [True]
+        use_winerror_17 = [False]
+
+        def simulated_rename(path_self, target):
+            src_resolved = path_self.resolve()
+            dst_resolved = Path(target).resolve()
+            cross_tree = (
+                (src_resolved.is_relative_to(self.source) or src_resolved.is_relative_to(recharge))
+                and dst_resolved.is_relative_to(self.target)
+            )
+            if cross_tree:
+                if fail_member_benefits[0] and src_resolved.name == 'member-benefits':
+                    fail_member_benefits[0] = False
+                    raise OSError(errno.EIO, 'simulated mid-migration io error')
+                if use_winerror_17[0]:
+                    err = OSError(errno.EIO, 'not same device')
+                    err.winerror = 17
+                    raise err
+                raise OSError(errno.EXDEV, 'Invalid cross-device link')
+            return real_rename(path_self, target)
+
+        with patch.object(Path, 'rename', simulated_rename):
+            with self.assertRaises(OSError):
+                migrate_data(self.source, self.target, recharge_source=recharge, private_files=[private])
+            # Commit point was NOT reached: accounts.sqlite3 and credentials.key do not exist yet,
+            # no .migrating files remain, and remaining source artifacts are preserved for retry.
+            self.assertFalse((self.target/'accounts.sqlite3').exists())
+            self.assertFalse((self.target/'credentials.key').exists())
+            self.assertEqual(list(self.target.glob('*.migrating')), [])
+            self.assertTrue((self.source/'accounts.sqlite3').is_file())
+            self.assertTrue((self.source/'credentials.key').is_file())
+            self.assertTrue((self.source/'member-benefits').is_dir())
+            self.assertTrue((self.source/'mobile-rights').is_dir())
+
+            # Retry completes cleanly across filesystems (also exercising Windows winerror==17).
+            use_winerror_17[0] = True
+            report = migrate_data(self.source, self.target, recharge_source=recharge, private_files=[private])
+
+        with closing(sqlite3.connect(self.target/'accounts.sqlite3')) as db:
+            self.assertEqual(db.execute('SELECT * FROM account_sessions').fetchall(), [('existing', b'opaque-encrypted-original')])
+        self.assertEqual((self.target/'credentials.key').read_bytes(), b'exdev-key-material-0123456789abcdef==')
+        self.assertEqual((self.target/'credentials.key').stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.target/'recharge/schedules.json').read_text(encoding='utf-8'), '{"job":"weekly"}')
+        self.assertEqual((self.target/'member-benefits/state.json').read_text(encoding='utf-8'), '{"dir": "member-benefits"}')
+        self.assertEqual((self.target/'mobile-rights/state.json').read_text(encoding='utf-8'), '{"dir": "mobile-rights"}')
+        self.assertEqual((self.target/'private-backups/audit/account.dpapi').read_bytes(), b'exdev-private-backup-bytes')
+        self.assertTrue(report['recharge_migrated'])
+        self.assertFalse((self.source/'accounts.sqlite3').exists())
+        self.assertFalse((self.source/'credentials.key').exists())
+        self.assertFalse((self.source/'member-benefits').exists())
+        self.assertFalse((self.source/'mobile-rights').exists())
+        self.assertFalse(private.exists())
+        backup_dir = Path(report['original_database_backup']).parent
+        self.assertTrue((backup_dir/'migration.json').is_file())
+        self.assertEqual(json.loads((backup_dir/'migration.json').read_text(encoding='utf-8'))['tables'], report['tables'])
+
+    def test_readonly_wal_directory_migrates_all_uncheckpointed_rows_without_immutable_loss(self):
+        live_dir = self.root/'wal-live'
+        live_dir.mkdir()
+        live_db = live_dir/'accounts.sqlite3'
+        writer = sqlite3.connect(live_db)
+        reader = None
+        try:
+            writer.execute('PRAGMA journal_mode=WAL')
+            writer.execute('PRAGMA wal_autocheckpoint=0')
+            writer.execute('CREATE TABLE account_sessions(login_id TEXT PRIMARY KEY, payload BLOB)')
+            writer.execute('INSERT INTO account_sessions VALUES(?, ?)', ('committed-row', b'base'))
+            writer.commit()
+            writer.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+
+            # Keep a read transaction open so subsequent writes stay strictly inside -wal.
+            reader = sqlite3.connect(live_db)
+            reader.execute('BEGIN')
+            reader.execute('SELECT * FROM account_sessions').fetchall()
+            writer.execute('INSERT INTO account_sessions VALUES(?, ?)', ('wal-only-1', b'uncheckpointed-1'))
+            writer.execute('INSERT INTO account_sessions VALUES(?, ?)', ('wal-only-2', b'uncheckpointed-2'))
+            writer.commit()
+
+            ro_source = self.root/'wal-readonly'
+            ro_source.mkdir()
+            for suffix in ('', '-wal', '-shm'):
+                src = live_dir/('accounts.sqlite3' + suffix)
+                if src.is_file():
+                    shutil.copyfile(src, ro_source/('accounts.sqlite3' + suffix))
+        finally:
+            if reader is not None:
+                reader.close()
+            writer.close()
+
+        ro_db = ro_source/'accounts.sqlite3'
+        self.assertTrue((ro_source/'accounts.sqlite3-wal').is_file())
+        # Sanity check: immutable=1 would silently drop both WAL rows.
+        with closing(sqlite3.connect(ro_db.as_uri() + '?mode=ro&immutable=1', uri=True)) as bad:
+            self.assertEqual([r[0] for r in bad.execute('SELECT login_id FROM account_sessions').fetchall()], ['committed-row'])
+
+        real_connect = sqlite3.connect
+        observed_uris = []
+
+        def readonly_connect(target, *args, **kwargs):
+            if isinstance(target, str):
+                observed_uris.append(target)
+                if target.startswith(ro_db.as_uri()):
+                    self.assertNotIn('immutable=1', target)
+                    raise sqlite3.OperationalError('attempt to write a readonly database')
+            return real_connect(target, *args, **kwargs)
+
+        with patch('workspace.data_directory.sqlite3.connect', side_effect=readonly_connect):
+            report = migrate_data(ro_source, self.target)
+
+        self.assertEqual(report['tables']['account_sessions'], 3)
+        with closing(sqlite3.connect(self.target/'accounts.sqlite3')) as migrated:
+            rows = migrated.execute('SELECT login_id, payload FROM account_sessions ORDER BY login_id').fetchall()
+        self.assertEqual(rows, [
+            ('committed-row', b'base'),
+            ('wal-only-1', b'uncheckpointed-1'),
+            ('wal-only-2', b'uncheckpointed-2'),
+        ])
+
+        # Also confirm the non-WAL fallback path uses immutable=1 cleanly when no -wal exists.
+        plain_dir = self.root/'plain-ro'
+        self.database(plain_dir, 'plain-only')
+        plain_db = plain_dir/'accounts.sqlite3'
+        self.assertFalse((plain_dir/'accounts.sqlite3-wal').exists())
+
+        def plain_readonly_connect(target, *args, **kwargs):
+            if isinstance(target, str) and target == plain_db.as_uri() + '?mode=ro':
+                raise sqlite3.OperationalError('unable to open database file')
+            return real_connect(target, *args, **kwargs)
+
+        with patch('workspace.data_directory.sqlite3.connect', side_effect=plain_readonly_connect):
+            with _open_readonly_sqlite(plain_db) as db:
+                self.assertEqual(db.execute('SELECT login_id FROM account_sessions').fetchall(), [('plain-only',)])
+
+    def test_same_second_double_migration_has_no_backup_collision(self):
+        source1 = self.root/'src1'
+        source2 = self.root/'src2'
+        self.database(source1, 'acct-one')
+        self.database(source2, 'acct-two')
+
+        class FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 11, 27, 10, 0, 0, tzinfo=tz)
+
+        with patch('workspace.data_directory.datetime', FrozenDatetime):
+            report1 = migrate_data(source1, self.target)
+            (self.target/'accounts.sqlite3').unlink()
+            report2 = migrate_data(source2, self.target)
+
+        backup1 = Path(report1['original_database_backup']).parent
+        backup2 = Path(report2['original_database_backup']).parent
+        self.assertNotEqual(backup1, backup2)
+        self.assertRegex(backup1.name, r'^20261127-100000-[0-9a-f]{8}$')
+        self.assertRegex(backup2.name, r'^20261127-100000-[0-9a-f]{8}$')
+        self.assertTrue((backup1/'migration.json').is_file())
+        self.assertTrue((backup2/'migration.json').is_file())
 
 
 if __name__=='__main__':unittest.main()

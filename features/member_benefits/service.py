@@ -1,262 +1,117 @@
 """China Mobile membership eligibility and user-confirmed claims."""
-from base64 import b64encode
 from contextlib import contextmanager
-from copy import copy
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from hashlib import md5, sha256
-from html import unescape
+from hashlib import sha256
 import json
-import os
 import re
-import secrets
 from threading import RLock
 import time
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
-
-from cryptography.hazmat.primitives import padding
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from flask import jsonify, render_template, request
 
 from workspace.accounts.login import AppLoginError, AppLoginSession
+from workspace.accounts.storage import LoginStorageError
 from workspace.http_transport import RequestException, requests
-from features.member_benefits.protocol import CampusProtocolError, CampusRiskProtocol
-from features.monthly_coupon.auth import APP_TOKEN_PATH
+from features.member_benefits.protocol import CampusRiskProtocol
 from recharge.cmcc import APP_UA
 from ._campus import CampusMixin
+from ._common import (
+    ACTIVITY_OFFERS,
+    AUTH,
+    CAMPUS_ACTIVITY,
+    CAMPUS_CHANNEL,
+    CAMPUS_CLAIMS,
+    CAMPUS_MEMBER,
+    CAMPUS_ORDER,
+    CAMPUS_SMS,
+    CATALOG,
+    DISCOUNT_CLAIMS,
+    DISCOUNT_SMS_COOLDOWN,
+    DISCOUNT_STRATEGY_GROUP,
+    ELIGIBILITY,
+    ENTRY,
+    GROUP_OFFERS,
+    GUIZHOU_GIFT_BAG_HINT,
+    GUIZHOU_PLATINUM_MEMBER,
+    MEMBER_AVAILABILITY,
+    ORIGIN,
+    PLATINUM_ACTIVITY,
+    PLATINUM_ENTRY,
+    PLATINUM_MEMBER,
+    PLATINUM_STRATEGY_GROUP,
+    PRODUCTS,
+    PRODUCT_DETAIL,
+    SESSION_SCOPE,
+    STARBUCKS,
+    STARBUCKS_CLAIMS,
+    STARBUCKS_CLAIM_SCOPE,
+    STARBUCKS_COUPONS,
+    STARBUCKS_COUPON_BUSINESS_TYPE,
+    STARBUCKS_COUPON_RULE,
+    STARBUCKS_DATA_ACTIVITY,
+    STARBUCKS_DATA_SKU,
+    STARBUCKS_ORDER_KEY,
+    SUIXIN_BUSINESS_TYPE,
+    SUIXIN_CLAIMS,
+    SUIXIN_ENTRY,
+    SUIXIN_ORDER,
+    SUIXIN_PORTAL,
+    SUIXIN_PUBLIC,
+    SUIXIN_SCOPE,
+    SUIXIN_VERIFICATION_SMS,
+    MemberBenefitsError,
+    _count,
+    _list_members,
+    _market_verification_url,
+    _product_agreement,
+    _public_id,
+)
 from ._discount import DiscountMixin
 from ._routes import register_member_benefits
 from ._starbucks import StarbucksMixin
 from ._suixin import SuixinMixin
 
-
-ORIGIN = 'https://dev.coc.10086.cn'
-ENTRY = ORIGIN + '/coc3/canvas/rightsmarket-h5-canvas/online/wdqy?channelCode=P00000127028'
-STARBUCKS = ORIGIN + '/coc3/canvas/rightsmarket-h5-canvas/online/xbkqy?channelCode=P00000111444'
-STARBUCKS_COUPONS = ORIGIN + '/coc3/canvas/rightsget-h5-canvas/online/xbklhhyst?sourceid=056002'
-STARBUCKS_COUPON_BUSINESS_TYPE = '1335'
-STARBUCKS_COUPON_RULE = '738964678668390400'
-STARBUCKS_SOURCE_ID = '056002'
-STARBUCKS_CLAIM_SCOPE = 'national-rights-market:starbucks-claim'
-STARBUCKS_CLAIMS = 'starbucks-claims'
-MEMBER_AVAILABILITY = 'member-benefits-availability'
-STARBUCKS_SMS_COOLDOWN = 60
-STARBUCKS_STATUS_LABELS = {True: '已领取', False: '未领取', None: '领取状态查询失败'}
-STARBUCKS_SIGNATURE_SALT = '7C9408E2E22ED1329A72837709851954'
-STARBUCKS_ORDER_KEY = b'CHINAMOBILENEWGENERATIONCUSTOMER'
-# The published xbkqy page uses this activity and SKU for its separate data package.
-STARBUCKS_DATA_ACTIVITY = '15426'
-STARBUCKS_DATA_SKU = '202'
-CAMPUS_MEMBER = '1055'
-CAMPUS_ACTIVITY = '12502'
-CAMPUS_CHANNEL = 'P00000011939'
-CAMPUS_PAGE = 'zeromzone'
-CAMPUS_ENTRY = ORIGIN + '/coc3/canvas/rightsmarket-h5-canvas/online/' + CAMPUS_PAGE + '?channelCode=' + CAMPUS_CHANNEL
-CAMPUS_SMS = '/coc3/coc3-market/api/sms/qwSendSmsCode'
-CAMPUS_ORDER = '/coc3/coc3-market-order/api/external/order/placeOrder.do'
-CAMPUS_CLAIMS = 'member-campus-claims'
-CAMPUS_SMS_COOLDOWN = 60
-PLATINUM_MEMBER = '1'
-PLATINUM_ACTIVITY = '10164'
-PLATINUM_PAGE = 'zero'
-PLATINUM_ENTRY = ORIGIN + '/coc3/canvas/rightsmarket-h5-canvas/online/' + PLATINUM_PAGE + '?memberId=' + PLATINUM_MEMBER
-PLATINUM_STRATEGY_GROUP = 'UC000202505120075'  # Official zero page's CardVoucher3column policy.
-GUIZHOU_PLATINUM_MEMBER = '1447'
-GUIZHOU_SUPERMARKET_GIFT_BAG = ('1452', '17230')
-GUIZHOU_GIFT_BAG_HINT = '请去黔心选小程序领取该权益'
-DISCOUNT_CLAIMS = 'member-discount-claims'
-DISCOUNT_SMS_COOLDOWN = 60
-DISCOUNT_STRATEGY_GROUP = 'UC000202505120076'  # Official halfprize page's CardVoucher3column policy.
-AUTH = '/coc3/gr/login/ssoRights/userLoginV2'
-CATALOG = '/coc3/coc3-market-activity/api/activity/getActivityGroupAndProductInfo'
-ACTIVITY_OFFERS = '/coc3/coc3-market-activity/arrange/getProductByActivityId'
-GROUP_OFFERS = '/coc3/coc3-market/arrange/getProductByGroupIdInTrimester'
-ELIGIBILITY = '/coc3/coc3-market-activity/arrange/checkQualificByActivityId/v3'
-PRODUCT_DETAIL = '/coc3/coc3-market/arrange/getProductDetailById'
-PRODUCTS = '/coc3/gateway-route/gr-rights/rights/market/user/'
-SUIXIN_PORTAL = ORIGIN + '/coc3/gr/static-2c/rightsget/'
-SUIXIN_PUBLIC = '/coc3/gr/rights/'
-SESSION_SCOPE = 'national-rights-market:member-benefits'
-SUIXIN_SCOPE = 'national-rights-market:suixin'
-SUIXIN_BUSINESS_TYPE = '8'
-SUIXIN_ENTRY = SUIXIN_PORTAL + '#/rightsbaw?sourceid=056002'
-SUIXIN_ORDER = SUIXIN_PUBLIC + 'orderRightsByEncrypt'
-SUIXIN_VERIFICATION_SMS = SUIXIN_PUBLIC + 'sms/send/sms/by/token'
-SUIXIN_CLAIMS = 'member-suixin-claims'
-PUBLIC_PARAMETERS = {'channelCode', 'channelId', 'memberId', 'activityId', 'pageId',
-                     'skuId', 'goodsId', 'productId', 'groupId', 'sellerId'}
-
-
-class MemberBenefitsError(Exception):
-    def __init__(self, message, code, status=502, *, verification_url=None, resume_available=False, verification_sms=False):
-        super().__init__(message)
-        self.code, self.status = code, status
-        self.verification_url = verification_url
-        self.resume_available = resume_available
-        self.verification_sms = verification_sms
-
-
-@dataclass(frozen=True)
-class CampusPreparation:
-    phone: str
-    member_id: str
-    sku_id: str
-    period: str
-    agreement: str
-    binding: str
-
-
-@dataclass(frozen=True)
-class DiscountPreparation:
-    phone: str
-    member_id: str
-    benefit_key: str
-    activity_id: str
-    sku_id: str
-    period: str
-    price_cents: int
-    agreement: str
-    page_url: str
-
-
-def _official_link(value, fallback):
-    if not isinstance(value, str) or not value:
-        return fallback
-    try:
-        parts = urlsplit(urljoin(ORIGIN, value))
-    except ValueError:
-        return fallback
-    if (parts.scheme != 'https' or not (parts.hostname or '').endswith('.10086.cn')
-            or parts.netloc != parts.hostname or parts.path == '/activity/transit/transferDownload.html'):
-        return fallback
-    params = [(key, value) for key, value in parse_qsl(parts.query) if key in PUBLIC_PARAMETERS]
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), ''))
-
-
-def _public_id(value):
-    candidate = str(value or '')
-    return candidate if re.fullmatch(r'[A-Za-z0-9_-]{1,80}', candidate) else ''
-
-
-def _market_verification_url(value):
-    if not isinstance(value, str) or re.search(r'[\x00-\x20\x7f\\]', value):
-        return None
-    try:
-        parts = urlsplit(value)
-    except ValueError:
-        return None
-    routes = {'/voiceCaptcha', '/smsCaptcha', '/imgCaptcha', '/wordCaptcha', '/idiomCaptcha',
-              '/identityCaptcha', '/faceVerify', '/riskVerify', '/puzzleVerify'}
-    if ((parts.scheme, parts.netloc, parts.path) == ('https', 'dev.coc.10086.cn', '/coc3/gr/static-2c/risk-verify/')
-            and parts.fragment.partition('?')[0] in routes):
-        return value
-    return None
-
-
-def _count(value):
-    text = str(value)
-    return int(text) if re.fullmatch(r'[0-9]{1,8}', text) else None
-
-
-def _product_agreement(detail):
-    content = detail.get('serviceAgreementContent') or detail.get('priceExplain') or ''
-    return ' '.join(unescape(re.sub(r'<[^>]+>', ' ', str(content))).split())
-
-
-def _starbucks_signed_headers(token, *, nonce=None):
-    timestamp = str(time.time_ns() // 1_000_000)
-    nonce = secrets.token_hex(8) if nonce is None else nonce
-    signature = md5(f'{timestamp}{STARBUCKS_SIGNATURE_SALT}{nonce}'.encode('ascii')).hexdigest()
-    return {
-        'Accept': 'application/json, text/plain, */*',
-        'Content-Type': 'application/json;charset=UTF-8',
-        'innerToken': token,
-        'token': token,
-        'timestamp': timestamp,
-        'randomstr': nonce,
-        'signature': signature,
-    }
-
-
-def _rights_ciphertext(payload):
-    body = json.dumps(payload, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
-    padder = padding.PKCS7(128).padder()
-    encryptor = Cipher(algorithms.AES(STARBUCKS_ORDER_KEY), modes.ECB()).encryptor()
-    return b64encode(encryptor.update(padder.update(body) + padder.finalize()) + encryptor.finalize()).decode('ascii')
-
-
-def _market_encrypt(value, key):
-    body = value.encode('utf-8')
-    cipher = Cipher(algorithms.AES(key), modes.CBC(key)).encryptor()
-    return b64encode(cipher.update(body + b'\0' * (-len(body) % 16)) + cipher.finalize()).decode('ascii')
-
-
-def _list_members(data, *, include_source=False):
-    rows = data.get('vipInfoList')
-    if not isinstance(rows, list):
-        raise MemberBenefitsError('官方没有返回会员清单，请稍后刷新。', 'MEMBER_FORMAT')
-    members = []
-    for member in rows:
-        if not isinstance(member, dict):
-            continue
-        member_id = _public_id(member.get('memberId'))
-        if not member_id:
-            continue
-        member_link = ENTRY + '&' + urlencode({'memberId': member_id})
-        benefits = []
-        for item in member.get('activityInfoList') or []:
-            name = str(item.get('activityShowName') or '')
-            if '星巴克礼包' in name:
-                kind, fallback = '礼包', STARBUCKS
-            elif '福袋' in name:
-                kind, fallback = '福袋', member_link
-            elif re.search(r'[五5]折购', name):
-                kind, fallback = '五折购', member_link
-            else:
-                continue
-            activity_id = _public_id(item.get('activityId'))
-            campus = member_id == CAMPUS_MEMBER and activity_id == CAMPUS_ACTIVITY and kind == '福袋'
-            platinum = member_id == PLATINUM_MEMBER and activity_id == PLATINUM_ACTIVITY and kind == '福袋'
-            folder_id = _public_id(item.get('folderId'))
-            key = sha256(f'{activity_id}|{folder_id}|{name}'.encode()).hexdigest()[:24]
-            source = member.get('skuSimpleVoList' if folder_id else 'activityProductList') or []
-            offers = []
-            if activity_id:
-                for offer in member.get('activityProductList') or []:
-                    if _public_id(offer.get('aid')) != activity_id:
-                        continue
-                    title = str(offer.get('showName') or offer.get('name') or '')
-                    price = _count(offer.get('price'))
-                    if title:
-                        offers.append({'name': title[:120], 'price_cents': price})
-            benefit = {
-                'key': key, 'can_inspect': kind == '礼包' or bool(activity_id or folder_id or offers),
-                'name': name[:120], 'kind': kind, 'remaining': _count(item.get('monthRemainTime')),
-                'claimed': str(item.get('status')) == '2', 'offers': offers[:12],
-                'url': CAMPUS_ENTRY + '&memberId=' + CAMPUS_MEMBER if campus else _official_link(item.get('activityUrl'), fallback),
-            }
-            if campus or platinum:
-                benefit['claim_flow'] = 'campus'
-            if kind == '福袋' and (member_id == GUIZHOU_PLATINUM_MEMBER
-                                  or (member_id, activity_id) == GUIZHOU_SUPERMARKET_GIFT_BAG):
-                benefit['can_inspect'] = False
-                benefit['claim_hint'] = GUIZHOU_GIFT_BAG_HINT
-            if include_source:
-                benefit['_source'] = {
-                    'activity_id': activity_id, 'folder_id': folder_id,
-                    'mark_type': str(item.get('markType', '')),
-                    'ordered_ids': tuple(dict.fromkeys(sku for value in item.get('orderSkuList') or []
-                                                       if (sku := _public_id(value)).isdigit())),
-                    'status': str(item.get('status')),
-                    'offers': [offer for offer in source
-                               if activity_id and _public_id(offer.get('aid')) == activity_id],
-                }
-            benefits.append(benefit)
-        members.append({
-            'id': member_id, 'name': str(member.get('vipName') or member.get('showName') or '会员')[:120],
-            'benefits': benefits, 'url': member_link,
-        })
-    return members
+__all__ = (
+    'ACTIVITY_OFFERS',
+    'AUTH',
+    'CAMPUS_ACTIVITY',
+    'CAMPUS_CHANNEL',
+    'CAMPUS_CLAIMS',
+    'CAMPUS_MEMBER',
+    'CAMPUS_ORDER',
+    'CAMPUS_SMS',
+    'CATALOG',
+    'DISCOUNT_CLAIMS',
+    'DISCOUNT_SMS_COOLDOWN',
+    'DISCOUNT_STRATEGY_GROUP',
+    'ELIGIBILITY',
+    'GROUP_OFFERS',
+    'MEMBER_AVAILABILITY',
+    'MemberBenefits',
+    'MemberBenefitsError',
+    'PLATINUM_ACTIVITY',
+    'PLATINUM_ENTRY',
+    'PLATINUM_MEMBER',
+    'PLATINUM_STRATEGY_GROUP',
+    'PRODUCTS',
+    'PRODUCT_DETAIL',
+    'SESSION_SCOPE',
+    'STARBUCKS',
+    'STARBUCKS_CLAIMS',
+    'STARBUCKS_CLAIM_SCOPE',
+    'STARBUCKS_COUPONS',
+    'STARBUCKS_COUPON_BUSINESS_TYPE',
+    'STARBUCKS_COUPON_RULE',
+    'STARBUCKS_DATA_ACTIVITY',
+    'STARBUCKS_DATA_SKU',
+    'STARBUCKS_ORDER_KEY',
+    'SUIXIN_CLAIMS',
+    'SUIXIN_ENTRY',
+    'SUIXIN_ORDER',
+    'SUIXIN_PORTAL',
+    'SUIXIN_PUBLIC',
+    'SUIXIN_SCOPE',
+    'SUIXIN_VERIFICATION_SMS',
+    '_list_members',
+    'register_member_benefits',
+)
 
 
 class MemberBenefits(StarbucksMixin, SuixinMixin, CampusMixin, DiscountMixin):
@@ -270,52 +125,50 @@ class MemberBenefits(StarbucksMixin, SuixinMixin, CampusMixin, DiscountMixin):
         self.claim_lock = RLock()
         self.claims = {}
         self.claim_storage = cache.storage
-        self.claim_results = self.claim_storage.load_activity_data(STARBUCKS_CLAIMS) if self.claim_storage else None
-        self.claim_results = self.claim_results or {}
+        self.load_error = ''
+        self.claim_results = self._load_scope(STARBUCKS_CLAIMS)
         self.suixin_operations = {}
-        self.suixin_results = (self.claim_storage.load_activity_data(SUIXIN_CLAIMS) or {}) if self.claim_storage else {}
+        self.suixin_results = self._load_scope(SUIXIN_CLAIMS)
         self.campus_operations = {}
         self.campus_prepared = {}
-        self.campus_results = (self.claim_storage.load_activity_data(CAMPUS_CLAIMS) or {}) if self.claim_storage else {}
+        self.campus_results = self._load_scope(CAMPUS_CLAIMS)
         self.discount_operations = {}
         self.discount_prepared = {}
-        self.discount_results = (self.claim_storage.load_activity_data(DISCOUNT_CLAIMS) or {}) if self.claim_storage else {}
-        self.availability = (self.claim_storage.load_activity_data(MEMBER_AVAILABILITY) or {}) if self.claim_storage else {}
+        self.discount_results = self._load_scope(DISCOUNT_CLAIMS)
+        self.availability = self._load_scope(MEMBER_AVAILABILITY)
 
-    def busy_login(self, login_id):
-        with self.claim_lock:
-            active_states = {'sending', 'sent', 'submitting', 'verification'}
-            if self.claims.get(login_id, {}).get('state') in active_states:
-                return True
-            if any(op.get('state') in active_states for key, op in self.campus_operations.items()
-                   if key == login_id or (isinstance(key, tuple) and key[0] == login_id)):
-                return True
-            if self.discount_operations.get(login_id, {}).get('state') in active_states:
-                return True
-            if any(op.get('state') in active_states for op in self.suixin_operations.values()
-                   if isinstance(op, dict) and op.get('login_id') == login_id):
-                return True
-            return False
+    def _load_scope(self, scope):
+        if self.claim_storage is None:
+            return {}
+        try:
+            saved = self.claim_storage.load_activity_data(scope)
+            if saved is not None and not isinstance(saved, dict):
+                raise ValueError('会员权益本机记录格式无效，已保留原数据库。')
+            return saved or {}
+        except (LoginStorageError, ValueError) as error:
+            if not self.load_error:
+                self.load_error = str(error)
+            return {}
 
-    def forget(self, login_id):
-        if self.busy_login(login_id):
-            raise MemberBenefitsError('该账号正在会员权益验证或领取中，请完成后退出。', 'MEMBER_CLAIM_BUSY', 409)
-        with self.claim_lock:
-            self.claims.pop(login_id, None)
-            self.campus_prepared.pop(login_id, None)
-            for key in [k for k in self.campus_operations if k == login_id or (isinstance(k, tuple) and k[0] == login_id)]:
-                self.campus_operations.pop(key, None)
-            self.discount_operations.pop(login_id, None)
-            self.discount_prepared.pop(login_id, None)
-            for key in [k for k, op in self.suixin_operations.items() if isinstance(op, dict) and op.get('login_id') == login_id]:
-                self.suixin_operations.pop(key, None)
-            if login_id in self.availability:
-                updated = {k: v for k, v in self.availability.items() if k != login_id}
-                if self.claim_storage:
-                    self.claim_storage.save_activity_data(MEMBER_AVAILABILITY, updated)
-                self.availability = updated
-        for scope in (SESSION_SCOPE, SUIXIN_SCOPE, STARBUCKS_CLAIM_SCOPE):
-            self.cache.forget(login_id, scope=scope)
+    def _remember_starbucks_result(self, login_id, period, state):
+        if self.load_error:
+            raise LoginStorageError(self.load_error)
+        return super()._remember_starbucks_result(login_id, period, state)
+
+    def _save_suixin_result(self, login_id, product_key, period, offer_id, remaining=None):
+        if self.load_error:
+            raise LoginStorageError(self.load_error)
+        return super()._save_suixin_result(login_id, product_key, period, offer_id, remaining=remaining)
+
+    def _save_campus_result(self, operation, state):
+        if self.load_error:
+            raise LoginStorageError(self.load_error)
+        return super()._save_campus_result(operation, state)
+
+    def _save_discount_result(self, operation, state):
+        if self.load_error:
+            raise LoginStorageError(self.load_error)
+        return super()._save_discount_result(operation, state)
 
     def busy_login(self, login_id):
         active_states = {'sending', 'sent', 'submitting', 'verification', 'sending_verification_sms', 'verification_sms'}
@@ -331,7 +184,25 @@ class MemberBenefits(StarbucksMixin, SuixinMixin, CampusMixin, DiscountMixin):
                 return True
             return False
 
-    def forget(self, login_id):
+    def forget(self, login_id, *, phone=''):
+        resolved_phone = phone.strip() if isinstance(phone, str) else ''
+        if not resolved_phone and callable(self.credentials):
+            try:
+                snapshot = self.credentials(login_id)
+            except Exception:
+                snapshot = None
+            if isinstance(snapshot, dict) and isinstance(snapshot.get('phone'), str):
+                resolved_phone = snapshot['phone'].strip()
+        tokens = []
+        if resolved_phone and self.cache is not None:
+            try:
+                saved_session = self.cache.peek(SESSION_SCOPE, {'id': login_id, 'phone': resolved_phone})
+            except Exception:
+                saved_session = None
+            if isinstance(saved_session, dict):
+                token = (saved_session.get('headers') or {}).get('phone')
+                if isinstance(token, str) and token.strip():
+                    tokens.append(token.strip())
         with self.claim_lock:
             if self.busy_login(login_id):
                 raise MemberBenefitsError('该账号正在领取会员权益或短信验证中，请完成后退出。', 'MEMBER_CLAIM_BUSY', 409)
@@ -342,6 +213,8 @@ class MemberBenefits(StarbucksMixin, SuixinMixin, CampusMixin, DiscountMixin):
             self.discount_prepared.pop(login_id, None)
             self.discount_operations.pop(login_id, None)
             self.suixin_operations.pop(login_id, None)
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
             if login_id in self.availability:
                 updated_avail = {k: v for k, v in self.availability.items() if k != login_id}
                 if self.claim_storage:
@@ -356,6 +229,8 @@ class MemberBenefits(StarbucksMixin, SuixinMixin, CampusMixin, DiscountMixin):
                     if self.claim_storage:
                         self.claim_storage.save_activity_data(scope, filtered)
                     setattr(self, attr, filtered)
+        if hasattr(self.campus_protocol, 'forget'):
+            self.campus_protocol.forget(login_id, resolved_phone, tokens=tuple(tokens))
         for scope in (SESSION_SCOPE, SUIXIN_SCOPE, STARBUCKS_CLAIM_SCOPE):
             self.cache.forget(login_id, scope=scope)
 
@@ -677,6 +552,8 @@ class MemberBenefits(StarbucksMixin, SuixinMixin, CampusMixin, DiscountMixin):
         return {'members': members, 'products': products, 'product_note': product_note}
 
     def _save_availability(self, records):
+        if self.load_error:
+            raise LoginStorageError(self.load_error)
         if records == self.availability:
             return
         if self.claim_storage:

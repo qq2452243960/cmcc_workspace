@@ -4,6 +4,7 @@ import com.caoccao.javet.annotations.V8Function;
 import com.caoccao.javet.enums.JSRuntimeType;
 import com.caoccao.javet.interop.V8Host;
 import com.caoccao.javet.interop.V8Runtime;
+import com.caoccao.javet.interop.options.V8RuntimeOptions;
 import com.caoccao.javet.values.V8Value;
 import com.caoccao.javet.values.reference.V8ValueGlobalObject;
 import com.caoccao.javet.values.reference.V8ValuePromise;
@@ -45,9 +46,28 @@ public final class MemberBenefitsV8 {
         }
     }
 
+    private static final int V8_MAX_HEAP_SIZE_MB = 128;
+    private static final long NEAR_HEAP_LIMIT_HEADROOM_BYTES = 16L * 1024L * 1024L;
+    private static boolean v8FlagsConfigured = false;
+
+    private static synchronized void ensureV8FlagsConfigured() {
+        if (v8FlagsConfigured) {
+            return;
+        }
+        if (!V8RuntimeOptions.V8_FLAGS.isSealed()) {
+            V8RuntimeOptions.V8_FLAGS.setMaxHeapSize(V8_MAX_HEAP_SIZE_MB);
+        }
+        v8FlagsConfigured = true;
+    }
+
     private static V8Runtime createRuntime(String configJson, PythonBridge bridge) throws Exception {
+        ensureV8FlagsConfigured();
         V8Runtime runtime = V8Host.getV8Instance().createV8Runtime();
         try {
+            runtime.setNearHeapLimitCallback((currentHeapLimit, initialHeapLimit) -> {
+                runtime.terminateExecution();
+                return currentHeapLimit + NEAR_HEAP_LIMIT_HEADROOM_BYTES;
+            });
             try (V8ValueGlobalObject global = runtime.getGlobalObject()) {
                 global.bind(bridge);
                 global.set("__member_config_json", configJson);

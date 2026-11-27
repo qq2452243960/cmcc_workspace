@@ -7,10 +7,13 @@ import unittest
 
 from workspace.http_transport import requests
 from workspace.accounts.credentials import CredentialCache
+from workspace.accounts.storage import LoginStorageError
+from recharge.cmcc import SHANGHAI
 from activities.checkin_common.client import (
     WebCheckinClient, WebCheckinError, WebLoginManager, SCOPE, ENTRY, BASE,
     _encrypt, _decrypt, _json,
 )
+from activities.checkin_common.scheduler import WebCheckinScheduler
 
 
 PHONE = '13800000001'
@@ -249,6 +252,59 @@ class ClientTests(unittest.TestCase):
         self.manager.forget('account-a')
         self.assertIsNone(self.cache.load(SCOPE,self.snapshot))
         self.assertFalse(self.manager.flows)
+
+
+class WebCheckinSchedulerReleaseTests(unittest.TestCase):
+    def test_perform_commit_and_submit_failures_always_release_running(self):
+        now = datetime(2026, 11, 1, 9, 0, tzinfo=SHANGHAI)
+        pool = [{'id': 'a', 'name': 'A', 'phone_masked': '138****0001', 'status': 'active'}]
+        tasks = []
+        fail_save = [False]
+
+        class Storage:
+            def __init__(self):
+                self.values = {}
+            def load_activity_data(self, key):
+                return deepcopy(self.values.get(key))
+            def save_activity_data(self, key, data):
+                if fail_save[0]:
+                    raise LoginStorageError('disk full')
+                self.values[key] = deepcopy(data)
+
+        class Queue:
+            def __init__(self):
+                self.fail = False
+            def submit(self, fn, *args):
+                if self.fail:
+                    raise RuntimeError('executor shut down')
+                tasks.append((fn, args))
+            def shutdown(self, wait=False):
+                pass
+
+        class Client:
+            def __init__(self, credentials):
+                self.credentials = credentials
+            def status(self):
+                return {'today_signed': False, 'sign_date': '2026-11-01', 'cycle_complete': False,
+                        'marked_times': 0, 'total_times': 3, 'prizes': [], 'channel': 'dlwmh', 'message': 'ok'}
+
+        queue = Queue()
+        scheduler = WebCheckinScheduler(lambda key: {'id': key, 'phone': PHONE, 'cookie': 'c'},
+            lambda: deepcopy(pool), storage=Storage(), client_factory=Client, now=lambda: now, executor=queue)
+        scheduler.run('a', 'refresh')
+        self.assertTrue(scheduler.busy_login('a'))
+        fail_save[0] = True
+        with self.assertRaises(LoginStorageError):
+            fn, args = tasks.pop(0)
+            fn(*args)
+        self.assertFalse(scheduler.busy_login('a'))
+        self.assertNotIn('a', scheduler.pending_login)
+
+        fail_save[0] = False
+        queue.fail = True
+        with self.assertRaises(RuntimeError):
+            scheduler.run('a', 'refresh')
+        self.assertFalse(scheduler.busy_login('a'))
 
 
 if __name__ == '__main__':

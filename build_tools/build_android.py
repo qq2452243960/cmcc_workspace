@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from runtime_paths import USER_DATA_ROOT, VERSION
 from build_tools.activity_resources import stage_activities
+from workspace.file_security import atomic_write_bytes, tighten_private_path
 
 
 def _ensure_frontend_bundle():
@@ -71,19 +72,12 @@ def main():
     if signing_dir.is_relative_to(ROOT):
         raise RuntimeError('Android 签名密钥目录必须位于项目源码目录之外。')
     signing_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if os.name != 'nt':
-        os.chmod(signing_dir, 0o700)
+    tighten_private_path(signing_dir, is_dir=True, ignore_missing=False)
     store = signing_dir / 'android-release.keystore'
     password_file = signing_dir / 'android-release-password.txt'
     if not password_file.exists():
-        fd = os.open(password_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            os.write(fd, secrets.token_urlsafe(32).encode('utf-8'))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    if os.name != 'nt':
-        os.chmod(password_file, 0o600)
+        atomic_write_bytes(password_file, secrets.token_urlsafe(32).encode('utf-8'), private=True)
+    tighten_private_path(password_file, is_dir=False, ignore_missing=False)
     password = password_file.read_text('utf-8').strip()
     env = dict(os.environ, JAVA_HOME=str(java), ANDROID_HOME=str(sdk), LINGXI_KEYSTORE=str(store),
                LINGXI_KEYSTORE_PASSWORD=password, LINGXI_BUILD_PYTHON=sys.executable,
@@ -93,8 +87,7 @@ def main():
                         '-storepass:env', 'LINGXI_KEYSTORE_PASSWORD', '-keypass:env', 'LINGXI_KEYSTORE_PASSWORD',
                         '-alias', 'lingxi', '-keyalg', 'RSA', '-keysize', '3072', '-validity', '10000',
                         '-dname', 'CN=LingxiWorkspace, O=pppyl'], env=env, check=True)
-        if os.name != 'nt':
-            os.chmod(store, 0o600)
+    tighten_private_path(store, is_dir=False, ignore_missing=False)
     with (ROOT / 'analysis/android-build.log').open('w', encoding='utf-8') as log:
         result = subprocess.run([str(gradle), '--no-daemon', '--console=plain', 'assembleRelease'],
                                 cwd=ROOT / 'android', env=env, stdout=log, stderr=subprocess.STDOUT)

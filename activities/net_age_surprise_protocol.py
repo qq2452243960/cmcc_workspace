@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from workspace.accounts.storage import LoginStorageError
 from .coc_wheel import _json, verification
 
 
@@ -67,11 +68,24 @@ class _DeviceState:
     history: list = field(default_factory=list)
     pending: Future | None = None
     lock: threading.RLock = field(default_factory=threading.RLock)
+    load_error: str = ''
+    account_key: str = ''
+    identity: str = ''
 
 
 _states = {}
 _storage_states = weakref.WeakKeyDictionary()
 _states_lock = threading.RLock()
+MAX_HISTORY = 20
+
+
+def _bucket_for(storage):
+    if storage is None:
+        return _states
+    try:
+        return _storage_states.setdefault(storage, {})
+    except TypeError:
+        return _states
 
 
 class SurpriseWheel:
@@ -84,6 +98,13 @@ class SurpriseWheel:
     explicit ``invalidate`` after an official rejection. Business submission
     and any decision to recover its authentication remain with the caller.
     """
+    SCOPE_PREFIX = 'net-age-surprise-wheel-'
+
+    @classmethod
+    def scope_for(cls, identity: str, user_agent: str, page_url: str) -> str:
+        binding = hashlib.sha256(_json([identity, user_agent, page_url])).hexdigest()
+        return cls.SCOPE_PREFIX + binding
+
     def __init__(self, token, user_agent, page_url, *, clock=None, storage=None, cookies=(), account_key=None):
         parsed = urlsplit(page_url)
         if (not isinstance(token, str) or not token.strip() or not isinstance(user_agent, str)
@@ -103,26 +124,54 @@ class SurpriseWheel:
                          else 'iPad' if 'ipad' in agent else 'MacIntel' if 'macintosh' in agent
                          else 'Win32' if 'windows' in agent else 'Linux x86_64')
         self.mobile = any(marker in agent for marker in ('android', 'iphone', 'ipad'))
-        identity = account_key if isinstance(account_key, str) and account_key.strip() else token
-        binding = hashlib.sha256(_json([identity, user_agent, page_url])).hexdigest()
-        self.scope = 'net-age-surprise-wheel-' + binding
+        self._account_key = account_key.strip() if isinstance(account_key, str) and account_key.strip() else ''
+        identity = self._account_key or token
+        self._identity = identity
+        self.scope = self.scope_for(identity, user_agent, page_url)
         with _states_lock:
-            if storage is None:
-                bucket = _states
-            else:
-                try:
-                    bucket = _storage_states.setdefault(storage, {})
-                except TypeError:
-                    bucket = _states
+            bucket = _bucket_for(storage)
             state = bucket.get(self.scope)
-            if state is None:
-                saved = (storage.load_activity_data(self.scope) or {}) if storage else {}
-                state = _DeviceState(saved.get('device_token', ''), list(saved.get('history', [])))
-                bucket[self.scope] = state
+            if state is not None:
+                if self._account_key and not state.account_key:
+                    state.account_key = self._account_key
+                if not state.identity:
+                    state.identity = identity
+                self._state = state
+                self.load_error = state.load_error
+                return
+        load_error = ''
+        saved = {}
+        if storage is not None:
+            try:
+                loaded = storage.load_activity_data(self.scope)
+                if loaded is not None and not isinstance(loaded, dict):
+                    raise ValueError('网龄惊喜盲盒设备状态格式无效，已保留原数据库。')
+                saved = loaded or {}
+            except (LoginStorageError, ValueError) as error:
+                load_error = str(error)
+        device_token = saved.get('device_token', '')
+        if not isinstance(device_token, str):
+            device_token = ''
+        raw_history = saved.get('history', [])
+        history = list(raw_history)[-MAX_HISTORY:] if isinstance(raw_history, list) else []
+        saved_account = saved.get('account_key', '')
+        bound_account = self._account_key or (saved_account if isinstance(saved_account, str) else '')
+        loaded_state = _DeviceState(device_token, history, load_error=load_error,
+                                    account_key=bound_account, identity=identity)
+        with _states_lock:
+            bucket = _bucket_for(storage)
+            state = bucket.setdefault(self.scope, loaded_state)
+            if state is loaded_state:
                 if len(bucket) > 256:
                     for old_key in list(bucket.keys())[:-256]:
                         bucket.pop(old_key, None)
+            else:
+                if self._account_key and not state.account_key:
+                    state.account_key = self._account_key
+                if not state.identity:
+                    state.identity = identity
             self._state = state
+            self.load_error = state.load_error
 
     def _environment(self, stamp):
         environment = deepcopy(_profile)
@@ -174,10 +223,14 @@ class SurpriseWheel:
             if not isinstance(token, str) or not token.strip():
                 raise SurpriseProtocolError('官方未返回有效设备凭据，本次没有提交抽奖。', 'GDT_TOKEN_MISSING')
             with self._state.lock:
+                next_history = [*self._state.history, token][-MAX_HISTORY:]
+                if self.storage and not self._state.load_error:
+                    payload = {'device_token': token, 'history': list(next_history)}
+                    if self._account_key:
+                        payload['account_key'] = self._account_key
+                    self.storage.save_activity_data(self.scope, payload)
                 self._state.token = token
-                self._state.history.append(token)
-                if self.storage:
-                    self.storage.save_activity_data(self.scope, {'device_token': token, 'history': list(self._state.history)})
+                self._state.history = next_history
                 self._state.pending = None
                 pending.set_result(token)
             return token
@@ -205,5 +258,63 @@ class SurpriseWheel:
         with self._state.lock:
             self._state.token = ''
             self._state.history.clear()
-            if self.storage:
-                self.storage.save_activity_data(self.scope, {'device_token': '', 'history': []})
+            if self.storage and not self._state.load_error:
+                payload = {'device_token': '', 'history': []}
+                if self._account_key:
+                    payload['account_key'] = self._account_key
+                self.storage.save_activity_data(self.scope, payload)
+
+    @classmethod
+    def forget(cls, storage, account_key='', *, login_id='', user_agent='', page_url='', extra_identities=()):
+        identities = []
+        for candidate in (account_key, login_id, *extra_identities):
+            if isinstance(candidate, str) and candidate.strip():
+                value = candidate.strip()
+                if value not in identities:
+                    identities.append(value)
+        if not identities:
+            return
+        identity_set = set(identities)
+        target_scopes = set()
+        if isinstance(user_agent, str) and user_agent.strip() and isinstance(page_url, str) and page_url.strip():
+            for identity in identities:
+                target_scopes.add(cls.scope_for(identity, user_agent, page_url))
+
+        def _clear_buckets(scopes):
+            with _states_lock:
+                buckets = [_states]
+                if storage is not None:
+                    try:
+                        storage_bucket = _storage_states.get(storage)
+                    except TypeError:
+                        storage_bucket = None
+                    if storage_bucket is not None and storage_bucket is not _states:
+                        buckets.append(storage_bucket)
+                for bucket in buckets:
+                    for scope, state in list(bucket.items()):
+                        if scope in scopes or state.account_key in identity_set or state.identity in identity_set:
+                            scopes.add(scope)
+                            bucket.pop(scope, None)
+                            with state.lock:
+                                state.token = ''
+                                state.history.clear()
+
+        _clear_buckets(target_scopes)
+        if storage is not None:
+            if hasattr(storage, 'activity_data_keys'):
+                for scope in storage.activity_data_keys(cls.SCOPE_PREFIX):
+                    if scope in target_scopes:
+                        continue
+                    try:
+                        saved = storage.load_activity_data(scope)
+                    except (LoginStorageError, ValueError):
+                        continue
+                    if isinstance(saved, dict) and saved.get('account_key') in identity_set:
+                        target_scopes.add(scope)
+            if target_scopes:
+                _clear_buckets(target_scopes)
+            for scope in target_scopes:
+                if hasattr(storage, 'delete_activity_data'):
+                    storage.delete_activity_data(scope)
+                else:
+                    storage.save_activity_data(scope, {})

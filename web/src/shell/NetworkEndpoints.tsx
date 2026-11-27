@@ -2,14 +2,15 @@ import {
   CheckOutlined,
   CopyOutlined,
   DownOutlined,
+  ReloadOutlined,
   RightOutlined,
   SettingOutlined,
 } from '@ant-design/icons';
 import { Button, Flex, Tooltip, Typography } from 'antd';
 import { useCallback, useEffect, useState } from 'react';
 import { fetchNetworkStatus } from '../api/shell';
-import type { NetworkSidebarSnapshot } from '../api/types';
-import { copyToClipboard } from '../core/http';
+import type { NetworkSidebarSnapshot, NetworkStatus } from '../api/types';
+import { apiRequest, copyToClipboard } from '../core/http';
 import { getInitialNetwork } from '../core/meta';
 import { useVisibilityPoll } from './hooks/useVisibilityPoll';
 
@@ -50,9 +51,11 @@ export function NetworkEndpoints() {
   const [copiedUrl, setCopiedUrl] = useState('');
   const [showExtra, setShowExtra] = useState(false);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (force = false) => {
     try {
-      const data = await fetchNetworkStatus();
+      const data = force
+        ? await apiRequest<NetworkStatus>('/api/network/status?refresh=1')
+        : await fetchNetworkStatus();
       const next: NetworkSidebarSnapshot = {
         active: data.active ?? data.settings,
         listening: data.listening,
@@ -77,7 +80,7 @@ export function NetworkEndpoints() {
 
   useVisibilityPoll(() => {
     void refresh();
-  }, 5000);
+  }, 15000);
 
   const handleCopy = async (url: string) => {
     const ok = await copyToClipboard(url);
@@ -219,19 +222,37 @@ export function NetworkEndpoints() {
           <span />
         )}
 
-        <Link
-          href="/platforms#network-settings-form"
-          style={{
-            fontSize: 11,
-            lineHeight: '18px',
-            color: '#91a3bb',
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 4,
-          }}
-        >
-          <SettingOutlined /> 监听设置
-        </Link>
+        <Flex align="center" gap={6}>
+          <Tooltip title="刷新访问地址">
+            <Button
+              size="small"
+              type="text"
+              aria-label="刷新访问地址"
+              icon={<ReloadOutlined style={{ fontSize: 11 }} />}
+              onClick={() => void refresh(true)}
+              style={{
+                color: '#91a3bb',
+                flexShrink: 0,
+                minWidth: 20,
+                minHeight: 20,
+                padding: 0,
+              }}
+            />
+          </Tooltip>
+          <Link
+            href="/platforms#network-settings-form"
+            style={{
+              fontSize: 11,
+              lineHeight: '18px',
+              color: '#91a3bb',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+            }}
+          >
+            <SettingOutlined /> 监听设置
+          </Link>
+        </Flex>
       </Flex>
     </Flex>
   );

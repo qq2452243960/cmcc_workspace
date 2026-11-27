@@ -1,17 +1,45 @@
 """NetAgeClient protocol and catalog/order reader."""
-from recharge.cmcc import mask_phone
-from datetime import datetime
 from http.client import HTTPException
 import json
 import re
 import ssl
-import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from urllib.request import Request
 
-from activities.coc_client import CocClient, CocError
-from recharge.cmcc import SHANGHAI
+from activities.coc_client import COC_SCOPE, CocClient, CocError
+from activities.net_age_member_state import MemberPageState, PREFIX as MEMBER_GIO_PREFIX
+from activities.net_age_protocol import (
+    BIRTHDAY_PROFILE,
+    MEMBER_H5_HEADERS,
+    MEMBER_PROFILE,
+    MOBILE_APP_HEADERS,
+    MOBILE_H5_HEADERS,
+    PythonWheel,
+)
+from activities.net_age_transport import NetAgeSession
+from recharge.cmcc import mask_phone
+from ._common import (
+    AI_HIGH_SKUS,
+    AI_IDS,
+    AI_OFFERS,
+    APP_ENTRY,
+    BADGE_GROUPS,
+    BADGE_ORDER_IDS,
+    BIRTH_COUPONS,
+    BIRTH_IDS,
+    ENTRY,
+    FLOW_CODES,
+    FLOW_IDS,
+    MEMBER_HISTORY_ALIASES,
+    MEMBER_HISTORY_IDS,
+    MEMBER_ID,
+    MEMBER_OFFERS,
+    ORDER_IDS,
+    SURPRISE_ID,
+    _order_rows,
+    _received,
+)
 
 
 def _s():
@@ -30,14 +58,14 @@ class NetAgeClient(CocClient):
         self.save_device_cookies=save_device_cookies
         self.member_page_state=None
         self.member_page_checked=False
-        super().__init__(provider, entry=_s().APP_ENTRY if app_auth else _s().ENTRY,
+        super().__init__(provider, entry=APP_ENTRY if app_auth else ENTRY,
                          credential_cache=cache, app_session_recover=recover,
-                         session_factory=(lambda:_s().NetAgeSession(member=True)) if self.h5 else
-                             _s().NetAgeSession if app_auth else lambda:_s().requests.Session(impersonate='chrome131_android'),
-                         credential_scope=_s().COC_SCOPE,
+                         session_factory=(lambda:NetAgeSession(member=True)) if self.h5 else
+                             NetAgeSession if app_auth else lambda:_s().requests.Session(impersonate='chrome131_android'),
+                         credential_scope=COC_SCOPE,
                          credential_aliases=('net-age', 'net-age-ydrz'),
                          app_token_source='056002' if app_auth else None,
-                         request_headers=_s().MEMBER_H5_HEADERS if self.h5 else _s().MOBILE_H5_HEADERS if app_auth else _s().MOBILE_APP_HEADERS)
+                         request_headers=MEMBER_H5_HEADERS if self.h5 else MOBILE_H5_HEADERS if app_auth else MOBILE_APP_HEADERS)
 
     def connect(self):
         super().connect()
@@ -47,7 +75,7 @@ class NetAgeClient(CocClient):
             self.client.net_age_user_id=str(self.user.get('userId',''))
             self._apply_wheel_result({'cookies':self.device_cookies})
             try:
-                response=self.client.get(_s().APP_ENTRY,headers={
+                response=self.client.get(APP_ENTRY,headers={
                     'Accept':'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                     'Sec-Fetch-Dest':'document','Sec-Fetch-Mode':'navigate','Sec-Fetch-User':'?1',
                     'Upgrade-Insecure-Requests':'1'},timeout=(5,12),allow_redirects=False)
@@ -74,10 +102,10 @@ class NetAgeClient(CocClient):
             return super()._ensure_page_cookies()
         if self.member_page_state is not None:
             return
-        self.member_page_state=_s().MemberPageState(self.device_cookies,
+        self.member_page_state=MemberPageState(self.device_cookies,
             self.user.get('maskedMobile') or mask_phone(self.snapshot['phone']))
         retained=[cookie for cookie in self.client.cookies.jar
-                  if cookie.name!='gdp_user_id' and not cookie.name.startswith(_s().MEMBER_GIO_PREFIX)]
+                  if cookie.name!='gdp_user_id' and not cookie.name.startswith(MEMBER_GIO_PREFIX)]
         self.client.cookies.clear()
         self.device_cookies=self.member_page_state.cookies()
         self._apply_wheel_result({'cookies':self.device_cookies})
@@ -93,8 +121,8 @@ class NetAgeClient(CocClient):
                 self.wheel_runtime.close()
                 self.wheel_runtime=None
             if self.wheel_runtime is None:
-                self.wheel_runtime = (_s().PythonWheel(_s().BIRTHDAY_PROFILE if self.birthday else _s().MEMBER_PROFILE,
-                    clock=self.client.business_time_ms) if self.h5 else _s().PythonWheel())
+                self.wheel_runtime = (PythonWheel(BIRTHDAY_PROFILE if self.birthday else MEMBER_PROFILE,
+                    clock=self.client.business_time_ms) if self.h5 else PythonWheel())
             environment = self.environment('mobile')
             if self.h5:
                 if not self.member_page_checked:
@@ -124,12 +152,12 @@ class NetAgeClient(CocClient):
         self._apply_wheel_result(result)
 
     def orders(self, ids, *, recover=True):
-        return _s()._order_rows(self.post('activities/prize/activityOrderListNew', {'activityIds': ids}, recover=recover), ids)
+        return _order_rows(self.post('activities/prize/activityOrderListNew', {'activityIds': ids}, recover=recover), ids)
 
     def python_business_post(self, url, *, headers, timeout, allow_redirects, **wire):
         """Diagnostic transport: gDT stays on the established account session.
 
-        Python's _s().HTTPSConnection does not follow redirects. Certificate and
+        Python's HTTPSConnection does not follow redirects. Certificate and
         hostname validation stay enabled; the current account's cookie jar is
         used unchanged and receives any official Set-Cookie response.
         """
@@ -158,7 +186,7 @@ class NetAgeClient(CocClient):
             connection.close()
 
     def surprise_chances(self):
-        data = self.post('activities/prize/remainingQueryTimes', {'activityIds': [_s().SURPRISE_ID]})
+        data = self.post('activities/prize/remainingQueryTimes', {'activityIds': [SURPRISE_ID]})
         try:
             body = data['contractRoot']['body']
             count = body['data'][0]['remainNum']
@@ -175,7 +203,7 @@ class NetAgeClient(CocClient):
         level = growth.get('level') if isinstance(growth, dict) else None
         if not isinstance(profile, dict) or not isinstance(level, str):
             raise CocError('官方未返回完整的网龄资格', 'PROFILE_FORMAT')
-        orders = self.orders(_s().BADGE_ORDER_IDS if badges_only else _s().ORDER_IDS, recover=recover)
+        orders = self.orders(BADGE_ORDER_IDS if badges_only else ORDER_IDS, recover=recover)
         month = now.strftime('%Y-%m')
         year = now.strftime('%Y-')
         current = [row for row in orders if str(row.get('createTime', '')).startswith(month)]
@@ -184,44 +212,44 @@ class NetAgeClient(CocClient):
         years = re.match(r'(\d+)年', str(profile.get('userChinaMobileage', '')))
         birth_date = str(profile.get('userBegin', ''))
         prior_member_orders = (
-            row for row in orders if row['activity_id'] in _s().MEMBER_HISTORY_IDS
+            row for row in orders if row['activity_id'] in MEMBER_HISTORY_IDS
             and isinstance(row.get('createTime'), str) and len(row['createTime']) >= 10
             and row['createTime'][:7] < month
         )
         rows = self.benefits(rank, years, profile.get('isBirthMonth'), current, annual,
                              prior_member_orders=prior_member_orders if not badges_only else ())
         if badges_only:
-            rows = {group: rows[group] for group in _s().BADGE_GROUPS}
+            rows = {group: rows[group] for group in BADGE_GROUPS}
         return {'level': level, 'age': str(profile.get('userChinaMobileage', '')),
                 'birthday': f'{birth_date[4:6]}月{birth_date[6:8]}日' if re.fullmatch(r'\d{8}', birth_date) else '',
                 'rows': rows}
 
     def benefits(self, rank, years, birth_month, current, annual, *, prior_member_orders=()):
         flow_tier = 0 if rank < 3 else 1 if rank < 5 else 2
-        flow_orders = [row for row in current if row['activity_id'] in _s().FLOW_IDS]
-        flow_receipt = max((row for row in flow_orders if str(row.get('skuCode')) in _s().FLOW_CODES),
+        flow_orders = [row for row in current if row['activity_id'] in FLOW_IDS]
+        flow_receipt = max((row for row in flow_orders if str(row.get('skuCode')) in FLOW_CODES),
                            key=lambda row: row.get('createTime', ''), default=None)
-        flow_amount = _s().FLOW_CODES.index(str(flow_receipt['skuCode'])) + 1 if flow_receipt else flow_tier + 1
+        flow_amount = FLOW_CODES.index(str(flow_receipt['skuCode'])) + 1 if flow_receipt else flow_tier + 1
         flow_name = f'{flow_amount}GB 流量月包券'
         flow = self.row(flow_name, rank > 0, flow_receipt is not None, flow_orders, [
-            dict(id='monthly', name=flow_name, activity=_s().FLOW_IDS[flow_tier], prizes=(), products=_s().FLOW_CODES,
-                 sms_product=_s().FLOW_CODES[flow_tier], mode='sms', history_ids=_s().FLOW_IDS)],
+            dict(id='monthly', name=flow_name, activity=FLOW_IDS[flow_tier], prizes=(), products=FLOW_CODES,
+                 sms_product=FLOW_CODES[flow_tier], mode='sms', history_ids=FLOW_IDS)],
             has_period_orders=bool(flow_orders))
         if flow_orders and flow_receipt is None:
             flow.update(status='结果待确认', description='发现本月官方流量订单，领取内容待核对',
                         available=False, recheck=True)
         member_offers = []
-        for key, name, product, sku, right, sms in _s().MEMBER_OFFERS:
-            product_aliases, prize_aliases = _s().MEMBER_HISTORY_ALIASES.get(key, ((), ()))
+        for key, name, product, sku, right, sms in MEMBER_OFFERS:
+            product_aliases, prize_aliases = MEMBER_HISTORY_ALIASES.get(key, ((), ()))
             member_offers.append(dict(id=key, name=name, prizes=(sku, *prize_aliases), products=(product, *product_aliases),
-                                      sms_product=sms, sku=sku, right=right, activity=_s().MEMBER_ID,
-                                      history_ids=_s().MEMBER_HISTORY_IDS, mode='sms'))
+                                      sms_product=sms, sku=sku, right=right, activity=MEMBER_ID,
+                                      history_ids=MEMBER_HISTORY_IDS, mode='sms'))
         if self.user.get('provinceCode') in ('898','431','871','531','351','791','471','230'):
             member_offers[2].update(sku='2084941388956573696', right='66096', sms_product='1003',
                                     prizes=('2084941388956573696','2102216125831041024'),
                                     products=('200000034817','200000047332'))
-        member_claimed = any(_s()._received(current, offer) for offer in member_offers)
-        member_has_order = any(row['activity_id'] in _s().MEMBER_HISTORY_IDS for row in current)
+        member_claimed = any(_received(current, offer) for offer in member_offers)
+        member_has_order = any(row['activity_id'] in MEMBER_HISTORY_IDS for row in current)
         member = self.row('每月任选 1 款', rank == 5, member_claimed, current, member_offers,
                           unavailable='成长等级 V5 可领', has_period_orders=member_has_order)
         if not member_claimed:
@@ -229,21 +257,21 @@ class NetAgeClient(CocClient):
                 member.update(status='结果待确认', description='发现本月官方订单，会员名称待核对',
                               available=False, recheck=True)
             latest = max(((order, offer) for order in prior_member_orders for offer in member_offers
-                          if _s()._received((order,), offer)), key=lambda match: match[0]['createTime'], default=None)
+                          if _received((order,), offer)), key=lambda match: match[0]['createTime'], default=None)
             if latest:
                 order, offer = latest
                 member['last_received'] = {'name': order.get('skuName') or offer['name'], 'date': order['createTime'][:10]}
         ai_tier = int(rank >= 3)
-        ai_offers = [dict(id=key, name=name, activity=_s().AI_IDS[ai_tier],
-                          sku=_s().AI_HIGH_SKUS[index] if ai_tier else sku, prizes=(sku, _s().AI_HIGH_SKUS[index]),
-                          products=products, mode='direct', history_ids=_s().AI_IDS)
-                     for index, (key, name, sku, products) in enumerate(_s().AI_OFFERS)]
+        ai_offers = [dict(id=key, name=name, activity=AI_IDS[ai_tier],
+                          sku=AI_HIGH_SKUS[index] if ai_tier else sku, prizes=(sku, AI_HIGH_SKUS[index]),
+                          products=products, mode='direct', history_ids=AI_IDS)
+                     for index, (key, name, sku, products) in enumerate(AI_OFFERS)]
         ai_limit = (1 + ai_tier) if rank else 0
-        ai_used = sum(_s()._received(current, offer) for offer in ai_offers)
+        ai_used = sum(_received(current, offer) for offer in ai_offers)
         birthday_claimed = False
         birthday_ready = bool(years and int(years[1]) >= 1 and birth_month in (True, '1'))
         birthday_offers = []
-        for activity, (key, name, sms, amount, counts) in zip(_s().BIRTH_IDS, _s().BIRTH_COUPONS):
+        for activity, (key, name, sms, amount, counts) in zip(BIRTH_IDS, BIRTH_COUPONS):
             orders = (order for order in annual if order['activity_id'] == activity and str(order.get('skuCode')) in counts)
             latest = max(orders, key=lambda order: order['createTime'], default=None)
             if latest is not None:
@@ -255,7 +283,7 @@ class NetAgeClient(CocClient):
                 birthday_claimed = True
             birthday_offers.append(dict(id=key, name=name, activity=activity, mode='sms', prizes=(),
                                         sms_product=sms, products=tuple(counts)))
-        birthday_has_order = any(order['activity_id'] in _s().BIRTH_IDS for order in annual)
+        birthday_has_order = any(order['activity_id'] in BIRTH_IDS for order in annual)
         birthday = self.row('生日月任选一款', birthday_ready, birthday_claimed, annual, birthday_offers,
                             unavailable='本月不可领取', has_period_orders=birthday_has_order)
         if birthday_has_order and not birthday_claimed:
@@ -271,7 +299,7 @@ class NetAgeClient(CocClient):
 
     @staticmethod
     def row(description, eligible, claimed, orders, offers, *, unavailable='当前账号暂无资格', has_period_orders=False):
-        confirmed = [offer for offer in offers if _s()._received(orders, offer)]
+        confirmed = [offer for offer in offers if _received(orders, offer)]
         return {'description': description, 'status': '已领取' if claimed else '可领取' if eligible else unavailable,
                 'offers': [{**offer, 'received': offer in confirmed} for offer in offers] if eligible or claimed else [],
                 'available': eligible and not claimed, 'has_period_orders': has_period_orders}

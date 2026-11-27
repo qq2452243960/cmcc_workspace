@@ -109,25 +109,34 @@ class LiveListenerTests(TestCase):
             return response.read().decode()
 
     def test_live_address_change_keeps_inflight_request_loopbacks_and_worker_pool(self):
-        responses=[]
-        client=Thread(target=lambda:responses.append(self.get(self.first,'/hold')))
-        client.start();self.assertTrue(self.started.wait(2))
-        dispatcher=self.server.backend.task_dispatcher
-        self.rows=[address(self.second)]
-        # No page access or explicit refresh: the server's background scan
-        # must notice this independently.
-        self.wait_for(lambda:{h for h,_ in self.manager.bindings}=={'::1','127.0.0.1',self.second})
-        self.assertEqual(self.get(self.second),'ok')
-        self.assertEqual(self.get('127.0.0.1'),'ok')
-        self.assertEqual(self.get('[::1]'),'ok')
-        with socket.socket() as connection:
-            connection.settimeout(.5)
-            self.assertNotEqual(connection.connect_ex((self.first,self.server.effective_port)),0)
-        self.release.set();client.join(3)
-        self.assertEqual(responses,['finished'])
-        self.assertTrue(self.worker.is_alive())
-        self.assertIs(self.server.backend.task_dispatcher,dispatcher)
-        self.assertFalse(self.manager.status()['restart_required'])
+        self.stop()
+        self.release.clear()
+        with patch('workspace.network_access.SCAN_INTERVAL', 0.5):
+            self.server=create_http_server(self.app,0)
+            self.worker=Thread(target=self.server.run,daemon=True)
+            self.worker.start()
+            try:
+                responses=[]
+                client=Thread(target=lambda:responses.append(self.get(self.first,'/hold')))
+                client.start();self.assertTrue(self.started.wait(2))
+                dispatcher=self.server.backend.task_dispatcher
+                self.rows=[address(self.second)]
+                # No page access or explicit refresh: the server's background scan
+                # must notice this independently.
+                self.wait_for(lambda:{h for h,_ in self.manager.bindings}=={'::1','127.0.0.1',self.second})
+                self.assertEqual(self.get(self.second),'ok')
+                self.assertEqual(self.get('127.0.0.1'),'ok')
+                self.assertEqual(self.get('[::1]'),'ok')
+                with socket.socket() as connection:
+                    connection.settimeout(.5)
+                    self.assertNotEqual(connection.connect_ex((self.first,self.server.effective_port)),0)
+                self.release.set();client.join(3)
+                self.assertEqual(responses,['finished'])
+                self.assertTrue(self.worker.is_alive())
+                self.assertIs(self.server.backend.task_dispatcher,dispatcher)
+                self.assertFalse(self.manager.status()['restart_required'])
+            finally:
+                self.stop()
 
     def test_saving_settings_reconfigures_without_restart_or_touching_other_interfaces(self):
         self.manager.update({'ipv4':False,'ipv6':True,'custom':True,'addresses':[self.first]})

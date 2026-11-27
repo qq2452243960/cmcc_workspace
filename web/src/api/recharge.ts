@@ -105,6 +105,12 @@ export interface RechargeInviteResponse {
 let cachedCsrfToken: string | null = null;
 let pendingCsrfRefresh: Promise<string> | null = null;
 
+export function clearCsrfCache(): void {
+  cachedCsrfToken = null;
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]');
+  if (meta) meta.setAttribute('content', '');
+}
+
 function readCsrfFromDom(): string {
   if (cachedCsrfToken) return cachedCsrfToken;
   const meta = document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]');
@@ -113,7 +119,7 @@ function readCsrfFromDom(): string {
   return token;
 }
 
-export function getRechargeBase(): string {
+function getRechargeBase(): string {
   return document.documentElement.dataset.apiBase || '/recharge';
 }
 
@@ -164,7 +170,7 @@ async function parseRechargeJson(response: Response): Promise<Record<string, unk
   }
 }
 
-export async function rechargeApiRequest<T>(
+async function rechargeApiRequest<T>(
   path: string,
   body?: unknown,
   options: { retryCsrfOnIdempotent?: boolean } = {},
@@ -196,17 +202,22 @@ export async function rechargeApiRequest<T>(
 
   let payload = await parseRechargeJson(response);
 
-  // F-09: handle 403 CSRF_REJECTED cleanly; only retry idempotent reads/refreshes once, NEVER writes
-  if (
-    response.status === 403
-    && payload.code === 'CSRF_REJECTED'
-    && options.retryCsrfOnIdempotent === true
-  ) {
-    const fresh = await refreshCsrfToken(base);
-    if (fresh) {
-      response = await attempt(fresh);
-      checkWorkspaceResponseHeaders(response);
-      payload = await parseRechargeJson(response);
+  // F-09 / R-H04: handle 403 CSRF_REJECTED cleanly; always clear stale token cache,
+  // retry idempotent reads/refreshes once, and warm up a fresh token in background for writes.
+  if (response.status === 403 && payload.code === 'CSRF_REJECTED') {
+    clearCsrfCache();
+    if (options.retryCsrfOnIdempotent === true) {
+      const fresh = await refreshCsrfToken(base);
+      if (fresh) {
+        response = await attempt(fresh);
+        checkWorkspaceResponseHeaders(response);
+        payload = await parseRechargeJson(response);
+        if (response.status === 403 && payload.code === 'CSRF_REJECTED') {
+          clearCsrfCache();
+        }
+      }
+    } else {
+      void refreshCsrfToken(base).catch(() => {});
     }
   }
 

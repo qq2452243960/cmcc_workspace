@@ -21,6 +21,7 @@ from workspace.http_transport import requests
 from workspace.accounts.login import AppLoginError, AppLoginSession
 from workspace.accounts.tokens import APP_TOKEN_PATH, fetch_big_net_token
 from recharge.cmcc import APP_UA, SHANGHAI
+from ._common import CouponError
 
 ORIGIN = 'https://touch.10086.cn'
 ENTRY = ORIGIN + '/i/mobile/mycoupons.html'
@@ -29,11 +30,19 @@ CBC_KEY = b'043AOQGK6ykklyZA'
 GCM_KEY = base64.b64decode('AXtET69BvHtbi8vItAcmPQ==')
 DEFAULT_NONCE = b'fxvNMYHTkgoB'
 
-
-class CouponError(Exception):
-    def __init__(self, message, code='COUPON_ERROR', status=502):
-        super().__init__(message)
-        self.code, self.status = code, status
+__all__ = (
+    'APP_TOKEN_PATH',
+    'APP_UA',
+    'COUPON_PROTOCOLS',
+    'CouponClient',
+    'CouponError',
+    'ENTRY',
+    'GCM_KEY',
+    'ORIGIN',
+    'RECHARGE_CARD_TYPES',
+    'SHANGHAI',
+    'SORTS',
+)
 
 
 def _cbc_encrypt(text):

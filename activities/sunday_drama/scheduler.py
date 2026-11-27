@@ -6,7 +6,7 @@ from threading import Event, RLock, Thread
 
 from features.checkin.client import CheckinError
 from recharge.cmcc import SHANGHAI
-from workspace.feature_runtime import ThreadPoolExecutor, feature_running
+from workspace.feature_runtime import bind_regular_executor, feature_running, shutdown_regular_executor
 from workspace.accounts.storage import LoginStorageError
 from workspace.http_transport import requests
 from .client import BROWSE_TASKS, DEFAULT_CAMPAIGN, invitation_link
@@ -29,7 +29,8 @@ def clean_message(value):
 
 
 class DramaScheduler:
-    def __init__(self, accounts, factory, video_factory, storage, *, now=None, gift_ready=lambda _id: '', membership_reader=lambda _id: []):
+    def __init__(self, accounts, factory, video_factory, storage, *, now=None, gift_ready=lambda _id: '',
+                 membership_reader=lambda _id: [], executor=None, read_executor=None):
         self.accounts, self.factory, self.video_factory, self.storage = accounts, factory, video_factory, storage
         self.now = now or (lambda: datetime.now(SHANGHAI))
         self.gift_ready = gift_ready
@@ -38,25 +39,39 @@ class DramaScheduler:
         self.running, self.reading, self.read_again, self.submitting, self.cancelled = set(), set(), set(), set(), set()
         self.thread = None
         self.share_locks = {}
-        self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix=SCOPE)
-        self.read_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix=SCOPE+'-read')
+        self.executor, self._owns_executor = bind_regular_executor(
+            executor, max_workers=2, thread_name_prefix=SCOPE,
+        )
+        self.read_executor, self._owns_read_executor = bind_regular_executor(
+            read_executor if read_executor is not None else executor,
+            max_workers=4,
+            thread_name_prefix=SCOPE + '-read',
+        )
+        self.load_error = ''
+        self.warning = ''
         self.data = {'settings': dict(SETTINGS), 'campaign': deepcopy(DEFAULT_CAMPAIGN),
                      'observations': {}, 'records': {}, 'pending': {}, 'automatic': {},
                      'video_leases': {}, 'author_leases': {}, 'invite_assets': {}, 'route_tags': {}, 'task_failures': {}, 'memberships': {}}
-        saved = storage.load_activity_data(SCOPE) if storage else None
-        if saved is not None:
-            if not isinstance(saved, dict):
-                raise LoginStorageError('周日追剧盛宴记录格式无效，已保留原数据。')
-            saved.setdefault('route_tags', {})
-            saved.setdefault('task_failures', {})
-            saved.setdefault('author_leases', {})
-            saved.setdefault('memberships', {})
-            if any(not isinstance(saved.get(k), dict) for k in self.data):
-                raise LoginStorageError('周日追剧盛宴记录格式无效，已保留原数据。')
-            self.data = saved
+        if storage is not None:
+            try:
+                saved = storage.load_activity_data(SCOPE)
+                if saved is not None:
+                    if not isinstance(saved, dict):
+                        raise ValueError('周日追剧盛宴记录格式无效，已保留原数据。')
+                    saved.setdefault('route_tags', {})
+                    saved.setdefault('task_failures', {})
+                    saved.setdefault('author_leases', {})
+                    saved.setdefault('memberships', {})
+                    if any(not isinstance(saved.get(k), dict) for k in self.data):
+                        raise ValueError('周日追剧盛宴记录格式无效，已保留原数据。')
+                    self.data = saved
+            except (LoginStorageError, ValueError) as error:
+                self.load_error = self.warning = str(error)
 
     def _change(self, edit):
         with self.lock:
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
             updated = deepcopy(self.data)
             edit(updated)
             if self.storage:
@@ -418,7 +433,7 @@ class DramaScheduler:
         return result
 
     def tick(self):
-        if self.quit.is_set() or not feature_running() or not self.metadata()['active']:
+        if self.quit.is_set() or self.load_error or not feature_running() or not self.metadata()['active']:
             return
         now = self.now()
         settings = self.data['settings']
@@ -466,7 +481,9 @@ class DramaScheduler:
             return login_id in self.submitting
 
     def forget(self, login_id):
-        self.cancelled.add(login_id)
+        with self.lock:
+            self.cancelled.add(login_id)
+            self.share_locks.pop(login_id, None)
         def edit(data):
             for field in ('observations', 'records', 'pending', 'video_leases', 'author_leases', 'invite_assets', 'route_tags', 'task_failures', 'memberships'):
                 data[field].pop(login_id, None)
@@ -490,5 +507,5 @@ class DramaScheduler:
         self.quit.set()
         if self.thread is not None and wait:
             self.thread.join(2)
-        self.executor.shutdown(wait=wait, cancel_futures=True)
-        self.read_executor.shutdown(wait=wait, cancel_futures=True)
+        shutdown_regular_executor(self.executor, owns_executor=self._owns_executor, wait=wait, cancel_futures=True)
+        shutdown_regular_executor(self.read_executor, owns_executor=self._owns_read_executor, wait=wait, cancel_futures=True)

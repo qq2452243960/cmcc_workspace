@@ -105,7 +105,7 @@ export function MobileRightsPage() {
   const loginIdRef = useRef(loginId);
   loginIdRef.current = loginId;
   const busyRef = useRef(busy);
-  busyRef.current = busy;
+  const claimedAmountRef = useRef(claimedAmount);
   const readsRef = useRef(new Map<string, Promise<unknown>>());
   const stopBatchRef = useRef(false);
   const smsTimerRef = useRef<number | null>(null);
@@ -114,12 +114,17 @@ export function MobileRightsPage() {
 
   const pendingRefreshRef = useRef(false);
 
-  const updateBusy = useCallback((updater: (prev: { rights: string; youth: string; points: string }) => { rights: string; youth: string; points: string }) => {
-    setBusy((prev) => {
-      const next = updater(prev);
-      busyRef.current = next;
-      return next;
-    });
+  const setBusyKind = useCallback((kind: 'rights' | 'youth' | 'points', value: string) => {
+    if (busyRef.current[kind] === value) return;
+    const next = { ...busyRef.current, [kind]: value };
+    busyRef.current = next;
+    setBusy(next);
+  }, []);
+
+  const resetBusy = useCallback(() => {
+    const next = { rights: '', youth: '', points: '' };
+    busyRef.current = next;
+    setBusy(next);
   }, []);
 
   const isWriting = useCallback(
@@ -160,8 +165,7 @@ export function MobileRightsPage() {
         setSelectedYouthCoupon('');
         setYouthCode('');
       }
-      busyRef.current = { ...busyRef.current, [kind]: 'query' };
-      updateBusy((prev) => ({ ...prev, [kind]: 'query' }));
+      setBusyKind(kind, 'query');
       const setMsg = kind === 'rights' ? setRightsMsg : kind === 'youth' ? setYouthMsg : setPointsMsg;
       setMsg({ type: 'info', text: '正在查询…' });
 
@@ -203,22 +207,22 @@ export function MobileRightsPage() {
       } catch (error) {
         if (epoch === versionRef.current) {
           const msg = error instanceof Error ? error.message : '查询失败。';
+          const latestClaimed = claimedAmountRef.current;
           setMsg({
             type: 'error',
             text:
-              kind === 'points' && claimedAmount
-                ? `已领取 ${claimedAmount}，当前余额暂未核实。${msg}`
+              kind === 'points' && latestClaimed
+                ? `已领取 ${latestClaimed}，当前余额暂未核实。${msg}`
                 : msg,
           });
         }
       } finally {
         if (epoch === versionRef.current) {
-          busyRef.current = { ...busyRef.current, [kind]: '' };
-          updateBusy((prev) => ({ ...prev, [kind]: '' }));
+          setBusyKind(kind, '');
         }
       }
     },
-    [claimedAmount, updateBusy],
+    [setBusyKind],
   );
 
   const selectAccount = useCallback(
@@ -228,8 +232,7 @@ export function MobileRightsPage() {
       loginIdRef.current = id;
       setLoginId(id);
       versionRef.current += 1;
-      busyRef.current = { rights: '', youth: '', points: '' };
-      setBusy({ rights: '', youth: '', points: '' });
+      resetBusy();
       if (changed) {
         setItems([]);
         setRightsComplete(false);
@@ -238,6 +241,7 @@ export function MobileRightsPage() {
         setPendingYouthCoupon('');
         setYouthCode('');
         setPoints(null);
+        claimedAmountRef.current = '';
         setClaimedAmount('');
         clearSmsTimer();
         setSmsRemaining(0);
@@ -254,7 +258,7 @@ export function MobileRightsPage() {
         queryKind('points', id, true),
       ]);
     },
-    [accounts, clearSmsTimer, isWriting, queryKind],
+    [accounts, clearSmsTimer, isWriting, queryKind, resetBusy],
   );
 
   const refreshAccounts = useRefreshQueue(async () => {
@@ -300,10 +304,10 @@ export function MobileRightsPage() {
   }, [busy, refreshAccounts]);
 
   const handleClaimRights = async (ids: string[]) => {
-    if (busy.rights || !loginId || ids.length === 0) return;
+    if (busyRef.current.rights || !loginId || ids.length === 0) return;
     const epoch = versionRef.current;
     const id = loginId;
-    setBusy((prev) => ({ ...prev, rights: 'claim' }));
+    setBusyKind('rights', 'claim');
     stopBatchRef.current = false;
     let success = 0;
     let finalMsg = '';
@@ -333,18 +337,20 @@ export function MobileRightsPage() {
       }
     } finally {
       if (epoch === versionRef.current) {
-        setBusy((prev) => ({ ...prev, rights: '' }));
+        setBusyKind('rights', '');
         await queryKind('rights', id);
-        setRightsMsg({ type: finalType, text: finalMsg });
+        if (epoch === versionRef.current) {
+          setRightsMsg({ type: finalType, text: finalMsg });
+        }
       }
     }
   };
 
   const handleTrack = async (names: string[], enabled: boolean, batch = false) => {
-    if (!loginId || busy.rights) return;
+    if (!loginId || busyRef.current.rights) return;
     const id = loginId;
     const epoch = versionRef.current;
-    setBusy((prev) => ({ ...prev, rights: 'track' }));
+    setBusyKind('rights', 'track');
     try {
       const res = batch
         ? await trackMobileRightsBatch(id, names)
@@ -392,17 +398,17 @@ export function MobileRightsPage() {
       }
     } finally {
       if (epoch === versionRef.current) {
-        setBusy((prev) => ({ ...prev, rights: '' }));
+        setBusyKind('rights', '');
       }
     }
   };
 
   const handleYouthAction = async (kind: 'sms' | 'claim') => {
-    if (busy.youth || !loginId || !selectedYouthCoupon) return;
+    if (busyRef.current.youth || !loginId || !selectedYouthCoupon) return;
     const epoch = versionRef.current;
     const id = loginId;
     const couponId = selectedYouthCoupon;
-    setBusy((prev) => ({ ...prev, youth: kind }));
+    setBusyKind('youth', kind);
     setYouthMsg({
       type: 'info',
       text: kind === 'sms' ? '正在发送活动验证码…' : '正在领取新青年瑞幸…',
@@ -438,25 +444,26 @@ export function MobileRightsPage() {
       }
     } finally {
       if (epoch === versionRef.current) {
-        setBusy((prev) => ({ ...prev, youth: '' }));
+        setBusyKind('youth', '');
       }
     }
   };
 
   const handleClaimPoints = async () => {
-    if (busy.points || !loginId || !points?.claim_id) return;
+    if (busyRef.current.points || !loginId || !points?.claim_id) return;
     const epoch = versionRef.current;
     const id = loginId;
     const claimId = points.claim_id;
-    setBusy((prev) => ({ ...prev, points: 'claim' }));
+    setBusyKind('points', 'claim');
     setPoints((prev) => (prev ? { ...prev, can_claim: false } : prev));
     try {
       const res = await claimPointsReward(id, claimId);
       if (epoch !== versionRef.current) return;
+      claimedAmountRef.current = res.claimed_amount;
       setClaimedAmount(res.claimed_amount);
       setPoints({ pending_amount: null, total_balance: null, can_claim: false, claim_id: null });
       setPointsMsg({ type: 'success', text: res.message });
-      setBusy((prev) => ({ ...prev, points: '' }));
+      setBusyKind('points', '');
       await queryKind('points', id);
     } catch (error) {
       if (epoch === versionRef.current) {
@@ -467,7 +474,7 @@ export function MobileRightsPage() {
       }
     } finally {
       if (epoch === versionRef.current) {
-        setBusy((prev) => ({ ...prev, points: '' }));
+        setBusyKind('points', '');
       }
     }
   };

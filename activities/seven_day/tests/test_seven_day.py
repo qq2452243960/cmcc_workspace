@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives.asymmetric import padding as rsa_padding, rs
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from recharge.cmcc import SHANGHAI
+from workspace.accounts.storage import LoginStorageError
 from activities.seven_day.client import (SevenDayClient, SevenDayError, DEFAULT_CAMPAIGN,
                               SIGN_ID, DRAW_ID, REWARD_ID, REWARD_SKU,
                               REWARD_CODE, REWARD_RIGHT, PAGE_ID, CHANNEL,
@@ -442,6 +443,11 @@ class SevenDaySchedulerTests(unittest.TestCase):
         self.scheduler.due['a'] = self.now
         self.scheduler.revisions['a'] = 1
         self.scheduler.prepared['a'] = self.now.date()
+        with self.assertRaises(SevenDayError) as caught:
+            self.scheduler.forget('a')
+        self.assertEqual((caught.exception.code, caught.exception.status), ('ACCOUNT_BUSY', 409))
+        self.assertEqual(session.closed, 0)
+        self.scheduler.pending['a']['expires'] = 0
         self.scheduler.forget('a')
         self.assertNotIn('a', self.storage.saved['observations'])
         self.assertNotIn('a', self.storage.saved['records'])
@@ -450,6 +456,58 @@ class SevenDaySchedulerTests(unittest.TestCase):
         self.assertNotIn('a', self.scheduler.prepared)
         self.assertFalse(self.scheduler.busy_login('a'))
         self.assertEqual(session.closed, 1)
+
+    def test_forget_rejects_running_account_and_tick_skips_busy_account_without_keyerror(self):
+        self.scheduler.tick()
+        self.queue.drain()
+        self.assertIn('a', self.scheduler.data['observations'])
+        self.now += timedelta(days=1)
+        self.scheduler.run('a', 'automatic')
+        self.assertTrue(self.scheduler.busy_login('a'))
+        with self.assertRaises(SevenDayError) as caught:
+            self.scheduler.forget('a')
+        self.assertEqual((caught.exception.code, caught.exception.status), ('ACCOUNT_BUSY', 409))
+        self.pool.clear()
+        self.scheduler.tick()
+        self.assertIn('a', self.scheduler.data['attempts'])
+        self.queue.drain()
+        self.assertFalse(self.scheduler.busy_login('a'))
+        self.scheduler.tick()
+        self.assertNotIn('a', self.scheduler.data['observations'])
+        self.assertNotIn('a', self.scheduler.data['attempts'])
+
+    def test_work_releases_running_when_commit_close_or_submit_fails(self):
+        self.scheduler.run('a', 'automatic')
+        self.assertTrue(self.scheduler.busy_login('a'))
+        with patch.object(self.storage, 'save_seven_day_data', side_effect=LoginStorageError('disk full')):
+            with self.assertRaises(LoginStorageError):
+                self.queue.drain()
+        self.assertFalse(self.scheduler.busy_login('a'))
+
+        self.now += timedelta(minutes=10)
+        self.scheduler.run('a', 'automatic')
+        self.assertTrue(self.scheduler.busy_login('a'))
+        original_factory = self.scheduler.client_factory
+        def failing_close_factory(provider):
+            client = original_factory(provider)
+            client.close = Mock(side_effect=RuntimeError('close failed'))
+            return client
+        with patch.object(self.scheduler, 'client_factory', side_effect=failing_close_factory):
+            with self.assertRaises(RuntimeError):
+                self.queue.drain()
+        self.assertFalse(self.scheduler.busy_login('a'))
+
+        self.now += timedelta(days=1)
+        with patch.object(self.queue, 'submit', side_effect=RuntimeError('executor shutdown')):
+            with self.assertRaises(RuntimeError):
+                self.scheduler.run('a', 'automatic')
+        self.assertFalse(self.scheduler.busy_login('a'))
+
+        self.now += timedelta(days=1)
+        self.scheduler.run('a', 'automatic')
+        self.scheduler.data['attempts'].pop('a', None)
+        self.queue.drain()
+        self.assertFalse(self.scheduler.busy_login('a'))
 
     def test_sms_wait_keeps_account_busy_and_claim_uses_same_client(self):
         self.fill_seven_days()

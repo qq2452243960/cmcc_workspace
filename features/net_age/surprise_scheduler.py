@@ -1,16 +1,20 @@
 """Daily, durable scheduling of confirmed free net-age surprise chances."""
 from copy import deepcopy
 from datetime import datetime, timedelta
+import re
 from threading import Event, RLock, Thread
 
 from activities.coc_client import CocError
-from workspace.feature_runtime import ThreadPoolExecutor, feature_running
+from workspace.feature_runtime import bind_regular_executor, feature_running, shutdown_regular_executor
 from workspace.accounts.storage import LoginStorageError
 from recharge.cmcc import SHANGHAI
 
 
 SCOPE = 'net-age-surprise-scheduler'
 END_AT = datetime(2026, 12, 31, 23, 59, 59, tzinfo=SHANGHAI)
+RECORD_RETENTION_DAYS = 180
+_DAY_KEY = re.compile(r'\d{4}-\d{2}-\d{2}')
+_PROTECTED_STATES = frozenset({'running', 'submitted', 'unknown', 'payment_required'})
 
 
 class SurpriseScheduler:
@@ -24,7 +28,9 @@ class SurpriseScheduler:
     def __init__(self, service, accounts, storage=None, now=None, executor=None):
         self.service, self.accounts, self.storage = service, accounts, storage
         self.now = now or (lambda: datetime.now(SHANGHAI))
-        self.executor = executor or ThreadPoolExecutor(max_workers=3, thread_name_prefix='net-age-surprise')
+        self.executor, self._owns_executor = bind_regular_executor(
+            executor, max_workers=3, thread_name_prefix='net-age-surprise',
+        )
         self.lock, self.quit, self.thread = RLock(), Event(), None
         self.running = set()
         self.feature_enabled = lambda: True
@@ -52,9 +58,32 @@ class SurpriseScheduler:
             except LoginStorageError as error:
                 self.warning = self.load_error = str(error)
 
+    def _prune_records(self, updated):
+        records = updated.get('records')
+        if not isinstance(records, dict):
+            return
+        cutoff = (self.now().astimezone(SHANGHAI).date() - timedelta(days=RECORD_RETENTION_DAYS)).isoformat()
+        for login_id in list(records):
+            days = records[login_id]
+            if not isinstance(days, dict):
+                continue
+            kept = {
+                day: record for day, record in days.items()
+                if not (_DAY_KEY.fullmatch(str(day)) and str(day) < cutoff)
+                or not isinstance(record, dict)
+                or record.get('state') in _PROTECTED_STATES
+                or bool(record.get('uncertain'))
+                or record.get('failure_kind') == 'uncertain'
+            }
+            if kept:
+                records[login_id] = kept
+            else:
+                records.pop(login_id, None)
+
     def _commit(self, updated):
         if self.load_error:
             raise LoginStorageError(self.load_error)
+        self._prune_records(updated)
         if self.storage is not None:
             try:
                 self.storage.save_activity_data(SCOPE, updated)
@@ -281,4 +310,4 @@ class SurpriseScheduler:
         self.quit.set()
         if self.thread is not None:
             self.thread.join(timeout=1)
-        self.executor.shutdown(wait=False, cancel_futures=True)
+        shutdown_regular_executor(self.executor, owns_executor=self._owns_executor, wait=False, cancel_futures=True)

@@ -3,6 +3,7 @@ import json
 import time
 from urllib.parse import quote, urlsplit
 
+from workspace.http_transport import requests
 from .client import CheckinError
 from .taobao import CheckinTaobao
 
@@ -25,14 +26,14 @@ class CheckinCainiao(CheckinTaobao):
         with self._session() as client:
             began=time.monotonic()
             profile = self._call(client,PROFILE,{'bizType':'1'})
-            user = profile.get('result') if isinstance(profile, dict) else None
+            user = profile.get('result')
             if not isinstance(user, dict):
                 raise CheckinError('菜鸟接口响应格式异常。','UPSTREAM_FORMAT')
             if user.get('accountType') not in {'taobao','cainiao'}:
                 raise CheckinError('菜鸟未确认本人关联身份，未提交任务。','TAOBAO_LOGIN_REQUIRED',401)
             try:
                 page=client.get(target,timeout=(10,20),allow_redirects=False)
-            except Exception as error:
+            except requests.RequestsError as error:
                 raise CheckinError('菜鸟任务页面连接失败，请稍后重试。','UPSTREAM_NETWORK') from error
             if page.status_code!=200:
                 raise CheckinError('菜鸟任务页面未成功返回。','TASK_PAGE_FAILED')

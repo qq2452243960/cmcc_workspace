@@ -34,7 +34,20 @@
       }
       card.append(details,actions);return card;
     }));
-    $('partner-data-directory').textContent=model?.data_directory||'正在读取统一数据目录…';controls();
+    const directory=typeof model?.data_directory==='string'?model.data_directory.trim():'';
+    const directoryEl=$('partner-data-directory');
+    const directoryRow=dialog.querySelector?.('.partner-data-directory')||directoryEl.closest?.('.partner-data-directory')||directoryEl.parentElement;
+    const copyButton=$('partner-copy-directory');
+    if(directory){
+      directoryEl.textContent=directory;
+      if(directoryRow){directoryRow.hidden=false;if(directoryRow.style)directoryRow.style.display='';}
+      copyButton.disabled=false;
+    }else{
+      directoryEl.textContent='';
+      if(directoryRow){directoryRow.hidden=true;if(directoryRow.style)directoryRow.style.display='none';}
+      copyButton.disabled=true;
+    }
+    controls();
   }
   async function load(){
     const id=current()?.id,token=++revision;
@@ -110,7 +123,9 @@
     $('partner-import-text').value=text;feedback('资料已读取，点击“验证并更新”后才会保存。');
   });
   $('partner-copy-directory').addEventListener('click',async()=>{
-    try{await navigator.clipboard.writeText($('partner-data-directory').textContent);feedback('数据目录路径已复制。');}
+    const directory=$('partner-data-directory').textContent.trim();
+    if(!directory)return;
+    try{await navigator.clipboard.writeText(directory);feedback('数据目录路径已复制。');}
     catch(_error){feedback('请选中数据目录路径后手动复制。');}
   });
   dialog.addEventListener('close',()=>{++revision;stopQr();$('partner-import-text').value='';$('partner-import-file').value='';});

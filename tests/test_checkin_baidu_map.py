@@ -67,6 +67,15 @@ class BaiduMapProtocolTests(unittest.TestCase):
         self.assertTrue(error.exception.uncertain);client.get.assert_called_once()
         adapter.cache.recover.assert_not_called()
 
+    def test_landing_network_error_raises_upstream_network(self):
+        self.client.get.side_effect=requests.RequestsError('landing disconnect')
+        before=Mock()
+        with self.assertRaises(CheckinError) as error:
+            self.adapter.complete(self.item,self.info,before_submit=before)
+        self.assertEqual(error.exception.code,'UPSTREAM_NETWORK')
+        before.assert_not_called()
+        self.adapter._request.assert_not_called()
+
 
 class BaiduCredentialTests(unittest.TestCase):
     def test_account_and_revision_reuse_without_phone_access(self):
@@ -104,6 +113,30 @@ class BaiduBeanIntegrationTests(unittest.TestCase):
         self.assertEqual(self.manager.data['a']['balance'],'3')
         self.assertTrue(_task_support(self.client.task)[0])
         self.manager._perform_tasks('a');adapter.complete.assert_called_once()
+
+    def test_landing_network_error_marks_failed_with_retry_at(self):
+        from datetime import timedelta
+        self.client.task.update(taskName='去百度地图领现金',taskCategory='6',taskType='1',jumpUrl='baidumap')
+        original_post=self.client._post
+        def post(session,path,body=None,**kwargs):
+            result=original_post(session,path,body,**kwargs)
+            if path==bean_fixtures.TASK_INFO:
+                result['data'].update(backUrl='https://wx.10086.cn/qwhdhub/qwhdmark/1021122301',cToken='tok')
+            return result
+        self.client._post=post
+        self.client._current=Mock()
+        adapter=CheckinBaiduMap(Mock(),Mock())
+        fake_client=SimpleNamespace(_credential_data={'uid':'own-user','phone_info':{'cuid':'dev','sv':'22.0.0'}},
+                                    get=Mock(side_effect=requests.RequestsError('network reset')))
+        @contextmanager
+        def session():yield fake_client
+        adapter._session=session
+        self.manager.baidu_map_factory=lambda _:adapter
+        self.manager._perform_tasks('a')
+        self.assertEqual(self.manager.data['a']['state'],'failed')
+        self.assertEqual(self.manager.data['a']['code'],'UPSTREAM_NETWORK')
+        self.assertEqual(self.manager.data['a']['retry_at'],(bean_fixtures.NOW+timedelta(minutes=5)).isoformat())
+        self.assertNotIn('a',self.manager.running)
 
 
 if __name__=='__main__':unittest.main()

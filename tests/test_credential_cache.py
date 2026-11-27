@@ -44,6 +44,7 @@ class CredentialCacheTests(unittest.TestCase):
         self.path = Path(self.directory.name)/'accounts.sqlite3'
         codec = Fernet(Fernet.generate_key())
         self.storage = DatabaseLoginStorage(self.path,protect=codec.encrypt,unprotect=codec.decrypt)
+        self.addCleanup(lambda: getattr(self.storage,'close',lambda:None)())
         self.cache = CredentialCache(self.storage,now=lambda:self.clock[0])
         self.logins = 0
 
@@ -303,6 +304,246 @@ class CredentialCacheTests(unittest.TestCase):
         self.assertIsNone(self.cache.load('scope-a',SNAPSHOT))
         self.cache.connect('scope-a',SNAPSHOT,client,initialize,expiry_excluded_cookies=('stc-rrt-token',))
         self.assertEqual(calls,[1000,1000,1600])
+
+    def test_inflight_connect_cannot_resurrect_credentials_after_forget(self):
+        other = {**SNAPSHOT,'id':'account-b','phone':'13900000001'}
+        modes = (
+            ('login', lambda cache: cache.forget(SNAPSHOT['id'])),
+            ('scope', lambda cache: cache.forget(scope='scope-a')),
+            ('key', lambda cache: cache.forget(SNAPSHOT['id'], scope='scope-a')),
+            ('global', lambda cache: cache.forget()),
+        )
+        for label, forget_fn in modes:
+            with self.subTest(mode=label):
+                directory = tempfile.TemporaryDirectory()
+                self.addCleanup(directory.cleanup)
+                codec = Fernet(Fernet.generate_key())
+                storage = DatabaseLoginStorage(Path(directory.name)/'accounts.sqlite3',protect=codec.encrypt,unprotect=codec.decrypt)
+                self.addCleanup(lambda s=storage: getattr(s,'close',lambda:None)())
+                cache = CredentialCache(storage,now=lambda:self.clock[0])
+                self.connect(scope='scope-b',snapshot=other,cache=cache)
+
+                entered, release = threading.Event(), threading.Event()
+                client = http_client()
+                result, errors = [], []
+
+                def initialize():
+                    client.cookies.jar.set_cookie(Cookie(0,'sessionToken','stale-secret',None,False,'official.test',
+                        True,False,'/',True,True,None,True,None,None,{'HttpOnly':None}))
+                    client.headers['Authorization'] = 'Bearer stale-header'
+                    entered.set()
+                    self.assertTrue(release.wait(timeout=5))
+                    return {'user':'private-account-context'}
+
+                def run_connect():
+                    try:
+                        result.append(cache.connect('scope-a',SNAPSHOT,client,initialize,headers=('Authorization',)))
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                thread_a = threading.Thread(target=run_connect)
+                thread_a.start()
+                self.assertTrue(entered.wait(timeout=5))
+
+                thread_b = threading.Thread(target=lambda: forget_fn(cache))
+                thread_b.start()
+                thread_b.join(timeout=5)
+                self.assertFalse(thread_b.is_alive())
+
+                release.set()
+                thread_a.join(timeout=5)
+                self.assertFalse(thread_a.is_alive())
+                self.assertEqual(errors,[])
+                self.assertEqual(result,[{'user':'private-account-context'}])
+                self.assertIsNone(storage.load_credentials('scope-a',SNAPSHOT['id']))
+                self.assertIsNone(cache.peek('scope-a',SNAPSHOT))
+                self.assertIsNone(cache.load('scope-a',SNAPSHOT))
+                self.assertIsNone(CredentialCache(storage,now=lambda:self.clock[0]).peek('scope-a',SNAPSHOT))
+                cache.sync(client,data={'user':'rotated'})
+                self.assertIsNone(storage.load_credentials('scope-a',SNAPSHOT['id']))
+                self.assertIsNone(cache.peek('scope-a',SNAPSHOT))
+                if label == 'global':
+                    self.assertIsNone(storage.load_credentials('scope-b',other['id']))
+                else:
+                    self.assertIsNotNone(storage.load_credentials('scope-b',other['id']))
+                # A new connect started after forget() must still persist normally.
+                self.connect(scope='scope-a',snapshot=SNAPSHOT,cache=cache)
+                self.assertIsNotNone(storage.load_credentials('scope-a',SNAPSHOT['id']))
+                self.assertIsNotNone(cache.peek('scope-a',SNAPSHOT))
+
+    def test_inflight_connect_alias_copy_cannot_resurrect_after_forget(self):
+        modes = (
+            ('login', lambda cache: cache.forget(SNAPSHOT['id'])),
+            ('scope', lambda cache: cache.forget(scope='seven-day')),
+            ('key', lambda cache: cache.forget(SNAPSHOT['id'], scope='seven-day')),
+            ('global', lambda cache: cache.forget()),
+        )
+        for label, forget_fn in modes:
+            with self.subTest(mode=label):
+                directory = tempfile.TemporaryDirectory()
+                self.addCleanup(directory.cleanup)
+                codec = Fernet(Fernet.generate_key())
+                storage = DatabaseLoginStorage(Path(directory.name)/'accounts.sqlite3',protect=codec.encrypt,unprotect=codec.decrypt)
+                self.addCleanup(lambda s=storage: getattr(s,'close',lambda:None)())
+                cache = CredentialCache(storage,now=lambda:self.clock[0])
+                self.connect(scope='net-age',snapshot=SNAPSHOT,cache=cache)
+
+                entered, release = threading.Event(), threading.Event()
+                original_key_lock = cache._key_lock
+                key_lock = original_key_lock('seven-day',SNAPSHOT['id'])
+                key_lock.acquire()
+
+                def waiting_key_lock(scope, login_id):
+                    lock = original_key_lock(scope, login_id)
+                    if (scope, login_id) == ('seven-day', SNAPSHOT['id']):
+                        entered.set()
+                        self.assertTrue(release.wait(timeout=5))
+                    return lock
+
+                cache._key_lock = waiting_key_lock
+                errors = []
+                client = http_client()
+
+                def run_connect():
+                    try:
+                        cache.connect('seven-day',SNAPSHOT,client,lambda:{'user':'fresh'},aliases=('net-age',))
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                thread_a = threading.Thread(target=run_connect)
+                thread_a.start()
+                self.assertTrue(entered.wait(timeout=5))
+
+                thread_b = threading.Thread(target=lambda: forget_fn(cache))
+                thread_b.start()
+                thread_b.join(timeout=5)
+                self.assertFalse(thread_b.is_alive())
+
+                release.set()
+                key_lock.release()
+                thread_a.join(timeout=5)
+                self.assertFalse(thread_a.is_alive())
+                self.assertEqual(errors,[])
+                self.assertIsNone(storage.load_credentials('seven-day',SNAPSHOT['id']))
+                self.assertIsNone(cache.peek('seven-day',SNAPSHOT))
+
+    def test_inflight_install_cannot_resurrect_credentials_after_forget(self):
+        modes = (
+            ('login', lambda cache: cache.forget(SNAPSHOT['id'])),
+            ('scope', lambda cache: cache.forget(scope='scope-a')),
+            ('key', lambda cache: cache.forget(SNAPSHOT['id'], scope='scope-a')),
+            ('global', lambda cache: cache.forget()),
+        )
+        for has_existing in (False, True):
+            for label, forget_fn in modes:
+                with self.subTest(has_existing=has_existing, mode=label):
+                    directory = tempfile.TemporaryDirectory()
+                    self.addCleanup(directory.cleanup)
+                    codec = Fernet(Fernet.generate_key())
+                    storage = DatabaseLoginStorage(Path(directory.name)/'accounts.sqlite3',protect=codec.encrypt,unprotect=codec.decrypt)
+                    self.addCleanup(lambda s=storage: getattr(s,'close',lambda:None)())
+                    cache = CredentialCache(storage,now=lambda:self.clock[0])
+                    expected_generation = None
+                    if has_existing:
+                        self.connect(scope='scope-a',snapshot=SNAPSHOT,cache=cache)
+                        expected_generation = cache.peek('scope-a',SNAPSHOT)['generation']
+
+                    entered, release = threading.Event(), threading.Event()
+                    cookie = Cookie(0,'sessionToken','installed-secret',None,False,'official.test',
+                        True,False,'/',True,True,None,True,None,None,{})
+
+                    class PausingJar:
+                        def __iter__(self_jar):
+                            entered.set()
+                            self.assertTrue(release.wait(timeout=5))
+                            yield cookie
+
+                    candidate = SimpleNamespace(headers={},cookies=SimpleNamespace(jar=PausingJar()))
+                    installed, errors = [], []
+
+                    def run_install():
+                        try:
+                            installed.append(cache.install('scope-a',SNAPSHOT,candidate,{'uid':'verified'},
+                                expiry_cookies=('sessionToken',),expected_generation=expected_generation))
+                        except BaseException as exc:
+                            errors.append(exc)
+
+                    thread_a = threading.Thread(target=run_install)
+                    thread_a.start()
+                    self.assertTrue(entered.wait(timeout=5))
+
+                    thread_b = threading.Thread(target=lambda: forget_fn(cache))
+                    thread_b.start()
+                    thread_b.join(timeout=5)
+                    self.assertFalse(thread_b.is_alive())
+
+                    release.set()
+                    thread_a.join(timeout=5)
+                    self.assertFalse(thread_a.is_alive())
+                    self.assertEqual(errors,[])
+                    self.assertEqual(installed,[None])
+                    self.assertIsNone(storage.load_credentials('scope-a',SNAPSHOT['id']))
+                    self.assertIsNone(cache.peek('scope-a',SNAPSHOT))
+
+    def test_clone_scope_copies_safely_and_never_resurrects_after_forget(self):
+        self.connect(scope='source-scope')
+        cloned = self.cache.clone_scope('source-scope','target-scope',SNAPSHOT)
+        self.assertIsNotNone(cloned)
+        self.assertIsNotNone(self.storage.load_credentials('target-scope',SNAPSHOT['id']))
+        self.assertEqual(self.cache.peek('target-scope',SNAPSHOT)['data'],{'user':'private-account-context'})
+        self.assertIsNone(self.cache.clone_scope('missing-scope','other-target',SNAPSHOT))
+
+        modes = (
+            ('login', lambda cache: cache.forget(SNAPSHOT['id'])),
+            ('target_scope', lambda cache: cache.forget(scope='target-scope')),
+            ('source_scope', lambda cache: cache.forget(scope='source-scope')),
+            ('global', lambda cache: cache.forget()),
+        )
+        for label, forget_fn in modes:
+            with self.subTest(mode=label):
+                directory = tempfile.TemporaryDirectory()
+                self.addCleanup(directory.cleanup)
+                codec = Fernet(Fernet.generate_key())
+                storage = DatabaseLoginStorage(Path(directory.name)/'accounts.sqlite3',protect=codec.encrypt,unprotect=codec.decrypt)
+                self.addCleanup(lambda s=storage: getattr(s,'close',lambda:None)())
+                cache = CredentialCache(storage,now=lambda:self.clock[0])
+                self.connect(scope='source-scope',snapshot=SNAPSHOT,cache=cache)
+
+                entered, release = threading.Event(), threading.Event()
+                original_load = cache.load
+
+                def pausing_load(scope, snapshot):
+                    value = original_load(scope, snapshot)
+                    if scope == 'source-scope':
+                        entered.set()
+                        self.assertTrue(release.wait(timeout=5))
+                    return value
+
+                cache.load = pausing_load
+                result, errors = [], []
+
+                def run_clone():
+                    try:
+                        result.append(cache.clone_scope('source-scope','target-scope',SNAPSHOT))
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                thread_a = threading.Thread(target=run_clone)
+                thread_a.start()
+                self.assertTrue(entered.wait(timeout=5))
+
+                thread_b = threading.Thread(target=lambda: forget_fn(cache))
+                thread_b.start()
+                thread_b.join(timeout=5)
+                self.assertFalse(thread_b.is_alive())
+
+                release.set()
+                thread_a.join(timeout=5)
+                self.assertFalse(thread_a.is_alive())
+                self.assertEqual(errors,[])
+                self.assertEqual(result,[None])
+                self.assertIsNone(storage.load_credentials('target-scope',SNAPSHOT['id']))
+                self.assertIsNone(cache.peek('target-scope',SNAPSHOT))
 
 
 class CheckinReuseTests(unittest.TestCase):
@@ -652,6 +893,54 @@ class SevenDayReuseTests(unittest.TestCase):
         with self.assertRaises(SevenDayError):client.signin()
         client.app_session_recover.assert_not_called()
         client.client.post.assert_called_once()
+
+    def test_coc_post_wheel_recovery_runs_once_and_preserves_all_arguments(self):
+        client = self.connect()
+        wheel_encrypt = Mock(return_value={
+            'data': {'cocEnContent': 'enc-body'},
+            'headers': {'coc-aurora': 'sig'},
+            'wire_body': '{"cocEnContent":"enc-body"}',
+        })
+        expired_response = lambda: SimpleNamespace(
+            status_code=200, headers={'trace-id': 'trace-wheel'},
+            json=lambda: {'code': '40', 'message': '登录失效'},
+        )
+        sender = Mock(side_effect=[expired_response(), expired_response()])
+        with (patch.object(self.cache, 'recover', wraps=self.cache.recover) as recover_spy,
+              patch.object(client, 'wheel_request', wraps=client.wheel_request) as wheel_spy):
+            with self.assertRaises(SevenDayError) as caught:
+                client.post('activities/prize/drawDayNum', {'touchCode': 'P1'},
+                            encryption='wheel', wheel_environment='net-age-python',
+                            wheel_encrypt=wheel_encrypt, request_sender=sender)
+        self.assertEqual(caught.exception.code, '40')
+        self.assertEqual(recover_spy.call_count, 1)
+        self.assertEqual(wheel_spy.call_count, 2)
+        for call in wheel_spy.call_args_list:
+            self.assertEqual(call.args, ({'touchCode': 'P1'}, 'net-age-python', wheel_encrypt))
+        self.assertEqual(wheel_encrypt.call_count, 2)
+        self.assertEqual(sender.call_count, 2)
+        self.assertIsNone(self.cache.load('seven-day', self.snapshot))
+
+        # Even if a cache's recover() always returned True, recover=False caps recovery at 1.
+        always_true_cache = Mock()
+        always_true_cache.recover.return_value = True
+        client2 = self.connect()
+        client2.credential_cache = always_true_cache
+        sender2 = Mock(side_effect=lambda *_args, **_kwargs: expired_response())
+        wheel_encrypt2 = Mock(return_value={
+            'data': {'cocEnContent': 'enc-body'},
+            'headers': {'coc-aurora': 'sig'},
+            'wire_body': '{"cocEnContent":"enc-body"}',
+        })
+        with self.assertRaises(SevenDayError) as caught2:
+            client2.post('activities/prize/drawDayNum', {'touchCode': 'P2'},
+                         encryption='wheel', wheel_environment='net-age-python',
+                         wheel_encrypt=wheel_encrypt2, request_sender=sender2)
+        self.assertEqual(caught2.exception.code, '40')
+        always_true_cache.recover.assert_called_once_with(client2.client)
+        always_true_cache.invalidate.assert_called_once_with(client2.client)
+        self.assertEqual(sender2.call_count, 2)
+        self.assertEqual(wheel_encrypt2.call_count, 2)
 
 
 class WednesdayReuseTests(unittest.TestCase):

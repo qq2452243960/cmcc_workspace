@@ -1,5 +1,7 @@
 """User-initiated campaign SMS login; never renews the shared APP identity."""
+import logging
 import re
+from threading import RLock
 import time
 
 from workspace.http_transport import requests
@@ -11,6 +13,7 @@ class StarDaySmsLogin:
     def __init__(self, cache, *, session_factory=None, now=time.time):
         self.cache, self.now = cache, now
         self.session_factory = session_factory or (lambda:requests.Session(impersonate='chrome', default_headers=False, use_thread_local_curl=False))
+        self.lock = RLock()
         self.pending = {}
 
     def _request(self, client, path, data):
@@ -36,10 +39,13 @@ class StarDaySmsLogin:
 
     def _prune_expired(self):
         now = self.now()
-        for key, record in list(self.pending.items()):
-            if now - record['sent_at'] > 600:
-                self.pending.pop(key, None)
-                record['client'].close()
+        expired = []
+        with self.lock:
+            for key, record in list(self.pending.items()):
+                if now - record['sent_at'] > 600:
+                    expired.append(self.pending.pop(key))
+        for record in expired:
+            record['client'].close()
 
     def send(self, snapshot):
         login_id, phone = snapshot['id'], snapshot['phone']
@@ -47,7 +53,8 @@ class StarDaySmsLogin:
             raise StarDayAuthError('该账号缺少有效的手机号。','INVALID_PHONE',400)
         with self.cache.account_lock(login_id):
             self._prune_expired()
-            previous = self.pending.get(login_id)
+            with self.lock:
+                previous = self.pending.get(login_id)
             if previous and self.now()-previous['sent_at'] < 60:
                 return {'sent':previous['sent'],'retry_after':max(1,int(60-self.now()+previous['sent_at'])),
                         'message':'验证码已发送，请勿重复获取。' if previous['sent'] else '上次发送结果未确认，请先检查短信，稍后再获取。'}
@@ -57,7 +64,8 @@ class StarDaySmsLogin:
             client.headers.update({**AJAX_HEADERS, 'User-Agent':WEB_UA})
             # Reserve before HTTP: a timeout can occur after the SMS was sent.
             record = {'client':client,'phone':phone,'sent_at':self.now(),'sent':False}
-            self.pending[login_id] = record
+            with self.lock:
+                self.pending[login_id] = record
             self._request(client,'/new/cmpSmsSend.action',{'phone':encrypt_sms_phone(phone,int(self.now()*1000)),'sspId':'75628'})
             record['sent'] = True
             return {'sent':True,'retry_after':60,'message':'验证码已发送到 '+phone[:3]+'****'+phone[-4:]+'。'}
@@ -68,7 +76,8 @@ class StarDaySmsLogin:
         login_id, phone = snapshot['id'], snapshot['phone']
         with self.cache.account_lock(login_id):
             self._prune_expired()
-            record = self.pending.get(login_id)
+            with self.lock:
+                record = self.pending.get(login_id)
             if not record or record['phone'] != phone or self.now()-record['sent_at'] > 600:
                 raise StarDayAuthError('请先向该账号获取新的验证码。','SMS_REQUIRED',400)
             client = record['client']
@@ -76,12 +85,24 @@ class StarDaySmsLogin:
             if not any(c.name == 'access_token' and c.value for c in client.cookies.jar):
                 raise StarDayAuthError('认证响应缺少星动日凭据，请稍后重试。','AUTH_FORMAT')
             saved = self.cache.save(login_id,phone,client,source='sms')
-            self.pending.pop(login_id)
+            with self.lock:
+                self.pending.pop(login_id, None)
             if not self.cache.retain(login_id,saved,client):
                 client.close()
             return {'message':'星动日短信登录成功，活动凭据已保存。'}
 
     def forget(self, login_id):
         with self.cache.account_lock(login_id):
-            record = self.pending.pop(login_id,None)
+            with self.lock:
+                record = self.pending.pop(login_id,None)
             if record:record['client'].close()
+
+    def close(self):
+        with self.lock:
+            records = list(self.pending.values())
+            self.pending.clear()
+        for record in records:
+            try:
+                record['client'].close()
+            except Exception:
+                logging.getLogger(__name__).exception('关闭星动日短信会话失败')

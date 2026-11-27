@@ -59,13 +59,22 @@ class MobileRightsManager:
         self.cache = cache or CredentialCache(storage)
         self.recover,self.accept_credentials,self.connector = recover,accept_credentials,connector
         self.lock,self.contexts,self.pending = RLock(),{},{}
-        saved=storage.load_activity_data('mobile-rights') if storage else None
-        if saved is not None and (not isinstance(saved,dict) or set(saved)!={'tracked','attempts'}
-                                  or not isinstance(saved['tracked'],dict) or not isinstance(saved['attempts'],dict)):
-            raise LoginStorageError('移动权益本机记录格式异常，已保留原数据。')
-        self.data=saved or {'tracked':{},'attempts':{}}
+        self.load_error = ''
+        self.data = {'tracked': {}, 'attempts': {}}
+        if storage is not None:
+            try:
+                saved = storage.load_activity_data('mobile-rights')
+                if saved is not None:
+                    if (not isinstance(saved, dict) or set(saved) != {'tracked', 'attempts'}
+                            or not isinstance(saved['tracked'], dict) or not isinstance(saved['attempts'], dict)):
+                        raise ValueError('移动权益本机记录格式异常，已保留原数据。')
+                    self.data = saved
+            except (LoginStorageError, ValueError) as error:
+                self.load_error = str(error)
 
     def _save(self, data=None):
+        if self.load_error:
+            raise LoginStorageError(self.load_error)
         if data is None:data=self.data
         if self.storage:self.storage.save_activity_data('mobile-rights',data)
         self.data=data
@@ -129,28 +138,50 @@ class MobileRightsManager:
 
     def _before_claim(self,login_id,order):
         with self.lock:
-            attempts=self.data['attempts'].setdefault(login_id,{})
-            if order in attempts:raise MobileRightsError('此权益已提交领取，请先核对官方进度。','RIGHTS_ALREADY_SUBMITTED',409)
-            attempts[order]={'status':'unknown','message':'领取请求已发出，请核对官方结果。'}
-            self._save()
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
+            if order in self.data['attempts'].get(login_id,{}):
+                raise MobileRightsError('此权益已提交领取，请先核对官方进度。','RIGHTS_ALREADY_SUBMITTED',409)
+            updated=deepcopy(self.data)
+            updated['attempts'].setdefault(login_id,{})[order]={'status':'unknown','message':'领取请求已发出，请核对官方结果。'}
+            self._save(updated)
 
     def _finish_claim(self,login_id,order,result):
         with self.lock:
-            attempts=self.data['attempts'].setdefault(login_id,{})
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
+            updated=deepcopy(self.data)
+            attempts=updated['attempts'].setdefault(login_id,{})
             if result is None:attempts.pop(order,None)
             else:attempts[order]=deepcopy(result)
-            self._save()
+            self._save(updated)
+
+    def verification_busy(self,login_id):
+        with self.lock:
+            context=self.contexts.get(login_id)
+            return bool(context and (context.writing or context.youth._selected is not None))
 
     def busy_login(self,login_id):
         with self.lock:
-            context=self.contexts.get(login_id)
-            return login_id in self.pending or bool(context and (context.writing or context.youth._selected is not None))
+            return login_id in self.pending or self.verification_busy(login_id)
 
     def forget(self,login_id):
         with self.lock:
             context=self.contexts.pop(login_id,None)
             if context:context.retired=True
-            self.data['tracked'].pop(login_id,None);self.data['attempts'].pop(login_id,None);self._save()
+            if self.load_error:
+                if context and not context.active:
+                    context.close()
+                raise LoginStorageError(self.load_error)
+            updated=deepcopy(self.data)
+            updated['tracked'].pop(login_id,None)
+            updated['attempts'].pop(login_id,None)
+            try:
+                self._save(updated)
+            except LoginStorageError:
+                if context and not context.active:
+                    context.close()
+                raise
         if context and not context.active:context.close()
         self.cache.forget(login_id,scope=SCOPE)
 
@@ -259,8 +290,12 @@ class MobileRightsManager:
         if not result['complete']:
             raise MobileRightsError('本月权益尚未查全，确认未发放后才能移除记录。','RIGHTS_QUERY_INCOMPLETE',409)
         with self.lock:
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
             names=[value for value in self.data['tracked'].get(login_id,[]) if value!=name]
-            self.data['tracked'][login_id]=names;self._save()
+            updated=deepcopy(self.data)
+            updated['tracked'][login_id]=names
+            self._save(updated)
             return {'tracked':names}
 
 

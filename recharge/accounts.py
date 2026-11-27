@@ -8,19 +8,12 @@ from pathlib import Path
 
 from .cmcc import ActivityClient, ActivityError, ROOT
 from workspace.accounts.storage import LoginStorageError
+from workspace.file_security import atomic_write_json
 from runtime_paths import RECHARGE_DATA_DIR
 
 
 def atomic_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f'{path.name}.{uuid.uuid4().hex}.tmp')
-    try:
-        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
-        temporary.replace(path)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
+    atomic_write_json(Path(path), value, indent=2, trailing_newline=False, private=True)
 
 
 class Account:
@@ -28,7 +21,21 @@ class Account:
         self.id, self.name, self.client = account_id, name, client
         self.cached = {'authenticated': False, 'mode': client.mode}
         self.error = ''
-        self.pool_login_id = ''
+        self._pool_login_id = ''
+        if client is not None:
+            client.account_id = account_id
+            if not getattr(client, 'pool_login_id', ''):
+                client.pool_login_id = ''
+
+    @property
+    def pool_login_id(self):
+        return self._pool_login_id
+
+    @pool_login_id.setter
+    def pool_login_id(self, value):
+        self._pool_login_id = value or ''
+        if self.client is not None:
+            self.client.pool_login_id = self._pool_login_id
 
     def snapshot(self):
         return {'id': self.id, 'name': self.name, 'mode': self.client.mode,

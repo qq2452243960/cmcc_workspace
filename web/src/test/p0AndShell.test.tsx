@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getPageContext, setRuntimePageContext } from '../core/meta';
@@ -211,13 +211,27 @@ describe('Persistent shell SPA navigation', () => {
     // Clicking a route omitted from spaRoutes (rolled back to legacy) must NOT be SPA-intercepted
     const checkinLink = document.querySelector<HTMLAnchorElement>('.ant-menu a[href="/checkin"]');
     expect(checkinLink).not.toBeNull();
-    const checkinEvent = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
-    checkinLink!.dispatchEvent(checkinEvent);
-    expect(checkinEvent.defaultPrevented).toBe(false);
+    let spaIntercepted: boolean | null = null;
+    const stopJsdomNavigation = (event: MouseEvent) => {
+      spaIntercepted = event.defaultPrevented;
+      event.preventDefault();
+    };
+    window.addEventListener('click', stopJsdomNavigation, { once: true });
+    try {
+      const checkinEvent = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+      act(() => {
+        checkinLink!.dispatchEvent(checkinEvent);
+      });
+    } finally {
+      window.removeEventListener('click', stopJsdomNavigation);
+    }
+    expect(spaIntercepted).toBe(false);
 
     // Browser back via popstate returns to StubHome without remounting Sider
     window.history.replaceState(null, '', '/');
-    window.dispatchEvent(new PopStateEvent('popstate'));
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
     await waitFor(() => {
       expect(screen.getByText('STUB_HOME_CONTENT')).toBeInTheDocument();
       expect(getPageContext().routeKey).toBe('home');

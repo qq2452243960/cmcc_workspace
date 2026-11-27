@@ -15,7 +15,7 @@
   const activeCancelOrder = () => (paymentOrder && orderPayable) ? paymentOrder : lockedOrderId;
   let useItem = null, relogin = null, useRecheck = null;
   const loginRequiredCodes = ['ALIPAY_RELOGIN_REQUIRED','APP_LOGIN_REQUIRED','APP_SESSION_EXPIRED','COUPON_LOGIN_REQUIRED','500003','531022'];
-  let exchangeRiskToken = '', riskSdk = null;
+  let exchangeRiskToken = '', abortRisk = null;
   let successToastTimer = null;
   const reminderQueries = new Map();
   let reminderCounts = {};
@@ -385,7 +385,7 @@
   function closeUse(force=false){
     if(useConfirming&&!force)return;
     const refreshAfter=useSubmitted;
-    ++useGeneration;useOperation=null;useItem=null;useBusy=false;useConfirming=false;useSubmitted=false;relogin=null;useRecheck=null;
+    ++useGeneration;if(abortRisk){abortRisk();abortRisk=null;}useOperation=null;useItem=null;useBusy=false;useConfirming=false;useSubmitted=false;relogin=null;useRecheck=null;
     exchangeRiskToken='';
     $('coupons-use-relogin').hidden=true;
     captchaToken='';captchaRequired=false;$('coupons-use-verification').hidden=true;$('coupons-use-captcha').replaceChildren();
@@ -424,6 +424,7 @@
     const frame=node('iframe');
     frame.src='/static/coupon-captcha.html'+(challenge?'?'+new URLSearchParams(challenge):'');
     frame.title=paymentOrder?'支付宝支付前的官方验证':'中国移动官方验证';
+    frame.setAttribute('sandbox','allow-scripts allow-same-origin');
     $('coupons-use-captcha').replaceChildren(frame);
   }
 
@@ -457,10 +458,6 @@
       renderUseMeta(item,accountId,prepared);
       renderUseDetails({...item,name:prepared.coupon_name||item.name,use_kind:prepared.kind},prepared.description||item.description);
       const redemption=redemptionKinds.has(prepared.kind);
-      if(redemption){
-        await loadExchangeRiskSdk();
-        if(generation!==useGeneration)return;
-      }
       $('coupons-use-sms-field').hidden=!prepared.requires_sms;$('coupons-use-code').required=prepared.requires_sms;
       $('coupons-use-charge-field').hidden=prepared.kind!=='recharge';$('coupons-use-charge').required=prepared.kind==='recharge';
       const best=prepared.choices[0];
@@ -514,15 +511,11 @@
       if(redemptionKinds.has(useOperation.kind)){
         const verified=await api('/api/coupons/use/confirm',{...payload,prepare_risk:true});
         if(generation!==useGeneration)return;
-        if(verified.state!=='risk_required')throw new Error('官方用券步骤未完成，请重新打开用券窗口。');
-        exchangeRiskToken=await prepareExchangeRisk(verified.sdk_server);
+        if(verified.state!=='risk_required'||!verified.sdk_server)throw new Error('官方用券步骤未完成，请重新打开用券窗口。');
+        const risk=await prepareExchangeRisk(verified.sdk_server);
         if(generation!==useGeneration)return;
-        const lid=document.cookie.match(/(?:^|;\s*)_zw_kvani5r=([^;]*)/);
-        if(!lid?.[1]){
-          const error=new Error('官方用券校验未完成，请重试；已通过的短信校验会保留。');
-          error.code='RISK_INITIALIZATION_FAILED';throw error;
-        }
-        Object.assign(payload,{risk_token:exchangeRiskToken,risk_lid:lid[1]});
+        exchangeRiskToken=risk.token;
+        Object.assign(payload,{risk_token:risk.token,risk_lid:risk.lid});
       }
       const result=await api('/api/coupons/use/confirm',payload);
       if(generation!==useGeneration)return;
@@ -795,32 +788,89 @@
     if(!copied){field.focus();field.select();}
   });
 
-  function loadExchangeRiskSdk(){
-    if(!riskSdk)riskSdk=new Promise((resolve,reject)=>{
-      const script=node('script');script.src='/coupon-verification/wallet/index-private-web_a54cc0c.js';
-      script.onload=resolve;script.onerror=()=>{riskSdk=null;reject(new Error('官方用券组件加载失败，请重新打开用券窗口。'));};
-      document.head.append(script);
-    });
-    return riskSdk;
+  const riskServerRe=/^\/coupon-verification\/wallet\/udid\/c1(?:\?[^#\s]*)?$/;
+  function isSameOriginEvent(event){
+    try{
+      if(typeof Origin==='function'&&typeof Origin.from==='function'){
+        let sender;
+        try{sender=Origin.from(event);}catch{sender=Origin.from(event.origin);}
+        return sender.isSameOrigin(Origin.from(window));
+      }
+    }catch{return false;}
+    return event.origin!=='null'&&event.origin===location.origin;
+  }
+  function createRiskRequestId(){
+    if(typeof crypto!=='undefined'&&typeof crypto.randomUUID==='function')return crypto.randomUUID();
+    return 'risk-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,12);
   }
 
   function prepareExchangeRisk(server){
     $('coupons-use-message').textContent='正在获取官方用券校验凭据…';$('coupons-use-message').hidden=false;
+    if(typeof server!=='string'||!riskServerRe.test(server)){
+      const error=new Error('官方用券步骤未完成，请重新打开用券窗口。');
+      error.code='RISK_INITIALIZATION_FAILED';
+      return Promise.reject(error);
+    }
+    if(abortRisk){abortRisk();abortRisk=null;}
     return new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>reject(new Error('官方用券校验超时，请重试；已通过的短信校验会保留。')),40000);
-      loadExchangeRiskSdk().then(()=>window._zw.ConstID({
-        appId:'e1f92650d20263d38dbe327e7237f516',server:location.origin+server,cache:false
-      },(error,token)=>{
+      const requestId=createRiskRequestId();
+      const frame=node('iframe');
+      frame.src='/static/coupon-risk.html';
+      frame.title='官方用券安全校验';
+      frame.setAttribute('sandbox','allow-scripts allow-same-origin');
+      frame.setAttribute('aria-hidden','true');
+      frame.style.display='none';
+      let settled=false,started=false;
+      const cleanup=()=>{
         clearTimeout(timer);
-        if(error||typeof token!=='string'||!token)reject(new Error('官方用券校验未完成，请重试；已通过的短信校验会保留。'));
-        else resolve(token);
-      })).catch(error=>{clearTimeout(timer);reject(error);});
-    }).catch(error=>{error.code='RISK_INITIALIZATION_FAILED';throw error;});
+        if(typeof window.removeEventListener==='function')window.removeEventListener('message',onMessage);
+        frame.onload=null;frame.onerror=null;
+        if(typeof frame.remove==='function')frame.remove();
+        if(abortRisk===cancel)abortRisk=null;
+      };
+      const fail=message=>{
+        if(settled)return;
+        settled=true;cleanup();
+        const error=new Error(message);error.code='RISK_INITIALIZATION_FAILED';
+        reject(error);
+      };
+      const start=()=>{
+        if(settled||started)return;
+        const target=frame.contentWindow;
+        if(!target||typeof target.postMessage!=='function')return;
+        started=true;
+        if(location.origin&&location.origin!=='null'){
+          target.postMessage({type:'coupon-risk-start',requestId,sdkServer:server},location.origin);
+        }
+      };
+      const cancel=()=>fail('官方用券校验已取消。');
+      const onMessage=event=>{
+        if(settled||!frame.contentWindow||event.source!==frame.contentWindow||!isSameOriginEvent(event))return;
+        const payload=event.data;
+        if(!payload||typeof payload!=='object')return;
+        if(payload.type==='coupon-risk-ready'){start();return;}
+        if(payload.type!=='coupon-risk-result'||payload.requestId!==requestId)return;
+        if(typeof payload.error==='string'&&payload.error){fail(payload.error);return;}
+        const {token,lid}=payload;
+        if(typeof token!=='string'||!token||token.length>8192||/[\r\n;]/.test(token)
+          ||typeof lid!=='string'||!lid||lid.length>8192||/[\r\n;]/.test(lid)){
+          fail('官方用券校验未完成，请重试；已通过的短信校验会保留。');return;
+        }
+        settled=true;cleanup();
+        resolve({token,lid});
+      };
+      const timer=setTimeout(()=>fail('官方用券校验超时，请重试；已通过的短信校验会保留。'),40000);
+      abortRisk=cancel;
+      frame.onload=()=>start();
+      frame.onerror=()=>fail('官方用券组件加载失败，请重新打开用券窗口。');
+      window.addEventListener('message',onMessage);
+      document.body.append(frame);
+    });
   }
 
   window.addEventListener('message',event=>{
     const frame=$('coupons-use-captcha').querySelector('iframe');
-    if(useBusy||!captchaRequired||!frame||event.source!==frame.contentWindow||event.origin!==location.origin)return;
+    if(useBusy||!captchaRequired||!frame||event.source!==frame.contentWindow||event.origin==='null'||event.origin!==location.origin)return;
     if(event.data?.type==='coupon-captcha-success'&&typeof event.data.token==='string'&&event.data.token.length>0&&event.data.token.length<=4096){
       captchaToken=event.data.token;captchaRequired=false;
       $('coupons-use-verification').hidden=true;$('coupons-use-captcha').replaceChildren();

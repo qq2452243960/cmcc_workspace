@@ -57,7 +57,7 @@ class LingxiScheduler:
         self.prepare,self.send,self.account_info=prepare,send,account_info
         self.storage=storage;self.now=now or (lambda:datetime.now(SHANGHAI))
         self.lock=threading.RLock();self.jobs={};self.workers={};self.cancellations={}
-        self.shutdown_event=threading.Event();self.thread=None;self.warning='';self.load_error=''
+        self.shutdown_event=threading.Event();self.wake=threading.Event();self.thread=None;self.warning='';self.load_error=''
         self.condition=threading.Condition(self.lock)
         self.concurrency=256;self.running_requests=0;self.pending=deque();self.dispatcher=None
         if storage is not None:
@@ -157,6 +157,7 @@ class LingxiScheduler:
                 try:self.storage.save_lingxi_tasks(new)
                 except LoginStorageError as error:raise TaskError(str(error),503) from error
             for job in new:self.jobs[job['id']]=job
+        self.wake.set()
         return [job['id'] for job in new]
 
     def adjust_batch(self,data):
@@ -182,6 +183,7 @@ class LingxiScheduler:
                 try:self.storage.save_lingxi_tasks(updated)
                 except LoginStorageError as error:raise TaskError(str(error),503) from error
             for job in updated:self.jobs[job['id']]=job
+        self.wake.set()
         return ids
 
     def stop(self,task_id):
@@ -214,6 +216,7 @@ class LingxiScheduler:
                 job['state']='stopping' if task_id in self.workers else 'cancelled'
                 job['message']='已停止后续发送，正在接收的回复将保留' if task_id in self.workers else '已停止'
                 job['updated_at']=self.now().isoformat();self._persist_locked(job);stopped.append(task_id)
+        self.wake.set()
         return stopped
 
     def cancel_login(self,login_id):
@@ -241,6 +244,7 @@ class LingxiScheduler:
                 try:self.storage.delete_lingxi_tasks(ids)
                 except LoginStorageError as error:raise TaskError(str(error),503) from error
             for task_id in ids:self.jobs.pop(task_id)
+        self.wake.set()
         return ids
 
     def busy_login(self,login_id):
@@ -333,6 +337,7 @@ class LingxiScheduler:
                 summary=failure_message if failure_message and succeeded==0 and not cancel.is_set() and not self.shutdown_event.is_set() else f'本轮收到 {succeeded}/{job["repeat_count"]} 次完整回复'
                 try:self._finish_locked(job,state,summary)
                 finally:self.workers.pop(task_id,None);self.cancellations.pop(task_id,None)
+            self.wake.set()
 
     def _dispatch(self):
         while True:
@@ -393,16 +398,37 @@ class LingxiScheduler:
                 finally:
                     self.running_requests-=1;self.condition.notify_all();done.set()
 
+    def _idle_interval(self):
+        if self.shutdown_event.is_set():
+            return 0.0
+        now=self.now()
+        nearest=None
+        with self.lock:
+            for job in self.jobs.values():
+                if not job.get('enabled') or job['id'] in self.workers:
+                    continue
+                target=parse_time(job['next_run_at'])
+                delta=(target-now).total_seconds()
+                if delta<=35.0:
+                    return 0.2
+                if nearest is None or delta<nearest:
+                    nearest=delta
+        if nearest is None:
+            return 5.0
+        return min(max(0.2,nearest-30.0),5.0)
+
     def start(self):
         if self.thread and self.thread.is_alive():return
         self.thread=threading.Thread(target=self._loop,daemon=True,name='lingxi-scheduler');self.thread.start()
 
     def _loop(self):
         while not self.shutdown_event.is_set():
+            self.wake.clear()
             try:self.tick()
             except Exception:self.warning='任务维护暂时失败，请检查本地服务和数据库。'
-            self.shutdown_event.wait(.2)
+            if self.shutdown_event.is_set():break
+            self.wake.wait(self._idle_interval())
 
     def shutdown(self):
         with self.condition:
-            self.shutdown_event.set();self.condition.notify_all()
+            self.shutdown_event.set();self.wake.set();self.condition.notify_all()

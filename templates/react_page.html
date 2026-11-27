@@ -12,6 +12,9 @@
   <meta name="workspace-network" content="{{ workspace_network() | tojson | forceescape }}">
   {% endif %}
   {% endif %}
+  {% if workspace_csrf_token is defined %}
+  <meta name="workspace-csrf-token" content="{{ workspace_csrf_token() }}">
+  {% endif %}
   <meta name="workspace-csp-nonce" content="{{ csp_nonce }}">
   <meta name="workspace-page" content="{{ page_context | tojson | forceescape }}">
   <script src="/static/theme.js"></script>

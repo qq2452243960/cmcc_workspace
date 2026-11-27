@@ -7,6 +7,26 @@ import re
 import secrets
 from threading import RLock
 import time
+from weakref import WeakValueDictionary
+
+
+class _WeakRLock:
+    __slots__ = ('_lock', '__weakref__')
+
+    def __init__(self):
+        self._lock = RLock()
+
+    def __enter__(self):
+        return self._lock.__enter__()
+
+    def __exit__(self, exc_type, exc, tb):
+        return self._lock.__exit__(exc_type, exc, tb)
+
+    def acquire(self, *args, **kwargs):
+        return self._lock.acquire(*args, **kwargs)
+
+    def release(self):
+        return self._lock.release()
 
 
 def token_expiry(token):
@@ -24,16 +44,34 @@ def token_expiry(token):
 class CredentialCache:
     def __init__(self, storage=None, *, now=time.time):
         self.storage, self.now = storage, now
-        self.entries, self.locks, self.lock = {}, {}, RLock()
+        self.entries, self.locks, self.lock = {}, WeakValueDictionary(), RLock()
         self.failures = {}
+        self._global_gen = 0
+        self._login_gen = {}
+        self._scope_gen = {}
+        self._key_gen = {}
 
     @staticmethod
     def account(snapshot):
         return snapshot.get('id') or snapshot['phone']
 
     def _key_lock(self, scope, login_id):
+        key = (scope, login_id)
         with self.lock:
-            return self.locks.setdefault((scope,login_id),RLock())
+            lock = self.locks.get(key)
+            if lock is None:
+                lock = _WeakRLock()
+                self.locks[key] = lock
+            return lock
+
+    def _forget_token(self, scope, login_id):
+        with self.lock:
+            return (
+                self._global_gen,
+                self._login_gen.get(login_id, 0),
+                self._scope_gen.get(scope, 0),
+                self._key_gen.get((scope, login_id), 0),
+            )
 
     def peek(self, scope, snapshot):
         """Read the bound record for maintenance, including its known expiry."""
@@ -53,6 +91,7 @@ class CredentialCache:
     def install(self,scope,snapshot,client,data,*,expiry_cookies,expected_generation=None,replace_identity=True):
         """Atomically apply a separately verified identity, retaining old data on conflict."""
         key=scope,self.account(snapshot)
+        gen=self._forget_token(*key)
         with self._key_lock(*key):
             previous=self.peek(scope,snapshot)
             if (previous['generation'] if previous else None)!=expected_generation:
@@ -64,20 +103,52 @@ class CredentialCache:
                 'expires_at':self._expiry(cookies,{},expiry_cookies),'expiry_cookies':list(expiry_cookies),
                 'generation':previous['generation'] if previous and not replace_identity else secrets.token_hex(12),
                 'created_at':previous['created_at'] if previous and not replace_identity else self.now()}
-            if self.storage:self.storage.save_credentials(*key,saved)
             with self.lock:
+                if self._forget_token(*key)!=gen:
+                    return None
+                if self.storage:self.storage.save_credentials(*key,saved)
                 self.entries[key]=saved
                 self.failures.pop(key,None)
             return deepcopy(saved)
 
     def discard(self,scope,snapshot,*,expected_generation):
         key=scope,self.account(snapshot)
-        with self._key_lock(*key):
+        with self._key_lock(*key), self.lock:
             saved=self.peek(scope,snapshot)
             if saved is None or saved['generation']!=expected_generation:return False
             if self.storage:self.storage.delete_credentials(login_id=key[1],scope=scope)
-            with self.lock:self.entries.pop(key,None)
+            self.entries.pop(key,None)
             return True
+
+    def clone_scope(self, source_scope, target_scope, snapshot):
+        """Copy an existing valid credential from source_scope to target_scope unless forgotten."""
+        login_id = self.account(snapshot)
+        key = target_scope, login_id
+        with self.lock:
+            gen = self._forget_token(*key)
+            source_gen = self._forget_token(source_scope, login_id)
+        with self._key_lock(*key):
+            if self._forget_token(*key) != gen:
+                return None
+            existing = self.load(target_scope, snapshot)
+            if existing is not None:
+                return existing
+            if self._forget_token(source_scope, login_id) != source_gen:
+                return None
+            source = self.load(source_scope, snapshot)
+            if source is None:
+                return None
+            with self.lock:
+                if self._forget_token(*key) != gen or self._forget_token(source_scope, login_id) != source_gen:
+                    return None
+                current_source = self.entries.get((source_scope, login_id))
+                if current_source is None or current_source['generation'] != source['generation']:
+                    return None
+                if self.storage:
+                    self.storage.save_credentials(*key, source)
+                self.entries[key] = source
+                self.failures.pop(key, None)
+                return deepcopy(source)
 
     @staticmethod
     def _expiry(cookies, headers, names=None, excluded=None):
@@ -93,28 +164,32 @@ class CredentialCache:
         """Coalesce bootstrap only; each caller keeps its own operation session."""
         key = scope,self.account(snapshot)
         requested_at = time.monotonic()
+        gen = self._forget_token(*key)
         with self._key_lock(*key):
             if expiry_cookies is not None or expiry_excluded_cookies is not None:
                 with self.lock:
-                    if key not in self.entries:self.entries[key]=self.storage.load_credentials(*key) if self.storage else None
-                    previous=self.entries[key]
-                    policy={}
-                    if expiry_cookies is not None:policy['expiry_cookies']=list(expiry_cookies)
-                    if expiry_excluded_cookies is not None:policy['expiry_excluded_cookies']=list(expiry_excluded_cookies)
-                    if previous and previous['phone']==snapshot['phone'] and any(previous.get(k)!=v for k,v in policy.items()):
-                        previous={**previous,**policy}
-                        previous['expires_at']=self._expiry(previous['cookies'],previous['headers'],
-                            previous.get('expiry_cookies'),previous.get('expiry_excluded_cookies'))
-                        if self.storage:self.storage.save_credentials(*key,previous)
-                        self.entries[key]=previous
+                    if self._forget_token(*key) == gen:
+                        if key not in self.entries:self.entries[key]=self.storage.load_credentials(*key) if self.storage else None
+                        previous=self.entries[key]
+                        policy={}
+                        if expiry_cookies is not None:policy['expiry_cookies']=list(expiry_cookies)
+                        if expiry_excluded_cookies is not None:policy['expiry_excluded_cookies']=list(expiry_excluded_cookies)
+                        if previous and previous['phone']==snapshot['phone'] and any(previous.get(k)!=v for k,v in policy.items()):
+                            previous={**previous,**policy}
+                            previous['expires_at']=self._expiry(previous['cookies'],previous['headers'],
+                                previous.get('expiry_cookies'),previous.get('expiry_excluded_cookies'))
+                            if self.storage:self.storage.save_credentials(*key,previous)
+                            self.entries[key]=previous
             saved = self.load(scope,snapshot)
             if not saved and aliases:
-                compatible = [value for alias in aliases if alias != scope
-                              if (value := self.load(alias, snapshot))]
-                if compatible:
-                    saved = max(compatible, key=lambda value: value['created_at'])
-                    if self.storage:self.storage.save_credentials(*key,saved)
-                    with self.lock:self.entries[key] = deepcopy(saved)
+                with self.lock:
+                    compatible = [value for alias in aliases if alias != scope
+                                  if (value := self.load(alias, snapshot))]
+                    if compatible:
+                        saved = max(compatible, key=lambda value: value['created_at'])
+                        if self._forget_token(*key) == gen:
+                            if self.storage:self.storage.save_credentials(*key,saved)
+                            self.entries[key] = deepcopy(saved)
             if saved:
                 client.headers.update(saved['headers'])
                 for value in saved['cookies']:
@@ -125,15 +200,17 @@ class CredentialCache:
                         value['path'],value.get('path_specified',True),
                         value['secure'],value['expires'],value['expires'] is None,None,None,value.get('rest',{})))
             else:
-                failed = self.failures.get(key)
+                with self.lock:
+                    failed = self.failures.get(key)
                 if failed and failed[0] >= requested_at:
                     raise failed[1]
                 try:
                     data = initialize()
                 except Exception as error:
-                    self.failures[key] = time.monotonic(),error
+                    with self.lock:
+                        if self._forget_token(*key) == gen:
+                            self.failures[key] = time.monotonic(),error
                     raise
-                self.failures.pop(key,None)
                 cookies = [{'name':c.name,'value':c.value,'domain':c.domain,'path':c.path,'secure':c.secure,
                             'domain_specified':c.domain_specified,'domain_initial_dot':c.domain_initial_dot,
                             'path_specified':c.path_specified,'expires':c.expires,'rest':c._rest} for c in client.cookies.jar]
@@ -144,8 +221,11 @@ class CredentialCache:
                 if expiry_cookies is not None:saved['expiry_cookies']=list(expiry_cookies)
                 if expiry_excluded_cookies is not None:saved['expiry_excluded_cookies']=list(expiry_excluded_cookies)
                 # Do not invent a lifetime for opaque tokens or session cookies.
-                if self.storage:self.storage.save_credentials(*key,saved)
-                with self.lock:self.entries[key] = saved
+                with self.lock:
+                    if self._forget_token(*key) == gen:
+                        self.failures.pop(key,None)
+                        if self.storage:self.storage.save_credentials(*key,saved)
+                        self.entries[key] = saved
             client._credential_binding = (scope,snapshot,initialize,tuple(headers),saved['generation'])
             client._credential_expiry_cookies=saved.get('expiry_cookies')
             client._credential_expiry_excluded_cookies=saved.get('expiry_excluded_cookies')
@@ -196,6 +276,15 @@ class CredentialCache:
 
     def forget(self, login_id=None, *, scope=None):
         with self.lock:
+            if login_id is None and scope is None:
+                self._global_gen += 1
+            elif login_id is not None and scope is None:
+                self._login_gen[login_id] = self._login_gen.get(login_id, 0) + 1
+            elif login_id is None and scope is not None:
+                self._scope_gen[scope] = self._scope_gen.get(scope, 0) + 1
+            else:
+                key = (scope, login_id)
+                self._key_gen[key] = self._key_gen.get(key, 0) + 1
             if self.storage:self.storage.delete_credentials(login_id=login_id,scope=scope)
             self.entries = {key:value for key,value in self.entries.items()
                             if not ((login_id is None or key[1] == login_id) and (scope is None or key[0] == scope))}

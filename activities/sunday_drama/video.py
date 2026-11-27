@@ -1,8 +1,5 @@
 """Real CMLIVE playback for the official five-minute video task."""
-import os
 from datetime import datetime, timedelta
-import subprocess
-import time
 from urllib.parse import urlsplit, parse_qs
 
 from features.checkin.client import CheckinError

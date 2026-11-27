@@ -3,15 +3,19 @@ from datetime import datetime, timedelta
 from email.message import Message
 from http.cookiejar import Cookie
 import json
+from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from activities.coc_client import CocError
 from activities import net_age_protocol
 from workspace.accounts.credentials import CredentialCache
+from workspace.accounts.storage import DatabaseLoginStorage
 from workspace.http_transport import requests
-from features.net_age.service import AI_IDS, APP_ENTRY, BIRTH_IDS, CHANNEL, ENTRY, FLOW_CODES, FLOW_IDS, MEMBER_ALREADY_CLAIMED, MEMBER_HISTORY_IDS, MEMBER_ID, PAGE_ID, WASM_PROFILE, NetAge, NetAgeClient, _config, _wrong_sms
+from features.net_age.service import AI_IDS, APP_ENTRY, BIRTH_IDS, CHANNEL, ENTRY, FLOW_CODES, FLOW_IDS, MEMBER_ALREADY_CLAIMED, MEMBER_HISTORY_IDS, MEMBER_ID, PAGE_ID, WASM_PROFILE, NetAge, NetAgeClient, Verification, _config, _wrong_sms
 from recharge.cmcc import SHANGHAI
 from workspace.accounts.login import AppLoginSession
 
@@ -1427,6 +1431,229 @@ class NetAgeTests(unittest.TestCase):
             self.assertNotIn(sensitive, str(record))
             self.assertNotIn(sensitive, result['message'])
         client.client.post.assert_called_once()
+
+    def test_probe_flow_persists_sanitized_crypto_exchange_to_real_storage(self):
+        with TemporaryDirectory() as folder:
+            db_path = Path(folder) / 'accounts.sqlite3'
+            storage = DatabaseLoginStorage(db_path)
+            snapshot = {'id': 'acct-probe', 'phone': '13800138000', 'cookie': 'JSESSIONID=raw-app-jsid; UID=raw-app-uid'}
+            service = NetAge(lambda _: snapshot, lambda: [snapshot], None, storage, None, now=lambda: self.now)
+
+            client = NetAgeClient(lambda: snapshot, None, None, member=True)
+            client.snapshot = snapshot
+            client.user = {'provinceCode': '851', 'userId': 'official-user'}
+            cookies = requests.Cookies()
+            cookies.set('User-Token', 'raw-cookie-user-token', domain='dev.coc.10086.cn', path='/')
+            cookies.set('RiskToken', 'raw-cookie-risk-token', domain='dev.coc.10086.cn', path='/')
+            cookies.set('JSESSIONID', 'raw-cookie-jsessionid', domain='dev.coc.10086.cn', path='/')
+            cookies.set('UID', 'raw-cookie-uid', domain='dev.coc.10086.cn', path='/')
+            session = Mock(
+                headers={
+                    'User-Agent': 'test-agent',
+                    'Cookie': 'User-Token=raw-header-cookie-ut; JSESSIONID=raw-header-jsid',
+                    'User-Token': 'raw-header-user-token',
+                    'Authorization': 'Bearer raw-auth-secret',
+                },
+                cookies=cookies,
+                net_age_transport_profile='member-h5-test',
+                close=Mock(),
+            )
+            response = Mock(
+                status_code=200,
+                headers={'Set-Cookie': 'RiskToken=raw-set-cookie-risk; Path=/; HttpOnly', 'trace-id': 'probe-trace-1'},
+            )
+            response.json.return_value = {'code': '1000009990', 'message': '图验校验成功，短信验证码校验失败！'}
+            session.post.return_value = response
+            client.client = session
+
+            def fake_wheel_request(_payload, _env, _encrypt):
+                client.last_wheel_exchange['device'] = {
+                    'request': {'cocEnContent': 'cipher-gdt'},
+                    'headers': {'coc-aurora': 'raw-gdt-aurora', 'Cookie': 'JSESSIONID=raw-gdt-jsid'},
+                    'response': {'code': '0', 'token': 'raw-gdt-token', 'phone': '13800138000'},
+                    'trace_id': 'probe-gdt-trace',
+                }
+                client.last_wheel_diagnostic = {'runtime': 'python', 'body_length': 16}
+                return {'cocEnContent': 'cipher-claim'}, {
+                    'coc-aurora': 'raw-aurora-secret',
+                    'coc-meteor': 'raw-meteor-secret',
+                }
+
+            rows = client.benefits(5, None, False, [], [])
+            offer = next(item for item in rows['member']['offers'] if item['id'] == 'bilibili')
+            operation = Verification(
+                id='op-probe', client=client, group='member', offer=offer, period='2026-11',
+                deadline=time.monotonic() + 300, needs_slider=True,
+                access_token='raw-slider-access-token', probe=True,
+            )
+
+            with patch.object(client, 'prepare_wheel'), patch.object(client, 'wheel_request', side_effect=fake_wheel_request):
+                result = service.probe_flow('acct-probe', operation)
+
+            self.assertTrue(result['diagnostic_only'])
+            self.assertTrue(result['passed'])
+            self.assertFalse(result['confirmed'])
+            self.assertEqual(result['trace_id'], 'probe-trace-1')
+
+            persisted = DatabaseLoginStorage(db_path).load_activity_data('net-age-crypto:acct-probe')
+            self.assertIsInstance(persisted, dict)
+            self.assertTrue(persisted['diagnostic_only'])
+            self.assertEqual(persisted['wheel_diagnostic'], {'runtime': 'python', 'body_length': 16})
+
+            dumped = json.dumps(persisted, ensure_ascii=False)
+            for secret in (
+                'raw-cookie-user-token', 'raw-header-user-token', 'raw-header-cookie-ut',
+                'raw-aurora-secret', 'raw-gdt-aurora', 'raw-meteor-secret',
+                '123456', 'raw-slider-access-token',
+                'raw-cookie-risk-token', 'raw-set-cookie-risk',
+                'raw-cookie-jsessionid', 'raw-header-jsid', 'raw-gdt-jsid',
+                'raw-cookie-uid', 'raw-auth-secret', 'raw-gdt-token', '13800138000',
+            ):
+                self.assertNotIn(secret, dumped)
+
+            claim = persisted['exchange']['claim']
+            self.assertEqual(claim['headers']['coc-aurora'], f"[redacted len={len('raw-aurora-secret')}]")
+            self.assertEqual(claim['headers']['coc-meteor'], f"[redacted len={len('raw-meteor-secret')}]")
+            self.assertEqual(claim['headers']['User-Token'], f"[redacted len={len('raw-header-user-token')}]")
+            self.assertEqual(claim['headers']['Cookie'],
+                             f"[redacted len={len('User-Token=raw-header-cookie-ut; JSESSIONID=raw-header-jsid')}]")
+            self.assertEqual(claim['response_headers']['Set-Cookie'],
+                             f"[redacted len={len('RiskToken=raw-set-cookie-risk; Path=/; HttpOnly')}]")
+            cookie_map = {item['name']: item['value'] for item in claim['cookies']}
+            self.assertEqual(cookie_map['User-Token'], f"[redacted len={len('raw-cookie-user-token')}]")
+            self.assertEqual(cookie_map['RiskToken'], f"[redacted len={len('raw-cookie-risk-token')}]")
+            self.assertEqual(cookie_map['JSESSIONID'], f"[redacted len={len('raw-cookie-jsessionid')}]")
+            self.assertEqual(cookie_map['UID'], f"[redacted len={len('raw-cookie-uid')}]")
+
+            ext = json.loads(persisted['exchange']['verification']['request_payload']['jsonExtParam'])
+            self.assertEqual(ext['smsCode'], f"[redacted len={len('123456')}]")
+            self.assertEqual(ext['accessToken'], f"[redacted len={len('raw-slider-access-token')}]")
+            self.assertEqual(ext['touchCode'], CHANNEL)
+
+    def test_submit_persists_sanitized_crypto_exchange_and_confirms_official_order(self):
+        with TemporaryDirectory() as folder:
+            db_path = Path(folder) / 'accounts.sqlite3'
+            storage = DatabaseLoginStorage(db_path)
+            snapshot = {'id': 'acct-submit', 'phone': '13800138000', 'cookie': 'JSESSIONID=submit-app-jsid; UID=submit-app-uid'}
+            service = NetAge(lambda _: snapshot, lambda: [snapshot], None, storage, None, now=lambda: self.now)
+
+            client = NetAgeClient(lambda: snapshot, None, None, member=True)
+            client.snapshot = snapshot
+            client.user = {'provinceCode': '851', 'userId': 'official-user'}
+            cookies = requests.Cookies()
+            cookies.set('User-Token', 'submit-cookie-user-token', domain='dev.coc.10086.cn', path='/')
+            cookies.set('RiskToken', 'submit-cookie-risk-token', domain='dev.coc.10086.cn', path='/')
+            cookies.set('JSESSIONID', 'submit-cookie-jsessionid', domain='dev.coc.10086.cn', path='/')
+            cookies.set('UID', 'submit-cookie-uid', domain='dev.coc.10086.cn', path='/')
+            session = Mock(
+                headers={
+                    'User-Agent': 'test-agent',
+                    'Cookie': 'User-Token=submit-header-cookie-ut; JSESSIONID=submit-header-jsid',
+                    'User-Token': 'submit-header-user-token',
+                    'Authorization': 'Bearer submit-auth-secret',
+                },
+                cookies=cookies,
+                net_age_transport_profile='member-h5-test',
+                close=Mock(),
+            )
+            claim_response = Mock(
+                status_code=200,
+                headers={'Set-Cookie': 'RiskToken=submit-set-cookie-risk; HttpOnly', 'trace-id': 'submit-trace-1'},
+            )
+            claim_response.json.return_value = {'code': '0', 'data': {'skuCode': '2025999800006825'}}
+            order_response = Mock(status_code=200, headers={})
+            order_response.json.return_value = {
+                'code': '0',
+                'data': {
+                    'activityOrderDTO': {
+                        MEMBER_ID: [{'skuCode': '200000034558', 'createTime': '2026-11-18 12:00:00'}],
+                        MEMBER_HISTORY_IDS[1]: [],
+                    },
+                },
+            }
+            session.post.side_effect = [claim_response, order_response]
+            client.client = session
+
+            def fake_wheel_request(_payload, _env, _encrypt):
+                client.last_wheel_exchange['device'] = {
+                    'request': {'cocEnContent': 'cipher-gdt'},
+                    'headers': {'coc-aurora': 'submit-gdt-aurora', 'mobile': '13800138000'},
+                    'response': {'code': '0', 'riskToken': 'submit-gdt-risk'},
+                    'trace_id': 'submit-gdt-trace',
+                }
+                client.last_wheel_diagnostic = {'runtime': 'python', 'body_length': 24}
+                return {'cocEnContent': 'cipher-submit'}, {
+                    'coc-aurora': 'submit-aurora-secret',
+                    'coc-meteor': 'submit-meteor-secret',
+                }
+
+            rows = client.benefits(5, None, False, [], [])
+            service._record_availability('acct-submit', self.now, rows)
+            offer = next(item for item in rows['member']['offers'] if item['id'] == 'bilibili')
+
+            with patch.object(client, 'wheel_request', side_effect=fake_wheel_request):
+                result = service._submit(
+                    client, 'acct-submit', 'member', offer, '2026-11',
+                    code='839201', access='submit-slider-access-secret',
+                )
+
+            self.assertEqual(result, {'message': '官方记录已确认领取', 'confirmed': True})
+            self.assertEqual(session.post.call_count, 2)
+            self.assertTrue(session.post.call_args_list[1].args[0].endswith('activities/prize/activityOrderListNew'))
+            self.assertNotIn('member', service.submissions.get('acct-submit', {}))
+            self.assertEqual(service.available_counts({'acct-submit'}), {'acct-submit': 0})
+
+            persisted = DatabaseLoginStorage(db_path).load_activity_data('net-age-crypto:acct-submit')
+            self.assertIsInstance(persisted, dict)
+            self.assertFalse(persisted['diagnostic_only'])
+            self.assertEqual(persisted['wheel_diagnostic'], {'runtime': 'python', 'body_length': 24})
+
+            dumped = json.dumps(persisted, ensure_ascii=False)
+            for secret in (
+                '839201', 'submit-slider-access-secret',
+                'submit-aurora-secret', 'submit-gdt-aurora', 'submit-meteor-secret',
+                'submit-cookie-user-token', 'submit-header-user-token', 'submit-header-cookie-ut',
+                'submit-cookie-risk-token', 'submit-set-cookie-risk', 'submit-gdt-risk',
+                'submit-cookie-jsessionid', 'submit-header-jsid',
+                'submit-cookie-uid', 'submit-auth-secret', '13800138000',
+            ):
+                self.assertNotIn(secret, dumped)
+
+            claim = persisted['exchange']['claim']
+            cookie_map = {item['name']: item['value'] for item in claim['cookies']}
+            self.assertEqual(cookie_map['User-Token'], f"[redacted len={len('submit-cookie-user-token')}]")
+            self.assertEqual(cookie_map['RiskToken'], f"[redacted len={len('submit-cookie-risk-token')}]")
+            self.assertEqual(cookie_map['JSESSIONID'], f"[redacted len={len('submit-cookie-jsessionid')}]")
+            self.assertEqual(cookie_map['UID'], f"[redacted len={len('submit-cookie-uid')}]")
+
+            ext = json.loads(persisted['exchange']['verification']['request_payload']['jsonExtParam'])
+            self.assertEqual(ext['smsCode'], f"[redacted len={len('<provided>')}]")
+            self.assertEqual(ext['accessToken'], f"[redacted len={len('submit-slider-access-secret')}]")
+            self.assertEqual(ext['activitySkuId'], offer['sku'])
+            self.assertEqual(ext['touchCode'], CHANNEL)
+
+    def test_sanitize_exchange_handles_nested_json_cookies_and_non_json_brackets(self):
+        raw = {
+            'headers': {'COC-AURORA': 'a1', 'Coc-Meteor': 'm1', 'jsessionid': 'j1', 'UID': 'u1', 'X-Safe': 'ok'},
+            'cookies': [{'name': 'User-Token', 'value': 'secret-ut', 'meta': {'riskToken': 'rt-1'}}],
+            'nested_list': json.dumps([{'name': 'JSESSIONID', 'value': 'secret-j'}]),
+            'not_json': '[not-json-literal',
+            'brace_text': '{also-not-json',
+        }
+        sanitized = self.service._sanitize_exchange(raw)
+        self.assertEqual(sanitized['headers']['COC-AURORA'], '[redacted len=2]')
+        self.assertEqual(sanitized['headers']['Coc-Meteor'], '[redacted len=2]')
+        self.assertEqual(sanitized['headers']['jsessionid'], '[redacted len=2]')
+        self.assertEqual(sanitized['headers']['UID'], '[redacted len=2]')
+        self.assertEqual(sanitized['headers']['X-Safe'], 'ok')
+        self.assertEqual(sanitized['cookies'][0], {
+            'name': 'User-Token', 'value': '[redacted len=9]', 'meta': {'riskToken': '[redacted len=4]'},
+        })
+        self.assertEqual(json.loads(sanitized['nested_list']), [{'name': 'JSESSIONID', 'value': '[redacted len=8]'}])
+        self.assertEqual(sanitized['not_json'], '[not-json-literal')
+        self.assertEqual(sanitized['brace_text'], '{also-not-json')
+        # Original object must remain untouched.
+        self.assertEqual(raw['cookies'][0]['value'], 'secret-ut')
 
 
 if __name__ == '__main__':

@@ -49,7 +49,16 @@ class RechargeDevices:
         self.storage, self.clock = storage, clock
         self.app_id = app_id
         self.scope = SCOPE if app_id == APP_ID else SCOPE+':'+app_id
-        self._records = (storage.load_activity_data(self.scope) or {}) if storage else {}
+        self.load_error = ''
+        self._records = {}
+        if storage is not None:
+            try:
+                saved = storage.load_activity_data(self.scope)
+                if saved is not None and not isinstance(saved, dict):
+                    raise ValueError('充值设备凭据格式无效，已保留原数据库。')
+                self._records = saved or {}
+            except (LoginStorageError, ValueError) as error:
+                self.load_error = str(error)
         self._apps = {}
         self._lock = RLock()
         self._pending = {}
@@ -60,6 +69,8 @@ class RechargeDevices:
         with self._lock:
             if self._generation.get(login_id, 0) != generation:
                 raise RechargeDeviceError('充值设备准备已取消。', 'RISK_PREPARATION_CANCELLED', 409)
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
             records = {**self._records, login_id: record}
             if self.storage:
                 try:
@@ -218,10 +229,36 @@ class RechargeDevices:
             self._generation[login_id] = self._generation.get(login_id, 0) + 1
             self._pending.pop(login_id, None)
             self._ignore_client_cookie.add(login_id)
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
             records = {key: value for key, value in self._records.items() if key != login_id}
             if self.storage:
                 self.storage.save_activity_data(self.scope, records)
             self._records = records
             apps = list(self._apps.values())
+            handled_scopes = {self.scope, *(app.scope for app in apps)}
         for app in apps:
             app.forget(login_id)
+        if self.storage is not None and self.scope == SCOPE and hasattr(self.storage, 'activity_data_keys'):
+            for scope in self.storage.activity_data_keys(SCOPE + ':'):
+                if scope in handled_scopes:
+                    continue
+                lock = getattr(self.storage, 'lock', None)
+
+                def _clean_scope(target_scope=scope):
+                    saved = self.storage.load_activity_data(target_scope)
+                    if not isinstance(saved, dict) or login_id not in saved:
+                        return
+                    filtered = {key: value for key, value in saved.items() if key != login_id}
+                    if filtered:
+                        self.storage.save_activity_data(target_scope, filtered)
+                    elif hasattr(self.storage, 'delete_activity_data'):
+                        self.storage.delete_activity_data(target_scope)
+                    else:
+                        self.storage.save_activity_data(target_scope, {})
+
+                if lock is not None:
+                    with lock:
+                        _clean_scope()
+                else:
+                    _clean_scope()

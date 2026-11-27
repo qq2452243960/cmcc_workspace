@@ -1,11 +1,12 @@
 """Daily reconciliation with separate monthly claims and daily punch markers."""
 from copy import deepcopy
 from datetime import datetime, timedelta
+import logging
 import re
 from threading import Event, RLock, Thread
 
 from workspace.accounts.storage import LoginStorageError
-from workspace.feature_runtime import ThreadPoolExecutor, feature_running
+from workspace.feature_runtime import bind_regular_executor, feature_running, shutdown_regular_executor
 from features.monthly_coupon.auth import MonthlyCouponAuthError, DEFAULT_ENTRY_URL, validate_entry_url
 from recharge.cmcc import SHANGHAI
 
@@ -20,7 +21,9 @@ class MonthlyCouponScheduler:
     def __init__(self, credentials, accounts, client_factory, *, storage=None, executor=None, now=None):
         self.credentials, self.accounts, self.client_factory = credentials, accounts, client_factory
         self.storage, self.now = storage, now or (lambda: datetime.now(SHANGHAI))
-        self.executor = executor or ThreadPoolExecutor(max_workers=8, thread_name_prefix='monthly-coupon')
+        self.executor, self._owns_executor = bind_regular_executor(
+            executor, max_workers=8, thread_name_prefix='monthly-coupon',
+        )
         self.lock, self.quit, self.thread = RLock(), Event(), None
         self.running, self.executing, self.execute_after_refresh, self.refresh_after_run, self.checked = set(), set(), set(), set(), {}
         self.data = {'accounts': {}, 'actions': {}}
@@ -226,7 +229,13 @@ class MonthlyCouponScheduler:
             self.running.add(login_id)
             if execute:
                 self.executing.add(login_id)
-        self.executor.submit(self._perform, login_id, execute)
+        try:
+            self.executor.submit(self._perform, login_id, execute)
+        except RuntimeError:
+            with self.lock:
+                self.running.discard(login_id)
+                self.executing.discard(login_id)
+            raise
         return True
 
     def _perform(self, login_id, execute):
@@ -331,25 +340,28 @@ class MonthlyCouponScheduler:
                 self._commit(changed)
         finally:
             with self.lock:
-                record = self.data['accounts'][login_id]
-                if execute:
-                    changed = deepcopy(self.data)
-                    record = changed['accounts'][login_id]
-                    record['last_finished_at'] = self.now().isoformat()
-                    if record['auto_enabled'] and record.get('completed_date') != self.now().strftime('%Y%m%d'):
-                        record['next_run_at'] = self._retry_time(record)
-                    self._commit(changed)
-                self.running.discard(login_id)
-                self.executing.discard(login_id)
-                self.checked[login_id] = self.now()
-                pending_execute = login_id in self.execute_after_refresh
-                self.execute_after_refresh.discard(login_id)
-                pending_refresh = login_id in self.refresh_after_run
-                self.refresh_after_run.discard(login_id)
+                try:
+                    if execute:
+                        changed = deepcopy(self.data)
+                        record = changed['accounts'][login_id]
+                        record['last_finished_at'] = self.now().isoformat()
+                        if record['auto_enabled'] and record.get('completed_date') != self.now().strftime('%Y%m%d'):
+                            record['next_run_at'] = self._retry_time(record)
+                        self._commit(changed)
+                finally:
+                    self.running.discard(login_id)
+                    self.executing.discard(login_id)
+                    self.checked[login_id] = self.now()
+                    pending_execute = login_id in self.execute_after_refresh
+                    self.execute_after_refresh.discard(login_id)
+                    pending_refresh = login_id in self.refresh_after_run
+                    self.refresh_after_run.discard(login_id)
+                    retry_at = self.data['accounts'].get(login_id, {}).get('retry_at')
+                    in_cooldown = bool(retry_at and self.now() < datetime.fromisoformat(retry_at))
             if pending_execute:
                 self._queue(login_id, execute=True, manual=True)
-            elif pending_refresh:
-                self._queue(login_id, execute=False)
+            elif pending_refresh and not in_cooldown:
+                self._queue(login_id, execute=False, manual=True)
 
     def status(self):
         accounts, now = self.accounts(), self.now()
@@ -395,20 +407,25 @@ class MonthlyCouponScheduler:
     def tick(self):
         accounts, now = self.accounts(), self.now()
         self._ensure_accounts(accounts)
+        today_str = now.strftime('%Y%m%d')
+        due_ids = []
         with self.lock:
             if self.load_error:
                 return
-            records = deepcopy(self.data['accounts'])
-        for account in accounts:
-            login_id = account['id']
-            if account['status'] != 'active':
-                continue
-            record = records[login_id]
-            hour, minute = map(int, record['clock'].split(':'))
-            if not record['auto_enabled'] or now < now.replace(hour=hour, minute=minute, second=0, microsecond=0):
-                continue
-            if record.get('completed_date') == now.strftime('%Y%m%d'):
-                continue
+            for account in accounts:
+                if account['status'] != 'active':
+                    continue
+                login_id = account['id']
+                record = self.data['accounts'].get(login_id)
+                if record is None or not record['auto_enabled']:
+                    continue
+                if record.get('completed_date') == today_str:
+                    continue
+                hour, minute = map(int, record['clock'].split(':'))
+                if now < now.replace(hour=hour, minute=minute, second=0, microsecond=0):
+                    continue
+                due_ids.append(login_id)
+        for login_id in due_ids:
             self._queue(login_id, execute=True)
 
     def check_startup(self):
@@ -430,9 +447,18 @@ class MonthlyCouponScheduler:
         with self.lock:
             if login_id in self.running:
                 raise MonthlyTaskError('该账号正在读取或执行每月话费券任务，请完成后退出。', 409)
-            changed = deepcopy(self.data)
-            if login_id in changed['accounts']:
-                changed['accounts'][login_id].update(auto_enabled=False, next_run_at=None)
+            if self.load_error:
+                raise MonthlyTaskError(self.load_error, 503)
+            self.checked.pop(login_id, None)
+            self.execute_after_refresh.discard(login_id)
+            self.refresh_after_run.discard(login_id)
+            prefix = f'{login_id}:'
+            has_account = login_id in self.data['accounts']
+            has_actions = any(key.startswith(prefix) for key in self.data['actions'])
+            if has_account or has_actions:
+                changed = deepcopy(self.data)
+                changed['accounts'].pop(login_id, None)
+                changed['actions'] = {k: v for k, v in changed['actions'].items() if not k.startswith(prefix)}
                 self._commit(changed)
 
     def start(self):
@@ -443,11 +469,17 @@ class MonthlyCouponScheduler:
                 self.check_startup()
             except (MonthlyTaskError, LoginStorageError) as error:
                 self.warning = str(error)
+            except Exception:
+                logging.getLogger(__name__).exception('每月话费券启动检查异常')
+                self.warning = '每月话费券后台调度发生异常，请查看日志。'
             while not self.quit.wait(1):
                 try:
                     self.tick()
                 except (MonthlyTaskError, LoginStorageError) as error:
                     self.warning = str(error)
+                except Exception:
+                    logging.getLogger(__name__).exception('每月话费券调度循环异常')
+                    self.warning = '每月话费券后台调度发生异常，请查看日志。'
         self.thread = Thread(target=loop, daemon=True, name='monthly-coupon-daily')
         self.thread.start()
 
@@ -455,4 +487,4 @@ class MonthlyCouponScheduler:
         self.quit.set()
         if self.thread is not None:
             self.thread.join(timeout=2)
-        self.executor.shutdown(wait=False, cancel_futures=True)
+        shutdown_regular_executor(self.executor, owns_executor=self._owns_executor, wait=False, cancel_futures=True)

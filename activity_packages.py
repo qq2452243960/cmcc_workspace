@@ -17,7 +17,7 @@ from zlib import error as CompressionError
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 
 FORMAT_VERSION = 1
@@ -29,6 +29,7 @@ FOLDER_NAME = re.compile(r'[a-z][a-z0-9_]{0,63}')
 VERSION = re.compile(r'(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})')
 EXCLUDED = {'__pycache__', 'tests', 'data', 'release', 'logs', 'credentials', 'secrets', 'node_modules'}
 BUNDLED_ACTIVITY_IDS = frozenset(('daily-gold', 'seven-day', 'wechat-checkin'))
+OFFICIAL_PUBLIC_KEY_PATH = Path(__file__).resolve().parent / 'workspace' / 'package_signing_public.pem'
 ASSET_SUFFIXES = {'.py', '.json', '.txt', '.md', '.html', '.css', '.js', '.mjs',
                   '.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico', '.svg', '.woff', '.woff2'}
 
@@ -105,22 +106,117 @@ def _portable_file(parts):
             and (PurePosixPath(parts[-1]).suffix.lower() in ASSET_SUFFIXES or parts[-1] in {'LICENSE', 'NOTICE'}))
 
 
-def verify_package_signature(payload: bytes, signature: str | None = None, public_key_pem: str | None = None) -> None:
-    """Verify Ed25519 signature over the archive bytes when a signing public key is configured."""
-    key_source = public_key_pem if public_key_pem is not None else os.environ.get('LINGXI_PACKAGE_PUBLIC_KEY', '').strip()
+def _load_public_key(key_source: str) -> Ed25519PublicKey:
+    text = key_source.strip()
+    if 'BEGIN PUBLIC KEY' in text:
+        if '\\n' in text and '\n' not in text:
+            text = text.replace('\\n', '\n')
+        key_bytes = text.encode('utf-8')
+    else:
+        raw = None
+        if '\n' not in text and '\r' not in text and len(text) <= 4096:
+            try:
+                candidate = Path(text)
+                if candidate.is_file():
+                    raw = candidate.read_bytes()
+            except OSError:
+                raw = None
+        if raw is not None:
+            if b'BEGIN PUBLIC KEY' in raw or len(raw) == 32:
+                key_bytes = raw
+            else:
+                key_bytes = base64.b64decode(''.join(raw.decode('ascii').split()), validate=True)
+        else:
+            key_bytes = base64.b64decode(''.join(text.split()), validate=True)
+    public_key = (
+        serialization.load_pem_public_key(key_bytes)
+        if b'BEGIN PUBLIC KEY' in key_bytes
+        else Ed25519PublicKey.from_public_bytes(key_bytes)
+    )
+    if not isinstance(public_key, Ed25519PublicKey):
+        raise ValueError('unsupported key type')
+    return public_key
+
+
+def _load_private_key(private_key_source: str | bytes | Path | Ed25519PrivateKey) -> Ed25519PrivateKey:
+    if isinstance(private_key_source, Ed25519PrivateKey):
+        return private_key_source
+    if isinstance(private_key_source, Path):
+        key_bytes = private_key_source.read_bytes()
+    elif isinstance(private_key_source, bytes):
+        key_bytes = private_key_source
+    elif isinstance(private_key_source, str):
+        text = private_key_source.strip()
+        if 'BEGIN ' in text:
+            if '\\n' in text and '\n' not in text:
+                text = text.replace('\\n', '\n')
+            key_bytes = text.encode('utf-8')
+        else:
+            key_bytes = Path(text).read_bytes()
+    else:
+        raise ValueError('unsupported private key input')
+    private_key = (
+        serialization.load_pem_private_key(key_bytes, password=None)
+        if b'BEGIN ' in key_bytes
+        else Ed25519PrivateKey.from_private_bytes(key_bytes)
+    )
+    if not isinstance(private_key, Ed25519PrivateKey):
+        raise ValueError('unsupported private key type')
+    return private_key
+
+
+def _decode_signature(signature: str) -> bytes:
+    text = ''.join(signature.split())
+    if not text:
+        raise ValueError('empty signature')
+    if len(text) == 128 and all(char in '0123456789abcdefABCDEF' for char in text):
+        return bytes.fromhex(text)
+    raw = base64.b64decode(text, validate=True)
+    if len(raw) != 64:
+        raise ValueError('invalid signature length')
+    return raw
+
+
+def sign_package_bytes(payload: bytes, private_key_pem: str | bytes | Path | Ed25519PrivateKey) -> str:
+    """Sign activity archive bytes with an Ed25519 private key and return a base64 signature."""
+    try:
+        private_key = _load_private_key(private_key_pem)
+    except (OSError, TypeError, ValueError) as error:
+        raise PlatformError('无法加载 Ed25519 签名私钥。') from error
+    return base64.b64encode(private_key.sign(payload)).decode('ascii')
+
+
+def verify_package_signature(payload: bytes, signature: str | None = None, public_key_pem: str | None = None) -> bool:
+    """Verify Ed25519 signature over archive bytes (fail-closed by default).
+
+    Returns True ONLY when cryptographically verified with a configured Ed25519 public key.
+    Returns False ONLY when no public key is configured AND LINGXI_ALLOW_UNSIGNED_PACKAGES=1.
+    Otherwise raises PlatformError(..., 403).
+    """
+    if public_key_pem is not None:
+        key_source = public_key_pem.strip()
+    else:
+        key_source = os.environ.get('LINGXI_PACKAGE_PUBLIC_KEY', '').strip()
+        if not key_source and OFFICIAL_PUBLIC_KEY_PATH.is_file():
+            try:
+                key_source = OFFICIAL_PUBLIC_KEY_PATH.read_text('utf-8').strip()
+            except OSError as error:
+                raise PlatformError('无法读取活动包验签公钥，已拒绝导入。', 403) from error
     if not key_source:
-        return
-    if not signature or not isinstance(signature, str):
+        if os.environ.get('LINGXI_ALLOW_UNSIGNED_PACKAGES') == '1':
+            return False
+        raise PlatformError(
+            '未配置活动包验签公钥，默认禁止导入未签名活动包；如需本地开发调试请显式设置 LINGXI_ALLOW_UNSIGNED_PACKAGES=1。',
+            403,
+        )
+    if not signature or not isinstance(signature, str) or not signature.strip():
         raise PlatformError('已启用活动包签名校验，缺少有效的签名头 X-Package-Signature。', 403)
     try:
-        key_bytes = key_source.encode('utf-8') if 'BEGIN PUBLIC KEY' in key_source else base64.b64decode(key_source)
-        public_key = (serialization.load_pem_public_key(key_bytes) if b'BEGIN PUBLIC KEY' in key_bytes
-                      else Ed25519PublicKey.from_public_bytes(key_bytes))
-        if not isinstance(public_key, Ed25519PublicKey):
-            raise ValueError('unsupported key type')
-        public_key.verify(base64.b64decode(signature.strip()), payload)
-    except (ValueError, InvalidSignature) as error:
+        public_key = _load_public_key(key_source)
+        public_key.verify(_decode_signature(signature), payload)
+    except (ValueError, TypeError, InvalidSignature, OSError) as error:
         raise PlatformError('活动包数字签名校验失败，已拒绝导入。', 403) from error
+    return True
 
 
 def _extract(payload, stage):
@@ -292,15 +388,30 @@ def export_package(manifest):
     return output
 
 
-if __name__ == '__main__':
+def main(argv=None):
     from argparse import ArgumentParser
 
     parser = ArgumentParser(description='将一个活动源码目录打为可导入的 ZIP 包。')
     parser.add_argument('folder', type=Path, help='包含 manifest.json 的活动目录')
     parser.add_argument('output', type=Path, help='输出 ZIP 路径')
-    args = parser.parse_args()
+    parser.add_argument(
+        '--sign-key',
+        type=Path,
+        default=None,
+        help='可选 Ed25519 私钥 PEM 路径；指定后将在同目录输出 <output>.sig 签名文件',
+    )
+    args = parser.parse_args(argv)
     try:
         manifest = read_manifest(args.folder.resolve(), packaged=True)
-        args.output.write_bytes(export_package(manifest).getbuffer())
+        archive_bytes = export_package(manifest).getvalue()
+        signature = sign_package_bytes(archive_bytes, args.sign_key) if args.sign_key is not None else None
+        args.output.write_bytes(archive_bytes)
+        if signature is not None:
+            sig_path = args.output.with_name(args.output.name + '.sig')
+            sig_path.write_text(signature + '\n', encoding='utf-8')
     except (PlatformError, OSError) as error:
         parser.exit(1, f'{error}\n')
+
+
+if __name__ == '__main__':
+    main()

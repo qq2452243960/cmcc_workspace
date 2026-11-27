@@ -335,7 +335,7 @@ class PendingOrderOwnershipTests(unittest.TestCase):
             cashier.return_value.inspect_locked_order.return_value = {
                 'order_id': 'app-unpaid-order', 'amount': '30.00', 'credit_amount': '39.00',
                 'created_at_text': '2026-11-26 16:00:00', 'status': '17', 'status_description': '待支付',
-                'payable': True, 'closed': False, 'cancellable': True,
+                'payable': True, 'closed': False, 'coupon_linked': True, 'cancellable': True,
             }
             inspected = manager.inspect_locked_coupon('original-account', self.coupon['id'])
             self.assertEqual((inspected['state'], inspected['cancellable'], inspected['order_id']),
@@ -348,3 +348,192 @@ class PendingOrderOwnershipTests(unittest.TestCase):
             }
             cancelled = manager.cancel_order('original-account', 'app-unpaid-order')
             self.assertTrue(cancelled['cancelled'])
+
+    def test_inspect_locked_coupon_defaults_unverified_link_to_non_cancellable_and_uncached(self):
+        manager = CouponUseManager(lambda _: {'phone': '13800000000', 'credential_revision': 1})
+        with patch('features.coupons.use.CouponCashierH5') as cashier:
+            cashier.return_value.inspect_locked_order.return_value = {
+                'order_id': 'unverified-order', 'amount': '30.00', 'credit_amount': '39.00',
+                'created_at_text': '2026-11-26 16:00:00', 'status': '17', 'status_description': '待支付',
+                'payable': True, 'closed': False, 'cancellable': True,
+            }
+            inspected = manager.inspect_locked_coupon('original-account', self.coupon['id'])
+            self.assertEqual((inspected['state'], inspected['cancellable'], inspected['order_id']),
+                             ('locked_status', False, 'unverified-order'))
+            self.assertNotIn(('original-account', 'unverified-order'), manager.locked_orders)
+            with self.assertRaises(CouponUseError) as denied:
+                manager.cancel_order('original-account', 'unverified-order')
+            self.assertEqual(denied.exception.code, 'ORDER_NOT_FOUND')
+            cashier.return_value.cancel_order.assert_not_called()
+
+    def test_inspect_locked_coupon_without_local_record_verifies_official_pcardno_before_cancel(self):
+        from datetime import datetime
+        from features.coupons.cashier_h5 import CouponCashierH5
+        from features.coupons.client import SHANGHAI, _item
+        from tests.test_coupon_cashier_h5 import SNAPSHOT as CASHIER_SNAPSHOT, Session as CashierSession
+
+        locked_row = {
+            'pCardNo': 'OFFICIAL-PCARD-111',
+            'pcardId': 'OFFICIAL-PID-111',
+            'stallName': '9元话费加赠券',
+            'expireTime': '20261231235959',
+            'couponStatus': '9',
+            'busiType': 'hf01',
+        }
+        locked_item = _item(locked_row)
+        manager = CouponUseManager(lambda _: dict(CASHIER_SNAPSHOT))
+
+        class FakeCouponClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def query(self, *, state='available', observe=None, **kwargs):
+                if observe is not None:
+                    observe([locked_item], [locked_row], None, None, None)
+                return {'items': [locked_item], 'page': 1, 'total': 1, 'has_more': False}
+
+        fixed_now = datetime(2026, 11, 26, 17, 0, 0, tzinfo=SHANGHAI)
+
+        def make_cashier(order_pcard_no):
+            def factory(provider, **kwargs):
+                session = CashierSession()
+                session.records = [{
+                    **session.record, 'orderId': 'app-unpaid-order',
+                    'status': '17', 'createTime': '2026-11-26 16:30:00',
+                }]
+                session.detail.update(
+                    orderId='app-unpaid-order', status='17', statusDesc='待支付',
+                    chargeChoseFee='30', chargeFee='39', createTime='2026-11-26 16:30:00',
+                    pCardNo=order_pcard_no,
+                )
+                return CouponCashierH5(provider, session_factory=lambda: session, **kwargs)
+            return factory
+
+        with patch('features.coupons.use.CouponClient', FakeCouponClient), \
+             patch('features.coupons.cashier_h5.datetime') as fake_dt:
+            fake_dt.now.return_value = fixed_now
+            fake_dt.strptime.side_effect = lambda *a, **kw: datetime.strptime(*a, **kw)
+
+            # (a) Different pCardNo -> read-only, cancellable=False, not cached, cannot cancel.
+            with patch('features.coupons.use.CouponCashierH5', side_effect=make_cashier('OTHER-PCARD-999')):
+                mismatched = manager.inspect_locked_coupon('original-account', locked_item['id'])
+                self.assertEqual((mismatched['state'], mismatched['cancellable'], mismatched['order_id']),
+                                 ('locked_status', False, 'app-unpaid-order'))
+                self.assertNotIn('OFFICIAL-PCARD-111', json.dumps(mismatched))
+                self.assertNotIn(('original-account', 'app-unpaid-order'), manager.locked_orders)
+                with self.assertRaises(CouponUseError) as denied:
+                    manager.cancel_order('original-account', 'app-unpaid-order')
+                self.assertEqual(denied.exception.code, 'ORDER_NOT_FOUND')
+
+            # (b) Matching pCardNo -> coupon_linked=True, cancellable=True, cached, can cancel.
+            with patch('features.coupons.use.CouponCashierH5', side_effect=make_cashier('OFFICIAL-PCARD-111')):
+                matched = manager.inspect_locked_coupon('original-account', locked_item['id'])
+                self.assertEqual((matched['state'], matched['cancellable'], matched['order_id']),
+                                 ('locked_status', True, 'app-unpaid-order'))
+                self.assertIn(('original-account', 'app-unpaid-order'), manager.locked_orders)
+                cancelled = manager.cancel_order('original-account', 'app-unpaid-order')
+                self.assertEqual((cancelled['state'], cancelled['cancelled']), ('closed', True))
+                self.assertNotIn(('original-account', 'app-unpaid-order'), manager.locked_orders)
+
+    def test_discount_order_checks_chose_amount_in_cashier_and_actual_payable_in_alipay(self):
+        from features.coupons.alipay import CouponAlipay
+        from features.coupons.cashier_h5 import CouponCashierError, CouponCashierH5
+        from tests.test_coupon_alipay import Session as AlipaySession, WEB
+        from tests.test_coupon_cashier_h5 import SNAPSHOT as CASHIER_SNAPSHOT, Session as CashierSession
+
+        self.manager.payment_credentials = lambda _: dict(CASHIER_SNAPSHOT)
+        self.manager.bind_pending('original-account', [self.coupon])
+        self.manager.data[self.key].update(chose_amount='50', charge_amount='45.50', credit_amount='50.00')
+
+        chose_fee = {'value': '50'}
+        def make_cashier(provider, **kwargs):
+            session = CashierSession()
+            session.record['orderId'] = 'fixture-order'
+            session.detail.update(orderId='fixture-order', status='17',
+                                  charge='50', chargeFee='50', chargeChoseFee=chose_fee['value'])
+            return CouponCashierH5(provider, session_factory=lambda: session, **kwargs)
+
+        alipay_session = AlipaySession()
+        alipay_session.amount = '4550'
+
+        with patch('features.coupons.use.CouponCashierH5', side_effect=make_cashier), \
+             patch('features.coupons.use.CouponAlipay',
+                   side_effect=lambda provider: CouponAlipay(provider, session_factory=lambda: alipay_session)), \
+             patch('features.coupons.use.socket.socket') as route, \
+             patch('features.coupons.alipay_h5.AlipayH5.payment_url', return_value=WEB):
+            route.return_value.__enter__.return_value.getsockname.return_value = ('192.168.1.2', 50000)
+
+            status = self.manager.order_status('original-account', 'fixture-order')
+            self.assertEqual((status['state'], status['payable']), ('order_status', True))
+
+            chose_fee['value'] = '45.50'
+            with self.assertRaises(CouponCashierError) as mismatch:
+                self.manager.order_status('original-account', 'fixture-order')
+            self.assertEqual(mismatch.exception.code, 'CASHIER_AMOUNT_MISMATCH')
+            chose_fee['value'] = '50'
+
+            paid = self.manager.payment('original-account', 'fixture-order')
+            self.assertEqual((paid['amount'], paid['credit_amount'], paid['payment_url']), ('45.50', '50.00', WEB))
+
+            alipay_session.amount = '5000'
+            with self.assertRaises(CouponAlipayError) as alipay_mismatch:
+                self.manager.payment('original-account', 'fixture-order', refresh=True)
+            self.assertEqual(alipay_mismatch.exception.code, 'ALIPAY_AMOUNT_MISMATCH')
+
+            row = self.manager.data[self.key]
+            self.assertEqual((row['chose_amount'], row['charge_amount']), ('50', '45.50'))
+
+            cancelled = self.manager.cancel_order('original-account', 'fixture-order')
+            self.assertEqual((cancelled['state'], cancelled['cancelled']), ('closed', True))
+
+    def test_legacy_order_without_chose_amount_falls_back_to_charge_amount_for_status_and_cancel(self):
+        from features.coupons.cashier_h5 import CouponCashierError, CouponCashierH5
+        from tests.test_coupon_cashier_h5 import SNAPSHOT as CASHIER_SNAPSHOT, Session as CashierSession
+
+        self.manager.payment_credentials = lambda _: dict(CASHIER_SNAPSHOT)
+        self.manager.bind_pending('original-account', [self.coupon])
+        self.manager.data[self.key]['charge_amount'] = '30.00'
+        self.assertNotIn('chose_amount', self.manager.data[self.key])
+
+        chose_fee = {'value': '30'}
+        def make_cashier(provider, **kwargs):
+            session = CashierSession()
+            session.record['orderId'] = 'fixture-order'
+            session.detail.update(orderId='fixture-order', status='17',
+                                  charge='37', chargeFee='37', chargeChoseFee=chose_fee['value'])
+            return CouponCashierH5(provider, session_factory=lambda: session, **kwargs)
+
+        with patch('features.coupons.use.CouponCashierH5', side_effect=make_cashier):
+            status = self.manager.order_status('original-account', 'fixture-order')
+            self.assertEqual((status['state'], status['payable']), ('order_status', True))
+
+            chose_fee['value'] = '31'
+            with self.assertRaises(CouponCashierError) as mismatch:
+                self.manager.order_status('original-account', 'fixture-order')
+            self.assertEqual(mismatch.exception.code, 'CASHIER_AMOUNT_MISMATCH')
+            chose_fee['value'] = '30'
+
+            cancelled = self.manager.cancel_order('original-account', 'fixture-order')
+            self.assertEqual((cancelled['state'], cancelled['cancelled']), ('closed', True))
+
+    def test_expired_locked_order_is_pruned_before_and_under_order_lock(self):
+        manager = CouponUseManager(lambda _: {'phone': '13800000000', 'credential_revision': 1})
+        now = {'t': 100.0}
+        manager.locked_orders[('original-account', 'locked-ord')] = {'expires': 105.0, 'amount': '30.00'}
+
+        with patch('features.coupons.use.time.monotonic', side_effect=lambda: now['t']), \
+             patch('features.coupons.use.CouponCashierH5') as cashier:
+            # First prune inside _order_lock sees t=100 (valid), then time advances to t=106 before
+            # the double-checked prune inside cancel_order -> must reject with ORDER_NOT_FOUND.
+            original_expire = manager._expire_pending
+
+            def advance_on_expire():
+                original_expire()
+                now['t'] = 106.0
+
+            with patch.object(manager, '_expire_pending', side_effect=advance_on_expire):
+                with self.assertRaises(CouponUseError) as expired:
+                    manager.cancel_order('original-account', 'locked-ord')
+            self.assertEqual(expired.exception.code, 'ORDER_NOT_FOUND')
+            self.assertNotIn(('original-account', 'locked-ord'), manager.locked_orders)
+            cashier.assert_not_called()

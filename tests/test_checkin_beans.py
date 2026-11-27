@@ -253,6 +253,121 @@ class BeanTaskTests(unittest.TestCase):
         self.manager._save('a', {'kind':'redeem','id':'prize','month':'2026-11'})
         self.assertTrue(self.manager.run('a')['pending'])
 
+    @patch('features.checkin.beans.time.sleep')
+    def test_perform_tasks_skips_duplicate_task_list_and_browse_catalog_while_clearing_pending(self, _sleep):
+        tasks = [
+            dict(taskId='t1', taskName='查询我的套餐', taskClasifiName='功能体验区',
+                 taskCategory='2', taskType='3', awardNum='3', awardType='1',
+                 jumpUrl='https://wx.10086.cn/cmcc-service/app-pages/main/myPackage', status=0),
+            dict(taskId='t2', taskName='去浏览好礼月月领', taskClasifiName='活动区',
+                 taskCategory='8', taskType='2', awardNum='5', awardType='1',
+                 jumpUrl='https://dev.coc.10086.cn/coc3/canvas/rightsmarket-h5-canvas/online/26hlyyltybld', status=0),
+        ]
+        balance = [0]
+        paths = []
+        browse_depth = [0]
+        catalog_in_browse = [0]
+        pending_after_browse = []
+
+        def post(_session, path, body=None, *, snapshot=None, before_submit=None):
+            paths.append(path)
+            if browse_depth[0] > 0 and path == CATALOG:
+                catalog_in_browse[0] += 1
+            if path == CATALOG:
+                data = dict(currentFee=balance[0], totalFee=balance[0], exchangeFee=0,
+                            timeStamp=int(NOW.timestamp() * 1000), prizes=[], prizeStocks=[])
+            elif path == TASK_LIST:
+                data = {'tasks': [dict(item) for item in tasks]}
+            elif path == TASK_INFO:
+                target = next(item for item in tasks if item['taskId'] == body['taskId'])
+                data = dict(taskId=target['taskId'], taskType=target['taskCategory'],
+                            provinceTask='1' if target['taskCategory'] == '8' else '0', scanTime=5)
+            elif path == FINISH:
+                before_submit()
+                target = next(item for item in tasks if item['taskId'] == body['taskId'])
+                # t1 becomes claimable (1), t2 becomes already claimed (2)
+                if target['taskId'] == 't1':
+                    target['status'] = 1
+                else:
+                    target['status'] = 2
+                    balance[0] += 5
+                data = True
+            elif path == AWARD:
+                before_submit()
+                target = next(item for item in tasks if item['taskId'] == body['taskId'])
+                target['status'] = 2
+                balance[0] += 3
+                data = True
+            else:
+                raise AssertionError(path)
+            return dict(code='SUCCESS', data=data)
+
+        original_browse = self.manager._browse
+        def tracked_browse(*args, **kwargs):
+            browse_depth[0] += 1
+            try:
+                result = original_browse(*args, **kwargs)
+            finally:
+                browse_depth[0] -= 1
+            pending_after_browse.append((result, copy.deepcopy(self.manager.pending['a']),
+                                         copy.deepcopy(self.storage.load_activity_data('checkin-ai-beans:a'))))
+            return result
+
+        with patch.object(self.client, '_post', side_effect=post), \
+             patch.object(self.manager, '_browse', side_effect=tracked_browse):
+            self.manager._perform_tasks('a')
+
+        # Initial _state: [CATALOG, TASK_LIST] (no duplicate TASK_LIST!)
+        # Browse t1 (claimable): [TASK_INFO, FINISH, TASK_LIST] + AWARD
+        # Browse t2 (claimed): [TASK_INFO, FINISH, TASK_LIST]
+        # Final _state: [CATALOG, TASK_LIST]
+        self.assertEqual(paths, [
+            CATALOG, TASK_LIST,
+            TASK_INFO, FINISH, TASK_LIST, AWARD,
+            TASK_INFO, FINISH, TASK_LIST,
+            CATALOG, TASK_LIST,
+        ])
+        self.assertEqual(paths.count(TASK_LIST), 4)
+        self.assertEqual(paths.count(CATALOG), 2)
+        self.assertEqual(catalog_in_browse[0], 0)
+        self.assertEqual(pending_after_browse, [('claimable', {}, {}), ('claimed', {}, {})])
+        self.assertEqual(self.manager.pending['a'], {})
+        self.assertEqual(self.manager.data['a']['balance'], '8')
+        self.assertEqual(self.manager.data['a']['state'], 'completed')
+
+    @patch('features.checkin.beans.time.sleep')
+    def test_refresh_tasks_after_browse_falls_back_to_task_info_and_clears_pending(self, _sleep):
+        self.manager._record('a', date=NOW.date().isoformat(),
+                             tasks=[{'id': 'new-id', 'name': '查询我的套餐', 'state': 'unfinished'}])
+        original = self.client._post
+        task_list_calls = [0]
+        paths = []
+        def response(*args, **kwargs):
+            path = args[1]
+            paths.append(path)
+            result = original(*args, **kwargs)
+            if path == TASK_LIST:
+                task_list_calls[0] += 1
+                # Second TASK_LIST (inside _browse readback) returns empty list -> triggers TASK_INFO fallback.
+                if task_list_calls[0] == 2:
+                    result['data']['tasks'] = []
+            elif path == TASK_INFO and self.client.writes:
+                result['data']['status'] = '1'
+            return result
+
+        with patch.object(self.client, '_post', side_effect=response):
+            self.manager._perform_tasks('a')
+
+        self.assertEqual(paths, [
+            CATALOG, TASK_LIST,
+            TASK_INFO, FINISH, TASK_LIST, TASK_INFO, AWARD,
+            CATALOG, TASK_LIST,
+        ])
+        self.assertEqual(paths.count(CATALOG), 2)
+        self.assertEqual(self.manager.pending['a'], {})
+        self.assertEqual(self.manager.data['a']['balance'], '3')
+        self.assertEqual(self.manager.data['a']['state'], 'completed')
+
 
 class VideoExecutionTests(unittest.TestCase):
     def setUp(self):
@@ -366,6 +481,34 @@ class CloudExecutionTests(unittest.TestCase):
             self.cloud.complete(self.task, {'taskToken':'parent-ticket'}, before_submit=before)
         before.assert_not_called()
         self.assertNotIn('cloudDisk/openFinish',[path for path,_ in self.calls])
+
+    def test_landing_network_error_raises_upstream_network_and_records_retry(self):
+        from workspace.http_transport import requests
+        self.page.get.side_effect = requests.RequestsError('landing timeout')
+        before = Mock()
+        with self.assertRaises(CheckinError) as caught:
+            self.cloud.complete(self.task, {'taskToken':'parent-ticket'}, before_submit=before)
+        self.assertEqual(caught.exception.code, 'UPSTREAM_NETWORK')
+        before.assert_not_called()
+        self.assertNotIn('cloudDisk/openFinish', [path for path, _ in self.calls])
+
+        client, storage = TaskClient(), MemoryStorage()
+        client.task.update(self.task)
+        client._current = Mock()
+        scheduler = SimpleNamespace(
+            now=lambda: NOW, credentials=lambda _key: {},
+            client_factory=lambda _provider: client,
+            accounts=lambda: [dict(id='a', status='active')],
+            busy_login=lambda _key: False,
+            data={'automation': {'signin_time': '08:00'}},
+        )
+        manager = CheckinBeans(scheduler, storage, cloud_factory=lambda _id: self.cloud)
+        self.addCleanup(manager.executor.shutdown)
+        manager._perform_tasks('a')
+        self.assertEqual(manager.data['a']['state'], 'failed')
+        self.assertEqual(manager.data['a']['code'], 'UPSTREAM_NETWORK')
+        self.assertEqual(manager.data['a']['retry_at'], (NOW + timedelta(minutes=5)).isoformat())
+        self.assertNotIn('a', manager.running)
 
     def test_write_auth_failure_never_refreshes_or_replays(self):
         from features.checkin.cloud import CheckinCloud

@@ -6,14 +6,19 @@ from features.information.bills import BillError
 from features.information.usage import UsageError
 from features.information.services import ServicesError
 from .client import DramaClient
-from .scheduler import DramaScheduler, clean_message
+from .scheduler import DramaScheduler, SCOPE as DRAMA_SCOPE, clean_message
 from .video import DramaVideo
-from .visits import TargetVisits
+from .visits import GIFT_SCOPE, TargetVisits
 
 
 class Controller:
+    cleanup_storage_keys = (DRAMA_SCOPE,)
+    cleanup_storage_prefixes = ()
+    cleanup_credential_scopes = (DRAMA_SCOPE, GIFT_SCOPE)
+
     def __init__(self, app, storage):
         self.deleted = False
+        self.cache = app.extensions.get('credential_cache')
         source = app.extensions['checkin_scheduler']
         def query(login_id, kind):
             try:
@@ -80,6 +85,9 @@ class Controller:
 
     def forget(self, login_id):
         self.scheduler.forget(login_id)
+        if self.cache is not None:
+            self.cache.forget(login_id, scope=DRAMA_SCOPE)
+            self.cache.forget(login_id, scope=GIFT_SCOPE)
 
     def stop(self, wait=True):
         self.scheduler.shutdown(wait=wait)

@@ -601,7 +601,8 @@ export function AccountManagerCore({
     editingRemarkRef.current = false;
     setEditingId('');
     setNameDrafts((prev) => ({ ...prev, [record.id]: record.name ?? '' }));
-  }, []);
+    flushPendingReload();
+  }, [flushPendingReload]);
 
   const handleRename = useCallback(
     (record: AccountPublic) => {

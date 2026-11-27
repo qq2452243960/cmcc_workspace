@@ -49,78 +49,163 @@ const USE_NAMES: Record<string, string> = {
 };
 const ALIPAY_URL_RE = /^https:\/\/(?:[a-z0-9-]+\.)*alipay\.com(?::443)?(?:[/?#]|$)/i;
 
-declare global {
-  interface Window {
-    _zw?: {
-      ConstID?: (
-        options: { appId: string; server: string; cache: boolean },
-        cb: (err: unknown, token: unknown) => void,
-      ) => void;
-    };
+const RISK_FRAME_SRC = '/static/coupon-risk.html';
+const RISK_SERVER_RE = /^\/coupon-verification\/wallet\/udid\/c1(?:\?[^#\s]*)?$/;
+
+function isSameOriginMessage(event: MessageEvent): boolean {
+  try {
+    const originApi = (
+      globalThis as {
+        Origin?: {
+          from?: (value: unknown) => { isSameOrigin: (other: unknown) => boolean };
+        };
+      }
+    ).Origin;
+    if (originApi && typeof originApi.from === 'function') {
+      let senderOrigin;
+      try {
+        senderOrigin = originApi.from(event);
+      } catch {
+        senderOrigin = originApi.from(event.origin);
+      }
+      return senderOrigin.isSameOrigin(originApi.from(window));
+    }
+  } catch {
+    return false;
   }
+  return event.origin !== 'null' && event.origin === window.location.origin;
 }
 
-let riskSdkPromise: Promise<void> | null = null;
-
-function loadExchangeRiskSdk(): Promise<void> {
-  if (!riskSdkPromise) {
-    riskSdkPromise = new Promise<void>((resolve, reject) => {
-      const script = document.createElement('script');
-      script.src = '/coupon-verification/wallet/index-private-web_a54cc0c.js';
-      script.onload = () => resolve();
-      script.onerror = () => {
-        riskSdkPromise = null;
-        reject(new Error('官方用券组件加载失败，请重新打开用券窗口。'));
-      };
-      document.head.append(script);
-    });
+function createRiskRequestId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
   }
-  return riskSdkPromise;
+  return `risk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
-async function prepareExchangeRisk(sdkServer: string): Promise<string> {
-  await loadExchangeRiskSdk();
-  return new Promise<string>((resolve, reject) => {
-    const timer = window.setTimeout(() => {
-      const err = new ApiError(
-        '官方用券校验超时，请重试；已通过的短信校验会保留。',
+function prepareExchangeRisk(
+  sdkServer: string,
+  signal?: AbortSignal,
+): Promise<{ token: string; lid: string }> {
+  if (!RISK_SERVER_RE.test(sdkServer)) {
+    return Promise.reject(
+      new ApiError(
+        '官方用券步骤未完成，请重新打开用券窗口。',
         0,
         'RISK_INITIALIZATION_FAILED',
-      );
-      reject(err);
-    }, 40000);
-    if (!window._zw?.ConstID) {
-      window.clearTimeout(timer);
-      reject(
-        new ApiError(
-          '官方用券校验组件未初始化，请重试；已通过的短信校验会保留。',
-          0,
-          'RISK_INITIALIZATION_FAILED',
-        ),
-      );
-      return;
-    }
-    window._zw.ConstID(
-      {
-        appId: 'e1f92650d20263d38dbe327e7237f516',
-        server: window.location.origin + sdkServer,
-        cache: false,
-      },
-      (error, token) => {
-        window.clearTimeout(timer);
-        if (error || typeof token !== 'string' || !token) {
-          reject(
-            new ApiError(
-              '官方用券校验未完成，请重试；已通过的短信校验会保留。',
-              0,
-              'RISK_INITIALIZATION_FAILED',
-            ),
-          );
-          return;
-        }
-        resolve(token);
-      },
+      ),
     );
+  }
+  if (signal?.aborted) {
+    return Promise.reject(
+      new ApiError(
+        '官方用券校验已取消。',
+        0,
+        'RISK_INITIALIZATION_FAILED',
+      ),
+    );
+  }
+  return new Promise<{ token: string; lid: string }>((resolve, reject) => {
+    const requestId = createRiskRequestId();
+    const iframe = document.createElement('iframe');
+    iframe.src = RISK_FRAME_SRC;
+    iframe.title = '官方用券安全校验';
+    iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+    iframe.setAttribute('aria-hidden', 'true');
+    iframe.style.display = 'none';
+
+    let settled = false;
+    let started = false;
+
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('message', onMessage);
+      signal?.removeEventListener('abort', onAbort);
+      iframe.onload = null;
+      iframe.onerror = null;
+      iframe.remove();
+    };
+
+    const fail = (message: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new ApiError(message, 0, 'RISK_INITIALIZATION_FAILED'));
+    };
+
+    const succeed = (token: string, lid: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ token, lid });
+    };
+
+    const start = () => {
+      if (settled || started) return;
+      const target = iframe.contentWindow;
+      if (!target) return;
+      started = true;
+      if (window.location.origin && window.location.origin !== 'null') {
+        target.postMessage(
+          { type: 'coupon-risk-start', requestId, sdkServer },
+          window.location.origin,
+        );
+      }
+    };
+
+    const onAbort = () => {
+      fail('官方用券校验已取消。');
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      if (settled) return;
+      const frameWindow = iframe.contentWindow;
+      if (!frameWindow || event.source !== frameWindow) return;
+      if (!isSameOriginMessage(event)) return;
+      const payload = event.data as Record<string, unknown> | null;
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.type === 'coupon-risk-ready') {
+        start();
+        return;
+      }
+      if (payload.type !== 'coupon-risk-result') return;
+      if (payload.requestId !== requestId) return;
+      if (typeof payload.error === 'string' && payload.error) {
+        fail(payload.error);
+        return;
+      }
+      const token = payload.token;
+      const lid = payload.lid;
+      if (
+        typeof token !== 'string'
+        || !token
+        || token.length > 8192
+        || /[\r\n;]/.test(token)
+        || typeof lid !== 'string'
+        || !lid
+        || lid.length > 8192
+        || /[\r\n;]/.test(lid)
+      ) {
+        fail('官方用券校验未完成，请重试；已通过的短信校验会保留。');
+        return;
+      }
+      succeed(token, lid);
+    };
+
+    const timer = window.setTimeout(() => {
+      fail('官方用券校验超时，请重试；已通过的短信校验会保留。');
+    }, 40000);
+
+    iframe.onload = () => {
+      start();
+    };
+    iframe.onerror = () => {
+      fail('官方用券组件加载失败，请重新打开用券窗口。');
+    };
+
+    window.addEventListener('message', onMessage);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    document.body.append(iframe);
   });
 }
 
@@ -190,12 +275,27 @@ export function CouponUseModal({
   const [errorMessage, setErrorMessage] = useState('');
 
   const generationRef = useRef(0);
+  const riskAbortRef = useRef<AbortController | null>(null);
   const paymentOrderRef = useRef(paymentOrderId);
   paymentOrderRef.current = paymentOrderId;
   const itemRef = useRef<CouponItem | undefined>(mode?.item);
   itemRef.current = mode?.item;
   const loginIdRef = useRef(loginId);
   loginIdRef.current = loginId;
+  const callbacksRef = useRef({
+    onClose,
+    onSuccessToast,
+    onApplyAccount,
+    onOrderClosed,
+    onOrderStatusUpdated,
+  });
+  callbacksRef.current = {
+    onClose,
+    onSuccessToast,
+    onApplyAccount,
+    onOrderClosed,
+    onOrderStatusUpdated,
+  };
 
   const triggerRelogin = useCallback(
     async (
@@ -203,6 +303,7 @@ export function CouponUseModal({
       gen: number,
       autoOpen: boolean,
     ) => {
+      reloginResumeRef.current = resume;
       setReloginResume(resume);
       setCaptchaRequired(false);
       setCaptchaChallenge(null);
@@ -226,7 +327,8 @@ export function CouponUseModal({
           try {
             const restored = await window.requestSharedRelogin(loginIdRef.current);
             if (!restored || gen !== generationRef.current) return;
-            onApplyAccount(restored, loginIdRef.current);
+            callbacksRef.current.onApplyAccount(restored, loginIdRef.current);
+            reloginResumeRef.current = null;
             setReloginResume(null);
             if (resume === 'payment') {
               await loadPaymentInternal(paymentOrderRef.current, gen, true);
@@ -252,7 +354,7 @@ export function CouponUseModal({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [onApplyAccount],
+    [],
   );
 
   const loadOrderStatusInternal = useCallback(
@@ -268,7 +370,7 @@ export function CouponUseModal({
           action: 'status',
         });
         if (gen !== generationRef.current) return;
-        onApplyAccount(res.account, loginIdRef.current);
+        callbacksRef.current.onApplyAccount(res.account, loginIdRef.current);
         const payable = res.payable === true;
         setOrderPayable(payable);
         if (!payable) {
@@ -277,16 +379,19 @@ export function CouponUseModal({
           setPaymentData(null);
         }
         if (res.state === 'closed') {
-          onOrderClosed(orderId);
+          callbacksRef.current.onOrderClosed(orderId);
           setPaymentOrderId('');
         } else {
-          onOrderStatusUpdated(orderId, payable ? '' : res.message || '');
+          callbacksRef.current.onOrderStatusUpdated(orderId, payable ? '' : res.message || '');
         }
         setInfoMessage(res.message || '');
       } catch (error) {
         if (gen !== generationRef.current) return;
         if (error instanceof ApiError) {
-          onApplyAccount(error.data.account as AccountPublic | undefined, loginIdRef.current);
+          callbacksRef.current.onApplyAccount(
+            error.data.account as AccountPublic | undefined,
+            loginIdRef.current,
+          );
           if (LOGIN_REQUIRED_CODES.has(error.code)) {
             void triggerRelogin('status', gen, !reloginResumeRef.current);
             return;
@@ -298,7 +403,7 @@ export function CouponUseModal({
         if (gen === generationRef.current) setBusy(false);
       }
     },
-    [onApplyAccount, onOrderClosed, onOrderStatusUpdated, triggerRelogin],
+    [triggerRelogin],
   );
 
   const loadPaymentInternal = useCallback(
@@ -317,7 +422,7 @@ export function CouponUseModal({
           captcha_token: captchaToken,
         });
         if (gen !== generationRef.current) return;
-        onApplyAccount(res.account, loginIdRef.current);
+        callbacksRef.current.onApplyAccount(res.account, loginIdRef.current);
         if (res.state === 'verification_required') {
           setCaptchaRequired(true);
           setCaptchaChallenge(res.challenge ?? null);
@@ -331,10 +436,10 @@ export function CouponUseModal({
           setOrderPayable(payable);
           if (!payable) setPaymentData(null);
           if (res.state === 'closed') {
-            onOrderClosed(orderId);
+            callbacksRef.current.onOrderClosed(orderId);
             setPaymentOrderId('');
           } else {
-            onOrderStatusUpdated(orderId, payable ? '' : res.message || '');
+            callbacksRef.current.onOrderStatusUpdated(orderId, payable ? '' : res.message || '');
           }
           setInfoMessage(res.message || '');
           return;
@@ -353,7 +458,10 @@ export function CouponUseModal({
         setCaptchaRequired(false);
         setCaptchaChallenge(null);
         if (error instanceof ApiError) {
-          onApplyAccount(error.data.account as AccountPublic | undefined, loginIdRef.current);
+          callbacksRef.current.onApplyAccount(
+            error.data.account as AccountPublic | undefined,
+            loginIdRef.current,
+          );
           if (LOGIN_REQUIRED_CODES.has(error.code)) {
             void triggerRelogin('payment', gen, !reloginResumeRef.current);
             return;
@@ -365,7 +473,7 @@ export function CouponUseModal({
         if (gen === generationRef.current) setBusy(false);
       }
     },
-    [onApplyAccount, onOrderClosed, onOrderStatusUpdated, triggerRelogin],
+    [triggerRelogin],
   );
 
   const loadLockedInternal = useCallback(
@@ -381,7 +489,7 @@ export function CouponUseModal({
           action: 'locked',
         });
         if (gen !== generationRef.current) return;
-        onApplyAccount(res.account, loginIdRef.current);
+        callbacksRef.current.onApplyAccount(res.account, loginIdRef.current);
         if (res.state === 'payment_required' && res.order) {
           setView('payment');
           setTitle('支付宝付款');
@@ -410,7 +518,10 @@ export function CouponUseModal({
       } catch (error) {
         if (gen !== generationRef.current) return;
         if (error instanceof ApiError) {
-          onApplyAccount(error.data.account as AccountPublic | undefined, loginIdRef.current);
+          callbacksRef.current.onApplyAccount(
+            error.data.account as AccountPublic | undefined,
+            loginIdRef.current,
+          );
           if (LOGIN_REQUIRED_CODES.has(error.code)) {
             void triggerRelogin('locked', gen, !reloginResumeRef.current);
             return;
@@ -422,7 +533,7 @@ export function CouponUseModal({
         if (gen === generationRef.current) setBusy(false);
       }
     },
-    [loadPaymentInternal, onApplyAccount, triggerRelogin],
+    [loadPaymentInternal, triggerRelogin],
   );
 
   const runPrepare = useCallback(
@@ -438,10 +549,10 @@ export function CouponUseModal({
           ...(retry ? { retry: true } : {}),
         });
         if (gen !== generationRef.current) return;
-        onApplyAccount(prepared.account, loginIdRef.current);
+        callbacksRef.current.onApplyAccount(prepared.account, loginIdRef.current);
         if (prepared.state === 'accepted') {
-          onSuccessToast('兑换成功', prepared.message || '已兑换完成。');
-          onClose(true);
+          callbacksRef.current.onSuccessToast('兑换成功', prepared.message || '已兑换完成。');
+          callbacksRef.current.onClose(true);
           return;
         }
         if (prepared.state === 'unconfirmed') {
@@ -466,10 +577,6 @@ export function CouponUseModal({
         }
         setOperation(prepared);
         setTitle(USE_NAMES[prepared.kind ?? ''] || USE_NAMES[item.use_kind ?? ''] || '使用卡券');
-        if (REDEMPTION_KINDS.has(prepared.kind ?? '')) {
-          await loadExchangeRiskSdk();
-          if (gen !== generationRef.current) return;
-        }
         setChargeAmount(prepared.choices?.[0]?.value ?? '');
         setInfoMessage(prepared.message || '核对后点击确认才会提交用券。');
         if (prepared.state === 'verification_required' && prepared.verification === 'captcha') {
@@ -479,7 +586,10 @@ export function CouponUseModal({
       } catch (error) {
         if (gen !== generationRef.current) return;
         if (error instanceof ApiError) {
-          onApplyAccount(error.data.account as AccountPublic | undefined, loginIdRef.current);
+          callbacksRef.current.onApplyAccount(
+            error.data.account as AccountPublic | undefined,
+            loginIdRef.current,
+          );
           if (LOGIN_REQUIRED_CODES.has(error.code)) {
             void triggerRelogin('prepare', gen, !reloginResumeRef.current);
             return;
@@ -492,18 +602,26 @@ export function CouponUseModal({
         if (gen === generationRef.current) setBusy(false);
       }
     },
-    [
-      loadOrderStatusInternal,
-      loadPaymentInternal,
-      onApplyAccount,
-      onClose,
-      onSuccessToast,
-      triggerRelogin,
-    ],
+    [loadOrderStatusInternal, loadPaymentInternal, triggerRelogin],
   );
+
+  const loadersRef = useRef({
+    runPrepare,
+    loadPaymentInternal,
+    loadOrderStatusInternal,
+    loadLockedInternal,
+  });
+  loadersRef.current = {
+    runPrepare,
+    loadPaymentInternal,
+    loadOrderStatusInternal,
+    loadLockedInternal,
+  };
 
   useEffect(() => {
     const gen = ++generationRef.current;
+    riskAbortRef.current?.abort();
+    riskAbortRef.current = null;
     setOperation(null);
     setRecheck(null);
     setSmsCode('');
@@ -518,6 +636,7 @@ export function CouponUseModal({
     setLockedOrderId('');
     setLockedMeta([]);
     setConfirmCancelOpen(false);
+    reloginResumeRef.current = null;
     setReloginResume(null);
     setReloginBusy(false);
     setConfirming(false);
@@ -530,7 +649,7 @@ export function CouponUseModal({
     if (mode.kind === 'use') {
       setView('prepare');
       setTitle(USE_NAMES[mode.item.use_kind ?? ''] || '使用卡券');
-      void runPrepare(mode.item, gen, false);
+      void loadersRef.current.runPrepare(mode.item, gen, false);
     } else if (mode.kind === 'payment') {
       setView('payment');
       setTitle('支付宝付款');
@@ -539,15 +658,20 @@ export function CouponUseModal({
       const payable = !mode.order.status_message;
       setOrderPayable(payable);
       setSubmitted(true);
-      if (payable) void loadPaymentInternal(mode.order.order_id, gen, false);
-      else void loadOrderStatusInternal(mode.order.order_id, gen);
+      if (payable) void loadersRef.current.loadPaymentInternal(mode.order.order_id, gen, false);
+      else void loadersRef.current.loadOrderStatusInternal(mode.order.order_id, gen);
     } else if (mode.kind === 'locked') {
       setView('locked');
       setTitle('核对原订单');
       setSubmitted(true);
-      void loadLockedInternal(mode.item, gen);
+      void loadersRef.current.loadLockedInternal(mode.item, gen);
     }
-  }, [mode, runPrepare, loadPaymentInternal, loadOrderStatusInternal, loadLockedInternal]);
+    return () => {
+      generationRef.current += 1;
+      riskAbortRef.current?.abort();
+      riskAbortRef.current = null;
+    };
+  }, [mode]);
 
   const handleSendSms = async () => {
     if (!operation?.operation_id || busy || submitted) return;
@@ -557,15 +681,21 @@ export function CouponUseModal({
     try {
       const res = await sendCouponUseSms(operation.operation_id);
       if (gen !== generationRef.current) return;
-      onApplyAccount(res.account, loginId);
+      callbacksRef.current.onApplyAccount(res.account, loginIdRef.current);
       setSmsCode('');
       setSmsSent(true);
       setInfoMessage(res.message);
     } catch (error) {
       if (gen !== generationRef.current) return;
-      if (error instanceof ApiError && LOGIN_REQUIRED_CODES.has(error.code)) {
-        void triggerRelogin('prepare', gen, !reloginResume);
-        return;
+      if (error instanceof ApiError) {
+        callbacksRef.current.onApplyAccount(
+          error.data.account as AccountPublic | undefined,
+          loginIdRef.current,
+        );
+        if (LOGIN_REQUIRED_CODES.has(error.code)) {
+          void triggerRelogin('prepare', gen, !reloginResumeRef.current);
+          return;
+        }
       }
       setErrorMessage(error instanceof Error ? error.message : '验证码发送失败。');
     } finally {
@@ -596,30 +726,28 @@ export function CouponUseModal({
         setInfoMessage('正在获取官方用券校验凭据…');
         const verified = await confirmCouponUse({ ...payload, prepare_risk: true });
         if (gen !== generationRef.current) return;
-        onApplyAccount(verified.account, loginId);
+        callbacksRef.current.onApplyAccount(verified.account, loginIdRef.current);
         if (verified.state !== 'risk_required' || !verified.sdk_server) {
           throw new Error('官方用券步骤未完成，请重新打开用券窗口。');
         }
-        const riskToken = await prepareExchangeRisk(verified.sdk_server);
-        if (gen !== generationRef.current) return;
-        const lidMatch = document.cookie.match(/(?:^|;\s*)_zw_kvani5r=([^;]*)/);
-        if (!lidMatch?.[1]) {
-          throw new ApiError(
-            '官方用券校验未完成，请重试；已通过的短信校验会保留。',
-            0,
-            'RISK_INITIALIZATION_FAILED',
-          );
+        riskAbortRef.current?.abort();
+        const riskController = new AbortController();
+        riskAbortRef.current = riskController;
+        const risk = await prepareExchangeRisk(verified.sdk_server, riskController.signal);
+        if (riskAbortRef.current === riskController) {
+          riskAbortRef.current = null;
         }
-        payload.risk_token = riskToken;
-        payload.risk_lid = lidMatch[1];
+        if (gen !== generationRef.current) return;
+        payload.risk_token = risk.token;
+        payload.risk_lid = risk.lid;
       }
 
       const result = await confirmCouponUse(payload);
       if (gen !== generationRef.current) return;
-      onApplyAccount(result.account, loginId);
+      callbacksRef.current.onApplyAccount(result.account, loginIdRef.current);
       if (result.state === 'accepted') {
-        onSuccessToast('兑换成功', result.message || '已完成卡券兑换。');
-        onClose(true);
+        callbacksRef.current.onSuccessToast('兑换成功', result.message || '已完成卡券兑换。');
+        callbacksRef.current.onClose(true);
         return;
       }
       if (result.state === 'verification_required' && result.verification === 'captcha') {
@@ -646,11 +774,14 @@ export function CouponUseModal({
       if (gen !== generationRef.current) return;
       const apiErr = error instanceof ApiError ? error : null;
       if (apiErr) {
-        onApplyAccount(apiErr.data.account as AccountPublic | undefined, loginId);
+        callbacksRef.current.onApplyAccount(
+          apiErr.data.account as AccountPublic | undefined,
+          loginIdRef.current,
+        );
         if (LOGIN_REQUIRED_CODES.has(apiErr.code)) {
           setConfirming(false);
           setSubmitted(false);
-          void triggerRelogin('prepare', gen, !reloginResume);
+          void triggerRelogin('prepare', gen, !reloginResumeRef.current);
           return;
         }
         if (apiErr.code === 'OPERATION_MISSING' || apiErr.code === 'OPERATION_EXPIRED') {
@@ -703,18 +834,18 @@ export function CouponUseModal({
     setInfoMessage('正在向官方提交取消订单并核对结果…');
     try {
       const res = await postCouponOrderAction({
-        login_id: loginId,
+        login_id: loginIdRef.current,
         order_id: orderId,
         action: 'cancel',
       });
       if (gen !== generationRef.current) return;
-      onApplyAccount(res.account, loginId);
+      callbacksRef.current.onApplyAccount(res.account, loginIdRef.current);
       setConfirmCancelOpen(false);
       setLockedOrderId('');
-      onOrderClosed(orderId);
+      callbacksRef.current.onOrderClosed(orderId);
       if (res.cancelled) {
-        onSuccessToast('已取消订单', res.message || '订单已取消。');
-        onClose(true);
+        callbacksRef.current.onSuccessToast('已取消订单', res.message || '订单已取消。');
+        callbacksRef.current.onClose(true);
         return;
       }
       setOrderPayable(res.payable === true);
@@ -722,9 +853,15 @@ export function CouponUseModal({
     } catch (error) {
       if (gen !== generationRef.current) return;
       setConfirmCancelOpen(false);
-      if (error instanceof ApiError && LOGIN_REQUIRED_CODES.has(error.code)) {
-        void triggerRelogin('cancel', gen, !reloginResume);
-        return;
+      if (error instanceof ApiError) {
+        callbacksRef.current.onApplyAccount(
+          error.data.account as AccountPublic | undefined,
+          loginIdRef.current,
+        );
+        if (LOGIN_REQUIRED_CODES.has(error.code)) {
+          void triggerRelogin('cancel', gen, !reloginResumeRef.current);
+          return;
+        }
       }
       setErrorMessage(error instanceof Error ? error.message : '取消订单失败。');
       setInfoMessage('订单尚未确认取消，请先核对官方订单状态。');
@@ -878,6 +1015,7 @@ export function CouponUseModal({
                     onClick={() => {
                       const gen = generationRef.current;
                       const step = reloginResume;
+                      reloginResumeRef.current = null;
                       setReloginResume(null);
                       if (step === 'payment') {
                         void loadPaymentInternal(paymentOrderRef.current, gen, true);

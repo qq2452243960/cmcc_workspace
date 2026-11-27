@@ -95,6 +95,7 @@ export function MemberBenefitsPage() {
   const requestIdRef = useRef(0);
   const currentIdRef = useRef(currentId);
   currentIdRef.current = currentId;
+  const eligibilityAttemptRef = useRef<Record<string, number>>({});
 
   const safeHttpsUrl = (url?: string): string | undefined =>
     typeof url === 'string' && /^https:\/\//i.test(url.trim()) ? url.trim() : undefined;
@@ -102,16 +103,18 @@ export function MemberBenefitsPage() {
   const selectAccount = useCallback(async (id: string) => {
     const version = ++requestIdRef.current;
     currentIdRef.current = id;
+    eligibilityAttemptRef.current = {};
     setCurrentId(id);
     setData(null);
+    setEligibilitySelection({});
     setEligibilityResult({});
     setLoading(true);
     setErrorCode('');
     setMessage('正在查询该账号的会员权益…');
     try {
       const result = await fetchMemberBenefitsStatus(id);
-      window.dispatchEvent(new Event(WORKSPACE_EVENTS.memberBenefitsChanged));
       if (version !== requestIdRef.current) return;
+      window.dispatchEvent(new Event(WORKSPACE_EVENTS.memberBenefitsChanged));
       setData(result);
       const count = result.members.length + (result.products.length > 0 ? 1 : 0);
       setMessage(
@@ -141,8 +144,11 @@ export function MemberBenefitsPage() {
       } else {
         requestIdRef.current += 1;
         currentIdRef.current = '';
+        eligibilityAttemptRef.current = {};
         setCurrentId('');
         setData(null);
+        setEligibilitySelection({});
+        setEligibilityResult({});
         setMessage('请先在账号管理登录中国移动账号。');
       }
     } catch (error) {
@@ -161,6 +167,7 @@ export function MemberBenefitsPage() {
     };
     window.addEventListener('member-benefit-counts-updated', onCounts);
     return () => {
+      requestIdRef.current += 1;
       unsub();
       window.removeEventListener('member-benefit-counts-updated', onCounts);
     };
@@ -343,18 +350,30 @@ export function MemberBenefitsPage() {
     benefit: MemberBenefit,
     skuId: string,
   ) => {
+    const targetId = currentIdRef.current;
+    if (!targetId) return;
+    const epoch = requestIdRef.current;
     const key = `${member.id}:${benefit.key}`;
+    const attempt = (eligibilityAttemptRef.current[key] ?? 0) + 1;
+    eligibilityAttemptRef.current[key] = attempt;
     setEligibilityResult((prev) => ({
       ...prev,
       [key]: { checking: true, message: '正在核对官方资格…' },
     }));
     try {
       const res = await checkMemberOfferEligibility({
-        loginId: currentId,
+        loginId: targetId,
         memberId: member.id,
         benefitKey: benefit.key,
         skuId,
       });
+      if (
+        epoch !== requestIdRef.current
+        || currentIdRef.current !== targetId
+        || eligibilityAttemptRef.current[key] !== attempt
+      ) {
+        return;
+      }
       setEligibilityResult((prev) => ({
         ...prev,
         [key]: {
@@ -365,6 +384,13 @@ export function MemberBenefitsPage() {
         },
       }));
     } catch (error) {
+      if (
+        epoch !== requestIdRef.current
+        || currentIdRef.current !== targetId
+        || eligibilityAttemptRef.current[key] !== attempt
+      ) {
+        return;
+      }
       setEligibilityResult((prev) => ({
         ...prev,
         [key]: {
@@ -721,12 +747,20 @@ export function MemberBenefitsPage() {
                                                   .filter(Boolean)
                                                   .join(' · '),
                                               }))}
-                                              onChange={(val) =>
+                                              onChange={(val) => {
+                                                eligibilityAttemptRef.current[checkKey] =
+                                                  (eligibilityAttemptRef.current[checkKey] ?? 0) + 1;
                                                 setEligibilitySelection((prev) => ({
                                                   ...prev,
                                                   [checkKey]: val,
-                                                }))
-                                              }
+                                                }));
+                                                setEligibilityResult((prev) => {
+                                                  if (!(checkKey in prev)) return prev;
+                                                  const next = { ...prev };
+                                                  delete next[checkKey];
+                                                  return next;
+                                                });
+                                              }}
                                             />
                                             <Button
                                               size="small"

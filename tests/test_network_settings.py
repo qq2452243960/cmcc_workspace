@@ -77,11 +77,14 @@ class NetworkSettingsTests(TestCase):
         remote = {'base_url':'http://192.168.31.176:5500','environ_overrides':{'REMOTE_ADDR':'192.168.31.90'}}
         self.assertEqual(client.get('/api/network/status',**remote).status_code,428)
         self.assertEqual(client.post('/api/network/settings',json={'ipv4':False,'ipv6':False},**remote).status_code,428)
+        csrf = client.get('/api/csrf').json['csrf_token']
         self.assertEqual(client.post('/api/access/password', json={
-            'password':'network-test-password', 'confirmation':'network-test-password'}).status_code, 200)
+            'password':'network-test-password', 'confirmation':'network-test-password'},
+            headers={'X-CSRF-Token': csrf}).status_code, 200)
         self.assertEqual(client.post('/api/network/settings',json={'ipv4':False,'ipv6':True},
-            headers={'Origin':'http://evil.test'}).status_code,403)
-        response = client.post('/api/network/settings',json={'ipv4':False,'ipv6':True})
+            headers={'Origin':'http://evil.test', 'X-CSRF-Token': csrf}).status_code,403)
+        response = client.post('/api/network/settings',json={'ipv4':False,'ipv6':True},
+            headers={'X-CSRF-Token': csrf})
         self.assertEqual(response.status_code,200)
         self.assertEqual(response.json['settings'],{'ipv4':False,'ipv6':True,'custom':False,'addresses':[]})
         with client.get('/platforms') as page:

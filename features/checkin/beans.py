@@ -14,7 +14,7 @@ from urllib.parse import urljoin, urlsplit
 
 from recharge.cmcc import parse_server_time
 from workspace.accounts.storage import LoginStorageError
-from workspace.feature_runtime import ThreadPoolExecutor
+from workspace.feature_runtime import bind_regular_executor, shutdown_regular_executor
 
 from .client import CheckinError, _data
 from .activity_tasks import OPEN_TASKS, complete_activity_browse
@@ -185,8 +185,9 @@ def _amount(value):
 
 def _tasks(client, session):
     payload = _data(client._post(session, TASK_LIST), stage='签到任务查询')
+    raw = payload['tasks']
     tasks = []
-    for item in payload['tasks']:
+    for item in raw:
         award_type = str(item['awardType'])
         if award_type not in {'1', '2'}:
             continue  # Award type 3 is a make-up card.
@@ -199,7 +200,7 @@ def _tasks(client, session):
             'automatic': automatic, 'reason': reason,
             'requirement': item.get('subtitle', ''),
         })
-    return tasks
+    return tasks, raw
 
 
 def _catalog(client, session):
@@ -243,7 +244,8 @@ def _catalog(client, session):
 
 class CheckinBeans:
     def __init__(self, scheduler, storage, query=None, video_factory=None, cloud_factory=None,
-                 migu_factory=None, baidu_map_factory=None, taobao_factory=None, cainiao_factory=None):
+                 migu_factory=None, baidu_map_factory=None, taobao_factory=None, cainiao_factory=None,
+                 executor=None):
         self.scheduler, self.storage = scheduler, storage
         self.query = query
         self.video_factory = video_factory
@@ -274,9 +276,15 @@ class CheckinBeans:
         self.running = set()
         self.updating_logins = set()
         self.login_maintenance = None
-        self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='checkin-beans')
+        self.executor, self._owns_executor = bind_regular_executor(
+            executor, max_workers=2, thread_name_prefix='checkin-beans',
+        )
 
-    def forget(self, login_id):
+    def busy_login(self, login_id):
+        with self.lock:
+            return login_id in self.running
+
+    def forget(self, login_id, *, phone=''):
         with self.lock:
             if login_id in self.running:
                 raise CheckinError('该账号正在执行 AI 豆任务，请完成后退出。', 'TASK_BUSY', 409)
@@ -290,13 +298,17 @@ class CheckinBeans:
                     self.storage.save_activity_data('checkin-bean-tasks', updated)
                 self.data = updated
             if self.storage and not self.load_error:
-                if hasattr(self.storage, 'delete_activity_data'):
-                    self.storage.delete_activity_data(f'checkin-ai-beans:{login_id}')
-                else:
-                    self.storage.save_activity_data(f'checkin-ai-beans:{login_id}', {})
+                keys = [f'checkin-ai-beans:{login_id}', f'checkin-migu-device:{login_id}']
+                if isinstance(phone, str) and phone and phone != login_id:
+                    keys.append(f'checkin-migu-device:{phone}')
+                for key in keys:
+                    if hasattr(self.storage, 'delete_activity_data'):
+                        self.storage.delete_activity_data(key)
+                    else:
+                        self.storage.save_activity_data(key, {})
 
     def shutdown(self):
-        self.executor.shutdown(wait=False, cancel_futures=True)
+        shutdown_regular_executor(self.executor, owns_executor=self._owns_executor, wait=False, cancel_futures=True)
 
     def _account_lock(self, login_id):
         with self.lock:
@@ -322,9 +334,9 @@ class CheckinBeans:
     def end_login_update(self,login_id):
         with self.lock:self.updating_logins.discard(login_id)
 
-    def _state(self, login_id, client, session):
+    def _state(self, login_id, client, session, *, include_raw=False):
         status = _catalog(client, session)
-        status['tasks'] = _tasks(client, session)
+        status['tasks'], raw_tasks = _tasks(client, session)
         saved = self.data.get(login_id, {})
         for row in status['tasks']:
             row['partner_service']={BAIDU_MAP_TASK_NAME:'baidu-map',TAOBAO_TASK_NAME:'taobao',CAINIAO_TASK_NAME:'taobao'}.get(row['name'])
@@ -363,7 +375,7 @@ class CheckinBeans:
                     or any(row['id'] == pending['id'] and row['state'] in confirmed for row in rows)):
                 self._save(login_id, {})
         status['pending'] = bool(self.pending[login_id])
-        return status
+        return (status, raw_tasks) if include_raw else status
 
     def run(self, login_id, *, kind=None, item_id=None, cost=None):
         client = self.scheduler.client_factory(lambda: self.scheduler.credentials(login_id))
@@ -489,7 +501,23 @@ class CheckinBeans:
                     self.queue(login_id)
             self.queue(automatic=True)
 
-    def _browse(self, login_id, client, session, snapshot, item, month):
+    def _refresh_tasks_after_browse(self, login_id, client, session, task_id, day_stamp):
+        tasks, _ = _tasks(client, session)
+        task = next((row for row in tasks if row['id'] == task_id), None)
+        if not tasks:
+            saved = self.data.get(login_id, {})
+            if saved.get('date') == day_stamp:
+                known = next((deepcopy(row) for row in saved.get('tasks', []) if row['id'] == task_id), None)
+                if known is not None:
+                    info = _data(client._post(session, TASK_INFO, {'taskId': task_id}))
+                    if str(info.get('taskId')) == task_id:
+                        known['state'] = {'0': 'unfinished', '1': 'claimable', '2': 'claimed'}.get(str(info.get('status')), 'unknown')
+                    task = known
+        if task is not None and task['state'] in {'claimable', 'claimed'}:
+            self._save(login_id, {})
+        return task
+
+    def _browse(self, login_id, client, session, snapshot, item, month, day_stamp=None):
         task_id = str(item['taskId'])
         info = _data(client._post(session, TASK_INFO, {'taskId': task_id}), stage='查询任务参数')
         expected_type = str(item['taskCategory'])
@@ -518,8 +546,8 @@ class CheckinBeans:
                     raise CheckinError('任务页跳转到了未接入的入口，未提交完成记录。', 'TASK_PAGE_CHANGED', 409)
             if page.status_code != 200:
                 raise CheckinError(f'任务页面 HTTP {page.status_code}，未提交完成记录。', 'TASK_PAGE_FAILED')
-        pending = {'kind': 'finish', 'id': task_id, 'month': month,
-                   'date': self.scheduler.now().date().isoformat()}
+        day = day_stamp or self.scheduler.now().date().isoformat()
+        pending = {'kind': 'finish', 'id': task_id, 'month': month, 'date': day}
         if cainiao_task:
             if self.cainiao_factory is None:
                 raise CheckinError('当前账号尚未接入菜鸟兼容授权。','TAOBAO_LOGIN_REQUIRED',401)
@@ -579,8 +607,7 @@ class CheckinBeans:
             response = client._post(session, FINISH, body, snapshot=snapshot,
                                    before_submit=lambda: self._save(login_id, pending))
             _data(response, stage='查询任务完成')
-        state = self._state(login_id, client, session)
-        task = next((row for row in state['tasks'] if row['id'] == task_id), None)
+        task = self._refresh_tasks_after_browse(login_id, client, session, task_id, day)
         if task is None or task['state'] not in {'claimable', 'claimed'}:
             raise CheckinError('官方尚未确认任务完成，请先查询结果。', 'RESULT_UNCERTAIN', 409, uncertain=True)
         return task['state']
@@ -597,14 +624,13 @@ class CheckinBeans:
                          retry_at=None, attempts=attempts + 1, code='', message='正在查询官方任务进度')
             client = self.scheduler.client_factory(lambda: self.scheduler.credentials(login_id))
             with client._session() as (session, snapshot), self._account_lock(login_id):
-                state = self._state(login_id, client, session)
+                state, tasks = self._state(login_id, client, session, include_raw=True)
                 if state['pending']:
                     raise CheckinError('上次提交结果待核实，已暂停自动任务。', 'RESULT_UNCERTAIN', 409, uncertain=True)
                 if not state['tasks_available']:
                     raise CheckinError('官方当前未提供任务列表，等待服务恢复后继续。', 'UPSTREAM_TASKS_UNAVAILABLE', 503)
                 initial_balance = state['balance']
                 self._record(login_id, before=initial_balance, balance=initial_balance)
-                tasks = _data(client._post(session, TASK_LIST))['tasks']
                 deferred = {}
                 claimed_ids = []
                 month_stamp, day_stamp = state['server_time'][:7], state['server_time'][:10]
@@ -617,7 +643,7 @@ class CheckinBeans:
                             if not _task_support(item)[0]:
                                 continue
                             self._record(login_id, message='正在执行 ' + item['taskName'])
-                            current = self._browse(login_id, client, session, snapshot, item, month_stamp)
+                            current = self._browse(login_id, client, session, snapshot, item, month_stamp, day_stamp)
                             if current == 'claimed':
                                 continue
                         if str(item['status']) not in {'0', '1'}:

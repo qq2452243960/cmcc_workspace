@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccountManagerCore } from '../components/AccountManagerCore';
 import { WorkspaceProviders } from '../core/providers';
@@ -107,23 +107,27 @@ describe('P2: AccountManagerCore and InformationPage', () => {
     expect(iframe.getAttribute('src')).toContain('challenge_id=chal-99');
 
     // Spoofed origin or mismatched source must be ignored
-    window.dispatchEvent(
-      new MessageEvent('message', {
-        origin: 'https://evil.example',
-        source: iframe.contentWindow,
-        data: { type: 'app-login-captcha-success', challenge_id: 'chal-99', token: 'bad-token' },
-      }),
-    );
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: 'https://evil.example',
+          source: iframe.contentWindow,
+          data: { type: 'app-login-captcha-success', challenge_id: 'chal-99', token: 'bad-token' },
+        }),
+      );
+    });
     expect(loginCalls).toHaveLength(1);
 
     // Valid same-origin + exact iframe source completes login automatically
-    window.dispatchEvent(
-      new MessageEvent('message', {
-        origin: window.location.origin,
-        source: iframe.contentWindow,
-        data: { type: 'app-login-captcha-success', challenge_id: 'chal-99', token: 'valid-tok' },
-      }),
-    );
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: window.location.origin,
+          source: iframe.contentWindow,
+          data: { type: 'app-login-captcha-success', challenge_id: 'chal-99', token: 'valid-tok' },
+        }),
+      );
+    });
 
     await waitFor(() => expect(loginCalls).toHaveLength(2));
     expect(loginCalls[1]).toMatchObject({
@@ -132,7 +136,10 @@ describe('P2: AccountManagerCore and InformationPage', () => {
       risk_token: 'valid-tok',
       challenge_id: 'chal-99',
     });
-    expect(onLoginSuccess).toHaveBeenCalledWith(expect.objectContaining({ id: 'acc-2' }));
+    expect(await screen.findByText(/账号已加入共享账号池/)).toBeInTheDocument();
+    await waitFor(() =>
+      expect(onLoginSuccess).toHaveBeenCalledWith(expect.objectContaining({ id: 'acc-2' })),
+    );
   });
 
   it('AccountManagerCore supports status filtering, inline remark edit, and relogin mode banner', async () => {

@@ -222,6 +222,134 @@ class SchedulerTests(unittest.TestCase):
             with self.assertRaises(ActivityError):
                 retry_policy(data)
 
+    def test_sync_automatic_skips_busy_or_locked_removed_account_without_keyerror_then_closes_outside_scheduler_lock(self):
+        account = self.manager.get('default')
+        account.pool_login_id = 'gone-login'
+        self.scheduler.jobs['default'] = {
+            'account_id': 'default', 'managed': True, 'enabled': True, 'state': 'waiting',
+            'run_at': NOW.isoformat(), 'next_run_at': NOW.isoformat(), 'weekly': True, 'immediate': False,
+            **retry_policy({}), 'attempts': 0, 'submissions': 0, 'history': [], 'result': None,
+            'message': 'waiting', 'updated_at': NOW.isoformat(),
+        }
+        shared = []
+        self.scheduler.configure_automatic(lambda: shared, lambda item: account)
+
+        close_observations = []
+
+        def tracked_close():
+            obs = {}
+
+            def probe():
+                sched_acquired = self.scheduler.lock.acquire(blocking=False)
+                if sched_acquired:
+                    self.scheduler.lock.release()
+                op_acquired = account.client.operation_lock.acquire(blocking=False)
+                if op_acquired:
+                    account.client.operation_lock.release()
+                obs['scheduler_lock_free'] = sched_acquired
+                obs['operation_lock_held'] = not op_acquired
+
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join(2)
+            close_observations.append(obs)
+            account.client.mode = 'none'
+
+        account.client.close = Mock(side_effect=tracked_close)
+
+        # Case 1: daily.active marks the removed login busy -> skip without KeyError or close.
+        self.scheduler.daily = Mock(active={'gone-login'})
+        self.scheduler.sync_automatic()
+        self.assertIn('default', self.scheduler.jobs)
+        account.client.close.assert_not_called()
+        self.scheduler.daily.active.clear()
+
+        # Case 2: operation_lock held by another thread -> non-blocking skip without KeyError or deadlock.
+        entered, release = threading.Event(), threading.Event()
+
+        def hold_op_lock():
+            with account.client.operation_lock:
+                entered.set()
+                release.wait(3)
+
+        holder = threading.Thread(target=hold_op_lock)
+        holder.start()
+        self.assertTrue(entered.wait(2))
+        try:
+            self.scheduler.sync_automatic()
+            self.assertIn('default', self.scheduler.jobs)
+            account.client.close.assert_not_called()
+        finally:
+            release.set()
+            holder.join(2)
+
+        # Case 3: once idle, sync_automatic pops the job, closes outside scheduler.lock while holding operation_lock,
+        # and releases operation_lock cleanly afterwards.
+        self.scheduler.sync_automatic()
+        self.assertNotIn('default', self.scheduler.jobs)
+        account.client.close.assert_called_once()
+        self.assertEqual(close_observations, [{'scheduler_lock_free': True, 'operation_lock_held': True}])
+
+        after = {}
+
+        def verify_unlocked():
+            acquired = account.client.operation_lock.acquire(blocking=False)
+            if acquired:
+                account.client.operation_lock.release()
+            after['released'] = acquired
+
+        checker = threading.Thread(target=verify_unlocked)
+        checker.start()
+        checker.join(2)
+        self.assertTrue(after['released'])
+
+    def test_sync_automatic_releases_operation_lock_if_close_raises(self):
+        account = self.manager.get('default')
+        account.pool_login_id = 'gone-login'
+        self.scheduler.jobs['default'] = {
+            'account_id': 'default', 'managed': True, 'enabled': True, 'state': 'waiting',
+            'run_at': NOW.isoformat(), 'next_run_at': NOW.isoformat(), 'weekly': True, 'immediate': False,
+            **retry_policy({}), 'attempts': 0, 'submissions': 0, 'history': [], 'result': None,
+            'message': 'waiting', 'updated_at': NOW.isoformat(),
+        }
+        self.scheduler.configure_automatic(lambda: [], lambda item: account)
+        account.client.close = Mock(side_effect=RuntimeError('close boom'))
+        with self.assertRaises(RuntimeError):
+            self.scheduler.sync_automatic()
+
+        after = {}
+
+        def verify_unlocked():
+            acquired = account.client.operation_lock.acquire(blocking=False)
+            if acquired:
+                account.client.operation_lock.release()
+            after['released'] = acquired
+
+        checker = threading.Thread(target=verify_unlocked)
+        checker.start()
+        checker.join(2)
+        self.assertTrue(after['released'])
+
+    def test_daemon_loop_logs_tick_exception_and_stays_alive(self):
+        calls = {'count': 0}
+        second_seen = threading.Event()
+
+        def flaky_tick():
+            calls['count'] += 1
+            if calls['count'] == 1:
+                raise RuntimeError('transient tick boom')
+            second_seen.set()
+            self.scheduler.shutdown_event.set()
+
+        self.scheduler.tick = flaky_tick
+        self.scheduler._idle_interval = lambda: 0.01
+        with self.assertLogs('recharge.scheduler', level='ERROR') as captured:
+            self.scheduler.start()
+            self.assertTrue(second_seen.wait(2))
+            self.scheduler.thread.join(2)
+        self.assertEqual(calls['count'], 2)
+        self.assertTrue(any('周三充值日调度循环异常' in msg and 'transient tick boom' in msg for msg in captured.output))
+
 
 class MultiAccountApiTests(unittest.TestCase):
     def setUp(self):

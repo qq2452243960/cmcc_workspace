@@ -62,6 +62,31 @@ import {
 
 const { Title, Text, Link } = Typography;
 
+export const LINGXI_ACTIVE_POLL_MS = 2000;
+export const LINGXI_IDLE_POLL_MS = 10000;
+export const LINGXI_UPCOMING_WINDOW_MS = 60_000;
+
+export function computeLingxiPollIntervalMs(
+  tasks: LingxiTask[],
+  settings: Pick<LingxiSettings, 'running' | 'queued'>,
+  now = Date.now(),
+): number {
+  if (settings.running > 0 || settings.queued > 0) {
+    return LINGXI_ACTIVE_POLL_MS;
+  }
+  for (const task of tasks) {
+    if (ACTIVE_STATES.has(task.state)) {
+      return LINGXI_ACTIVE_POLL_MS;
+    }
+    if (!task.enabled) continue;
+    const dueAt = Date.parse(task.next_run_at || task.run_at);
+    if (Number.isFinite(dueAt) && dueAt - now <= LINGXI_UPCOMING_WINDOW_MS) {
+      return LINGXI_ACTIVE_POLL_MS;
+    }
+  }
+  return LINGXI_IDLE_POLL_MS;
+}
+
 export function LingxiTasksPage() {
   const { message } = App.useApp();
   const [tasks, setTasks] = useState<LingxiTask[]>([]);
@@ -152,9 +177,11 @@ export function LingxiTasksPage() {
     });
   }, [refreshTasks]);
 
+  const pollIntervalMs = computeLingxiPollIntervalMs(tasks, settings);
+
   useVisibilityPoll(() => {
     void refreshTasks();
-  }, 2000);
+  }, pollIntervalMs);
 
   const accountRailItems = useMemo<AccountRailItem[]>(() => {
     const map = new Map<

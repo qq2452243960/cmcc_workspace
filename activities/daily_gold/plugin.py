@@ -6,10 +6,10 @@ from .scheduler import DailyGoldScheduler, SCOPE
 
 
 class Controller:
-    def __init__(self, credentials, accounts, storage, cache):
+    def __init__(self, credentials, accounts, storage, cache, *, executor=None):
         self.deleted = False
         self.cache = cache
-        self.scheduler = DailyGoldScheduler(credentials, accounts, storage=storage,
+        self.scheduler = DailyGoldScheduler(credentials, accounts, storage=storage, executor=executor,
             client_factory=lambda provider: DailyGoldClient(provider, credential_cache=self.cache,
                 protocol=self.scheduler.data['campaign'].get('protocol')))
 
@@ -28,7 +28,8 @@ class Controller:
 
 
 def register(app, credentials, accounts, storage):
-    controller = Controller(credentials, accounts, storage, app.extensions['credential_cache'])
+    controller = Controller(credentials, accounts, storage, app.extensions['credential_cache'],
+                            executor=app.extensions.get('regular_executor'))
     blueprint = Blueprint('daily_gold', __name__, template_folder='templates', static_folder='static',
                           static_url_path='/activities/daily-gold/static')
 

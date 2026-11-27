@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { ApiError, apiRequest } from '../core/http';
 import { useWorkspaceTheme } from '../core/themeBase';
 import type { ThemePreference } from '../core/themeBase';
+import { parseSafeInternalPath } from '../core/url';
 import '../core/styles/tokens.css';
 
 interface AccessStatus {
@@ -14,22 +15,7 @@ interface AccessStatus {
 
 export function resolveDestination(rawInput?: string): string {
   const raw = rawInput ?? (new URLSearchParams(window.location.search).get('next') || '/');
-  if (!raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\')) {
-    return '/';
-  }
-  try {
-    const target = new URL(raw, window.location.origin);
-    if (
-      target.origin === window.location.origin
-      && target.pathname !== '/access'
-      && !target.pathname.startsWith('//')
-    ) {
-      return `${target.pathname}${target.search}${target.hash}`;
-    }
-  } catch {
-    // Invalid URL falls back to workspace home
-  }
-  return '/';
+  return parseSafeInternalPath(raw, ['/access']) ?? '/';
 }
 
 const THEME_OPTIONS: ReadonlyArray<{ value: ThemePreference; label: string }> = [

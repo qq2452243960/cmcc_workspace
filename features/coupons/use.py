@@ -6,144 +6,62 @@ Submission results and the account reference needed to resume payment are encryp
 import base64
 from contextlib import contextmanager
 from copy import deepcopy
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, ROUND_DOWN, ROUND_CEILING, ROUND_FLOOR
 import hashlib
 import hmac
 import json
 import logging
 import re
-import secrets
 import socket
-from threading import Lock, RLock
+from threading import RLock
 import time
 from types import SimpleNamespace
-from urllib.parse import urlsplit, parse_qs
 
 from cryptography.exceptions import InvalidTag
-from workspace.http_transport import requests,CurlHttpVersion
+from workspace.http_transport import requests, CurlHttpVersion
 
-from features.coupons.client import (CouponClient, CouponError, ORIGIN, ENTRY, _cbc_encrypt,
-                           _item, _payload, _unpack, RECHARGE_CARD_TYPES, COUPON_PROTOCOLS)
-from features.coupons.alipay import CouponAlipay, CouponAlipayError
+from features.coupons.client import (
+    COUPON_PROTOCOLS,
+    CouponClient,
+    ENTRY,
+    ORIGIN,
+    _cbc_encrypt,
+    _item,
+    _payload,
+    _unpack,
+)
+from features.coupons.alipay import CouponAlipay
 from features.coupons.cashier_h5 import CouponCashierH5
 from workspace.accounts.login import AppLoginSession
+from workspace.accounts.storage import LoginStorageError
 from features.coupons.reminders import CouponReminders
-from features.coupons.recharge_device import RechargeDevices, RechargeDeviceError
-from features.coupons.native_captcha import RechargeCaptchaError
+from features.coupons.recharge_device import RechargeDevices
+from ._common import (
+    MAX_PREVIOUS_ATTEMPTS,
+    PAYMENT_WINDOW_SECONDS,
+    RECORD_RETENTION_SECONDS,
+    USE_RELOGIN_ERRORS,
+    WALLET_LOGIN_ERRORS,
+    CouponError,
+    CouponUseError,
+    _UnknownSubmission,
+    _choices,
+    _is_expired_terminal,
+    _json,
+)
 from ._orders import CouponOrdersMixin
 from ._redemption import CouponRedemptionMixin
 
-
-# The official recharge confirmation states payment must finish within 30 minutes.
-# This is the order's payment window, independent of coupon validity or login TTL.
-PAYMENT_WINDOW_SECONDS = 30*60
-WALLET_LOGIN_ERRORS = {'500003', 'COUPON_LOGIN_REQUIRED'}
-# Recharge 531022 has a separate re-login rule; it does not expire wallet/device credentials.
-USE_RELOGIN_ERRORS = WALLET_LOGIN_ERRORS | {'APP_LOGIN_REQUIRED', 'APP_SESSION_EXPIRED', '531022'}
-CAPTCHA_PENDING = {'state':'verification_required','verification':'captcha',
-                   'message':'正在等待中国移动官方验证，通过后会继续生成待支付订单。'}
-
-
-class CouponUseError(CouponError):
-    pass
-
-
-class _UnknownSubmission(CouponUseError):
-    pass
-
-
-def _json(value):
-    return json.dumps(value, ensure_ascii=False, separators=(',', ':'))
-
-
-def _money(value):
-    try:
-        number = Decimal(str(value))
-    except InvalidOperation as error:
-        raise CouponUseError('官方未提供有效的卡券金额。', 'AMOUNT_MISSING', 409) from error
-    if not number.is_finite() or number <= 0:
-        raise CouponUseError('官方未提供有效的卡券金额。', 'AMOUNT_MISSING', 409)
-    return number
-
-
-def _decimal_text(number):
-    return format(number, 'f').rstrip('0').rstrip('.') if '.' in format(number, 'f') else str(number)
-
-
-def _choices(rule, amount_rule=None):
-    sale_type = str(rule.get('saleType'))
-    if sale_type not in ('7', '8', '10', '15'):
-        raise CouponUseError('此券优惠规则尚未接入，请在 APP 使用此券。', 'RULE_UNSUPPORTED', 409)
-    discount_cap = None
-    raw_cap = rule.get('capDiscount')
-    if sale_type == '8' and raw_cap is not None:
-        try:
-            cap_in_cents = Decimal('0' if raw_cap == '' else str(raw_cap))
-        except InvalidOperation as error:
-            raise CouponUseError('官方折扣上限格式无效，本次没有生成订单。', 'RULE_MISSING', 409) from error
-        if not cap_in_cents.is_finite() or cap_in_cents < 0:
-            raise CouponUseError('官方折扣上限格式无效，本次没有生成订单。', 'RULE_MISSING', 409)
-        discount_cap = cap_in_cents / 100
-    bands = []
-    for text in str(rule.get('saleCode') or '').split(','):
-        match = re.fullmatch(r'(\d+(?:\.\d+)?)~(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)', text.strip())
-        if not match:
-            raise CouponUseError('官方充值规则无法解析，本次没有生成订单。', 'RULE_MISSING', 409)
-        band = tuple(Decimal(part) for part in match.groups())
-        if band[0] > band[1] or (sale_type == '8' and band[2] > 1):
-            raise CouponUseError('官方充值规则区间无效，本次没有生成订单。', 'RULE_MISSING', 409)
-        bands.append(band)
-    limits = amount_rule or {}
-    minimum = _money(limits.get('minAmount') or 10).quantize(Decimal('.01'), rounding=ROUND_DOWN)
-    maximum = _money(limits.get('maxAmount') or 1000).quantize(Decimal('.01'), rounding=ROUND_DOWN)
-    if minimum > maximum:
-        raise CouponUseError('官方充值金额范围无效。', 'RULE_MISSING', 409)
-    candidates = {Decimal(value) for value in (20, 30, 50, 100, 200, 500, 1000)}
-    candidates.update(max(low, minimum).quantize(Decimal('.01'), rounding=ROUND_CEILING)
-                      for low, high, _ in bands if max(low, minimum) <= min(high, maximum))
-    if sale_type == '8':
-        candidates.update(min(high, maximum).quantize(Decimal('.01'), rounding=ROUND_FLOOR)
-                          for low, high, _ in bands if max(low, minimum) <= min(high, maximum))
-    rounding = {'1': ROUND_CEILING, '2': ROUND_FLOOR}.get(str(rule.get('discountFormat') or ''), ROUND_HALF_UP)
-    choices = []
-    for original in sorted(candidates):
-        if not minimum <= original <= maximum:
-            continue
-        eligible = [discount for low, high, discount in bands if low <= original <= high]
-        if eligible:
-            discount = eligible[-1]
-            if sale_type == '7':
-                payment = original
-            elif sale_type == '8':
-                payment = original * discount
-                if discount_cap is not None:
-                    payment = max(payment, original - discount_cap)
-                # The recharge page rounds the cent value to five decimal places first.
-                payment = payment.quantize(Decimal('.0000001'), rounding=ROUND_HALF_UP)
-            else:
-                payment = original - discount
-            payment = payment.quantize(Decimal('.01'), rounding=rounding)
-            credit = (original+discount if sale_type == '7' else original).quantize(Decimal('.01'), rounding=rounding)
-            if payment <= 0:
-                continue
-            paid_number = int(payment) if payment == payment.to_integral_value() else float(payment)
-            special = sale_type == '15' or str(rule.get('pcardType') or rule.get('pCardType')) == 'hf0011'
-            choices.append({'value': _decimal_text(original), 'amount': paid_number,
-                            'payment': format(payment, '.2f'), 'credit': format(credit, '.2f'),
-                            'submit_amount': format(original, '.2f') if special else paid_number,
-                            'special_reduction': format(original-payment, '.2f') if special else None,
-                            'label': f'充值 {_decimal_text(original)} 元 · 实付 {_decimal_text(payment)} 元，到账 {_decimal_text(credit)} 元'})
-    if not choices:
-        raise CouponUseError('此券当前没有可用的充值档位，请前往 APP 查看。', 'NO_CHOICE', 409)
-    if sale_type == '8':
-        return [choices[-1]]
-
-    def value_rank(choice):
-        payment = Decimal(choice['payment'])
-        return -(Decimal(choice['credit']) - payment) / payment, payment
-
-    best = min(choices, key=value_rank)
-    return [best]
+__all__ = (
+    'CouponAlipay',
+    'CouponCashierH5',
+    'CouponClient',
+    'CouponError',
+    'CouponUseError',
+    'CouponUseManager',
+    'PAYMENT_WINDOW_SECONDS',
+    '_choices',
+    'socket',
+)
 
 
 class CouponUseManager(CouponOrdersMixin, CouponRedemptionMixin):
@@ -160,39 +78,88 @@ class CouponUseManager(CouponOrdersMixin, CouponRedemptionMixin):
         self.payment_locks = {}
         self.payment_running = set()
         self.locked_orders = {}
-        self.data = (storage.load_coupon_use_data() if storage is not None else None) or {}
+        self.load_error = ''
+        saved = None
+        if storage is not None:
+            try:
+                loaded = storage.load_coupon_use_data()
+                if loaded is not None and not isinstance(loaded, dict):
+                    raise ValueError('卡券使用记录格式无效，已保留原数据库。')
+                saved = loaded
+            except (LoginStorageError, ValueError) as error:
+                self.load_error = str(error)
+        self.data = saved or {}
         self.reminders = CouponReminders(storage)
         self.recharge_devices = recharge_devices if recharge_devices is not None else RechargeDevices(storage)
         self.recharge_captcha=recharge_captcha
-        if any(record['state'] == 'submitted' for record in self.data.values()):
-            recovered = deepcopy(self.data)
-            for record in recovered.values():
-                if record['state'] == 'submitted':
-                    record.update(state='unknown', result={'state': 'unknown',
-                        'message': '上次提交中断，结果待核实；请在 APP 查询，本程序不会重复提交。'})
-            self._save(recovered)
-        self._expire_pending()
+        if not self.load_error:
+            if any(isinstance(record, dict) and record.get('state') == 'submitted' for record in self.data.values()):
+                recovered = deepcopy(self.data)
+                for record in recovered.values():
+                    if isinstance(record, dict) and record.get('state') == 'submitted':
+                        record.update(state='unknown', result={'state': 'unknown',
+                            'message': '上次提交中断，结果待核实；请在 APP 查询，本程序不会重复提交。'})
+                try:
+                    self._save(recovered)
+                except LoginStorageError as error:
+                    self.load_error = str(error)
+            if not self.load_error:
+                try:
+                    self._expire_pending()
+                except LoginStorageError as error:
+                    self.load_error = str(error)
+
+    @staticmethod
+    def _prune_records(data, now=None):
+        cutoff = (time.time() if now is None else now) - RECORD_RETENTION_SECONDS
+        cleaned = {}
+        for key, record in data.items():
+            if _is_expired_terminal(record, cutoff):
+                continue
+            if (isinstance(record, dict) and isinstance(record.get('previous_attempts'), list)
+                    and len(record['previous_attempts']) > MAX_PREVIOUS_ATTEMPTS):
+                record = {**record, 'previous_attempts': record['previous_attempts'][-MAX_PREVIOUS_ATTEMPTS:]}
+            cleaned[key] = record
+        return cleaned
 
     def _save(self, data):
+        if self.load_error:
+            raise LoginStorageError(self.load_error)
+        pruned = self._prune_records(data)
         if self.storage is not None:
-            self.storage.save_coupon_use_data(data)
-        self.data = data
+            self.storage.save_coupon_use_data(pruned)
+        self.data = pruned
 
     def _expire_pending(self):
         now = time.time()
+        cutoff = now - RECORD_RETENTION_SECONDS
         with self.lock:
             updated = None
-            for key,record in self.data.items():
-                if record['state'] != 'payment_required':continue
+            stale_keys = []
+            for key, record in self.data.items():
+                if not isinstance(record, dict):
+                    continue
+                if _is_expired_terminal(record, cutoff):
+                    stale_keys.append(key)
+                    continue
+                if (isinstance(record.get('previous_attempts'), list)
+                        and len(record['previous_attempts']) > MAX_PREVIOUS_ATTEMPTS):
+                    if updated is None:
+                        updated = deepcopy(self.data)
+                    updated[key]['previous_attempts'] = updated[key]['previous_attempts'][-MAX_PREVIOUS_ATTEMPTS:]
+                if record.get('state') != 'payment_required':
+                    continue
                 deadline = record.get('payment_expires_at')
                 if deadline is None and record.get('created_at') is not None:
                     deadline = record['created_at']+PAYMENT_WINDOW_SECONDS
                 # Old records without a creation time need the existing official
                 # order check; neither order number nor coupon absence proves age.
-                if deadline is None:continue
+                if deadline is None:
+                    continue
                 expired = deadline <= now
                 if expired or record.get('payment_expires_at') != deadline:
-                    if updated is None:updated = deepcopy(self.data)
+                    if updated is None:
+                        updated = deepcopy(self.data)
                     row = updated[key]
                     row['payment_expires_at'] = deadline
                     if expired:
@@ -200,7 +167,12 @@ class CouponUseManager(CouponOrdersMixin, CouponRedemptionMixin):
                             result={'state':'closed','message':'此订单的 30 分钟付款窗口已结束，已移出待支付列表；未付款且未取消的订单可能占用原券最长 48 小时，支付和到账结果以官方订单记录为准。'})
                         row.pop('payment',None)
                         self.payment_challenges.pop((row.get('login_id'),row.get('order_id')),None)
-            if updated is not None:self._save(updated)
+            if stale_keys and updated is None:
+                updated = deepcopy(self.data)
+            if updated is not None:
+                for key in stale_keys:
+                    updated.pop(key, None)
+                self._save(updated)
 
     def _close(self, operation, *, error=None):
         if (error is not None and error.code in WALLET_LOGIN_ERRORS and self.credential_cache is not None
@@ -267,6 +239,14 @@ class CouponUseManager(CouponOrdersMixin, CouponRedemptionMixin):
                 self.locked_orders.pop(key, None)
             for key in [k for k in self.payment_locks if k[0] == login_id and k not in self.payment_running]:
                 self.payment_locks.pop(key, None)
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
+            filtered = {
+                key: record for key, record in self.data.items()
+                if not (isinstance(record, dict) and record.get('login_id') == login_id)
+            }
+            if len(filtered) != len(self.data):
+                self._save(filtered)
         self.reminders.forget(login_id)
         self.recharge_devices.forget(login_id)
 
@@ -322,20 +302,23 @@ class CouponUseManager(CouponOrdersMixin, CouponRedemptionMixin):
         if result is None:
             result = client.query(state=state, page=page, sort=sort,recover_login=not recovered, observe=observe)
         with self.lock:
-            updated = deepcopy(self.data)
+            updated = None
             confirmed = {}
             for item in result['items']:
                 if item['status'] != 'used':
                     continue
                 key = hashlib.sha256(_json([login_id, item['id']]).encode()).hexdigest()
-                record = updated.get(key)
+                record = (updated if updated is not None else self.data).get(key)
                 if record and record['state'] == 'unknown':
+                    if updated is None:
+                        updated = deepcopy(self.data)
+                        record = updated[key]
                     accepted = {'state': 'accepted', 'message': ('流量券已兑换，官方卡券记录已确认使用。'
                         if item['category'] == 'flow' else '卡券已使用，官方历史记录已确认。')}
                     record.update(state='accepted', result=accepted, login_id=login_id,
                                   coupon_id=item['id'], coupon_name=item['name'], verified_at=time.time())
                     confirmed[key] = accepted
-            if confirmed:
+            if updated is not None:
                 self._save(updated)
                 for item in self.operations.values():
                     if item.key in confirmed and item.result is not None and item.result['state'] == 'unknown':
@@ -383,15 +366,16 @@ class CouponUseManager(CouponOrdersMixin, CouponRedemptionMixin):
         """Attach legacy orders only when their original account/coupon digest matches."""
         self._expire_pending()
         with self.lock:
-            updated = deepcopy(self.data)
-            changed = False
+            updated = None
             for item in items:
                 key = hashlib.sha256(_json([login_id, item['id']]).encode()).hexdigest()
-                record = updated.get(key)
+                record = (updated if updated is not None else self.data).get(key)
                 if record and record['state'] == 'payment_required' and not record.get('login_id'):
+                    if updated is None:
+                        updated = deepcopy(self.data)
+                        record = updated[key]
                     record.update(login_id=login_id, coupon_id=item['id'], coupon_name=item['name'])
-                    changed = True
-            if changed:
+            if updated is not None:
                 self._save(updated)
 
     def pending(self, login_id):

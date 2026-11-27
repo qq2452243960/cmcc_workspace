@@ -23,13 +23,84 @@ export class ApiError extends Error {
 }
 
 export interface RequestOptions {
-  method?: 'GET' | 'POST';
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   signal?: AbortSignal;
   headers?: Record<string, string>;
 }
 
+const WORKSPACE_CSRF_META_SELECTOR = 'meta[name="workspace-csrf-token"]';
+const SAFE_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
 let featureReloading = false;
+let cachedWorkspaceCsrfToken: string | null = null;
+let pendingWorkspaceCsrfRefresh: Promise<string> | null = null;
+
+function hasHeader(headers: Record<string, string>, name: string): boolean {
+  const target = name.toLowerCase();
+  return Object.keys(headers).some((key) => key.toLowerCase() === target);
+}
+
+function readWorkspaceCsrfFromDom(): string {
+  if (cachedWorkspaceCsrfToken) return cachedWorkspaceCsrfToken;
+  const meta = document.querySelector<HTMLMetaElement>(WORKSPACE_CSRF_META_SELECTOR);
+  const token = meta?.content?.trim() ?? '';
+  if (token) cachedWorkspaceCsrfToken = token;
+  return token;
+}
+
+function writeWorkspaceCsrfToDom(token: string): void {
+  const meta = document.querySelector<HTMLMetaElement>(WORKSPACE_CSRF_META_SELECTOR);
+  if (meta) {
+    meta.setAttribute('content', token);
+  }
+}
+
+export function clearWorkspaceCsrfCache(): void {
+  cachedWorkspaceCsrfToken = null;
+  writeWorkspaceCsrfToDom('');
+}
+
+export function refreshWorkspaceCsrfToken(): Promise<string> {
+  if (pendingWorkspaceCsrfRefresh) return pendingWorkspaceCsrfRefresh;
+  pendingWorkspaceCsrfRefresh = (async () => {
+    const response = await fetch('/api/csrf', {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+    checkWorkspaceResponseHeaders(response);
+    if (!response.ok) return '';
+    const contentType = response.headers.get('Content-Type') ?? '';
+    if (!contentType.includes('application/json')) return '';
+    try {
+      const payload = (await response.json()) as { csrf_token?: unknown };
+      const token = typeof payload.csrf_token === 'string' ? payload.csrf_token.trim() : '';
+      if (token) {
+        cachedWorkspaceCsrfToken = token;
+        writeWorkspaceCsrfToDom(token);
+        return token;
+      }
+    } catch {
+      return '';
+    }
+    return '';
+  })().finally(() => {
+    pendingWorkspaceCsrfRefresh = null;
+  });
+  return pendingWorkspaceCsrfRefresh;
+}
+
+export async function getWorkspaceCsrfToken(): Promise<string> {
+  const existing = readWorkspaceCsrfFromDom();
+  if (existing) return existing;
+  return refreshWorkspaceCsrfToken();
+}
+
+export function handleWorkspaceCsrfRejected(): void {
+  clearWorkspaceCsrfCache();
+  void refreshWorkspaceCsrfToken().catch(() => {});
+}
 
 export function checkWorkspaceResponseHeaders(response: Response): void {
   if (response.headers.get('X-Workspace-Access')) {
@@ -48,12 +119,18 @@ export function checkWorkspaceResponseHeaders(response: Response): void {
 }
 
 export async function apiRequest<T>(url: string, options: RequestOptions = {}): Promise<T> {
-  const method = options.method ?? (options.body !== undefined ? 'POST' : 'GET');
+  const method = (options.method ?? (options.body !== undefined ? 'POST' : 'GET')).toUpperCase();
   const headers: Record<string, string> = { ...options.headers };
   let body: string | undefined;
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(options.body);
+  }
+  if (!SAFE_HTTP_METHODS.has(method) && !hasHeader(headers, 'X-CSRF-Token')) {
+    const csrfToken = await getWorkspaceCsrfToken();
+    if (csrfToken) {
+      headers['X-CSRF-Token'] = csrfToken;
+    }
   }
 
   const response = await fetch(url, {
@@ -81,6 +158,9 @@ export async function apiRequest<T>(url: string, options: RequestOptions = {}): 
       typeof payload.error === 'string' && payload.error ? payload.error : '操作失败，请重试。';
     const code = typeof payload.code === 'string' ? payload.code : '';
     const retryAfter = typeof payload.retry_after === 'number' ? payload.retry_after : 0;
+    if (response.status === 403 && code === 'CSRF_REJECTED') {
+      handleWorkspaceCsrfRejected();
+    }
     throw new ApiError(message, response.status, code, retryAfter, payload);
   }
 
@@ -109,4 +189,6 @@ export async function copyToClipboard(text: string): Promise<boolean> {
 
 export function resetHttpStateForTest(): void {
   featureReloading = false;
+  cachedWorkspaceCsrfToken = null;
+  pendingWorkspaceCsrfRefresh = null;
 }

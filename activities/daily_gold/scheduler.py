@@ -1,20 +1,25 @@
 """Daily account automation with persisted budgets and non-replayed draw intents."""
 from copy import deepcopy
 from datetime import datetime, timedelta
+import logging
 import math
 import re
 from threading import Event, RLock, Thread
 import time
 
-from feature_runtime import ThreadPoolExecutor, feature_running
-from http_transport import RequestException
-from login_storage import LoginStorageError
 from recharge.cmcc import SHANGHAI
+from workspace.accounts.pool import accounts_load_error
+from workspace.accounts.storage import LoginStorageError
+from workspace.feature_runtime import bind_regular_executor, feature_running, shutdown_regular_executor
+from workspace.http_transport import RequestException
 from .client import DailyGoldClient, DailyGoldError, DEFAULT_CAMPAIGN, campaign_config
 
 SCOPE = 'daily-gold'
 DEFAULT_SETTINGS = {'enabled': True, 'start_time': '00:00:01', 'repeat_count': 5, 'interval_seconds': 1}
 TERMINAL = {'ineligible', 'rate_limited', 'verification_required', 'login_required', 'uncertain', 'completed', 'signed'}
+ATTEMPT_RETENTION_DAYS = 180
+_DAY_KEY = re.compile(r'\d{4}-\d{2}-\d{2}')
+_PROTECTED_ATTEMPT_STATES = frozenset({'running', 'uncertain', 'submitted', 'unknown', 'payment_required'})
 
 
 def settings_value(payload):
@@ -38,8 +43,10 @@ class DailyGoldScheduler:
         self.credentials, self.accounts, self.storage = credentials, accounts, storage
         self.client_factory, self.config_loader = client_factory, config_loader
         self.now = now or (lambda: datetime.now(SHANGHAI))
-        self.lock, self.quit, self.thread = RLock(), Event(), None
-        self.executor = executor or ThreadPoolExecutor(max_workers=8, thread_name_prefix=SCOPE)
+        self.lock, self.quit, self.wake, self.thread = RLock(), Event(), Event(), None
+        self.executor, self._owns_executor = bind_regular_executor(
+            executor, max_workers=8, thread_name_prefix=SCOPE,
+        )
         self.wait = wait or self.quit.wait
         self.running, self.restored, self.readiness = set(), set(), {}
         self.warning = self.load_error = ''
@@ -56,8 +63,9 @@ class DailyGoldScheduler:
                     self.data = saved
                 known = {account['id'] for account in self.accounts()}
                 updated = deepcopy(self.data)
-                for key in ('observations', 'attempts', 'records'):
-                    updated[key] = {owner: value for owner, value in updated[key].items() if owner in known}
+                if not accounts_load_error(self.accounts):
+                    for key in ('observations', 'attempts', 'records'):
+                        updated[key] = {owner: value for owner, value in updated[key].items() if owner in known}
                 for days in updated['attempts'].values():
                     for attempt in days.values():
                         if attempt.get('state') == 'running':
@@ -68,9 +76,32 @@ class DailyGoldScheduler:
             except (LoginStorageError, DailyGoldError) as error:
                 self.warning = self.load_error = str(error)
 
+    def _prune_attempts(self, updated):
+        attempts = updated.get('attempts')
+        if not isinstance(attempts, dict):
+            return
+        cutoff = (self.now().date() - timedelta(days=ATTEMPT_RETENTION_DAYS)).isoformat()
+        for login_id in list(attempts):
+            days = attempts[login_id]
+            if not isinstance(days, dict):
+                continue
+            kept = {
+                day: attempt for day, attempt in days.items()
+                if not (_DAY_KEY.fullmatch(str(day)) and str(day) < cutoff)
+                or not isinstance(attempt, dict)
+                or attempt.get('state') in _PROTECTED_ATTEMPT_STATES
+                or bool(attempt.get('uncertain'))
+                or bool(attempt.get('submitted'))
+            }
+            if kept:
+                attempts[login_id] = kept
+            else:
+                attempts.pop(login_id, None)
+
     def _commit(self, updated):
         if self.load_error:
             raise DailyGoldError(self.load_error, 'STORAGE_ERROR', 503)
+        self._prune_attempts(updated)
         if self.storage is not None:
             try:
                 self.storage.save_activity_data(SCOPE, updated)
@@ -109,15 +140,18 @@ class DailyGoldScheduler:
             updated = deepcopy(self.data)
             updated['settings'] = settings
             self._commit(updated)
+        self.wake.set()
         return {'message': '设置已保存，应用于所有有效账号。', 'settings': settings}
 
     def _done(self, login_id, day):
         observed = self.data['observations'].get(login_id, {})
         return observed.get('date') == day and (observed.get('signed') is True or observed.get('remaining') == 0)
 
-    def _next(self, account, now):
+    def _next(self, account, now, *, active=None):
         settings = self.data['settings']
-        if not settings['enabled'] or account['status'] != 'active' or not self.metadata()['active']:
+        if active is None:
+            active = self.metadata()['active']
+        if not settings['enabled'] or account['status'] != 'active' or not active:
             return None
         hour, minute, second = map(int, settings['start_time'].split(':'))
         start = now.replace(hour=hour, minute=minute, second=second, microsecond=0)
@@ -131,19 +165,20 @@ class DailyGoldScheduler:
 
     def status(self):
         now, accounts = self.now(), self.accounts()
+        campaign = self.metadata()
         with self.lock:
             rows = []
             for account in accounts:
                 login_id = account['id']
                 records = deepcopy(self.data['records'].get(login_id, []))
                 last = records[-1] if records else {}
-                next_run = self._next(account, now)
+                next_run = self._next(account, now, active=campaign['active'])
                 rows.append({key: account.get(key, '') for key in ('id', 'name', 'phone_masked', 'status')})
                 rows[-1].update(observation=deepcopy(self.data['observations'].get(login_id, {})),
                     running=login_id in self.running, next_run=next_run.isoformat() if next_run else None,
                     last_result=last, records=records,
                     activity_login_required=last.get('state') == 'login_required')
-            return {'accounts': rows, 'settings': deepcopy(self.data['settings']), 'campaign': self.metadata(),
+            return {'accounts': rows, 'settings': deepcopy(self.data['settings']), 'campaign': campaign,
                     'server_time': now.isoformat(), 'warning': self.warning}
 
     def _observe(self, login_id, value):
@@ -180,18 +215,21 @@ class DailyGoldScheduler:
         self._available()
         self._account(login_id)
         accepted = self._enqueue(login_id, kind)
+        self.wake.set()
         return {'message': '已安排核对官方进度。' if accepted and kind == 'refresh' else
                 '已安排打卡，先核对今日官方记录。' if accepted else '该账号正在处理，请稍候。'}
 
     def refresh(self):
         self._available()
         queued = sum(self._enqueue(account['id'], 'refresh') for account in self.accounts() if account['status'] == 'active')
+        self.wake.set()
         return {'message': f'已安排查询 {queued} 个有效账号。'}
 
     def login_restored(self, login_id):
         self._account(login_id)
         with self.lock:
             self.restored.add(login_id)
+        self.wake.set()
 
     def _enqueue(self, login_id, kind):
         with self.lock:
@@ -303,6 +341,7 @@ class DailyGoldScheduler:
                 client.close()
             with self.lock:
                 self.running.discard(login_id)
+            self.wake.set()
 
     def failure_count(self):
         day, accounts = self.now().date().isoformat(), self.accounts()
@@ -328,38 +367,45 @@ class DailyGoldScheduler:
 
     def tick(self):
         now = self.now()
-        if self.quit.is_set() or self.load_error or not self.metadata()['active'] or not feature_running():
+        if self.quit.is_set() or self.load_error or accounts_load_error(self.accounts) or not feature_running():
+            return
+        campaign = self.metadata()
+        if not campaign['active']:
             return
         with self.lock:
             due = self.data.get('config_check_after')
             update_config = not due or now >= datetime.fromisoformat(due)
         if update_config:
             try:
-                campaign = self.config_loader()
+                loaded = self.config_loader()
                 with self.lock:
                     updated = deepcopy(self.data)
-                    updated['campaign'].update(campaign)
+                    updated['campaign'].update(loaded)
                     updated['config_check_after'] = (now+timedelta(hours=1)).isoformat()
                     self._commit(updated)
                     self.warning = ''
+                    campaign_data = dict(self.data['campaign'])
+                start = datetime.fromisoformat(campaign_data['start_at'])
+                end = datetime.fromisoformat(campaign_data['end_at'])
+                campaign = {**campaign_data, 'active': start <= now < end, 'ended': now >= end, 'server_time': now.isoformat()}
             except (DailyGoldError, RequestException, LoginStorageError) as error:
                 self.warning = str(error)
                 with self.lock:
                     updated = deepcopy(self.data)
                     updated['config_check_after'] = (now+timedelta(hours=1)).isoformat()
                     self._commit(updated)
-        if not self.metadata()['active']:
+        if not campaign['active']:
             return
         accounts = self.accounts()
         known = {account['id'] for account in accounts}
-        for owner in set(self.data['observations']) | set(self.data['attempts']) | set(self.data['records']):
-            if owner not in known and not self.busy_login(owner):
+        with self.lock:
+            stale = (set(self.data['observations']) | set(self.data['attempts']) | set(self.data['records'])) - known
+        for owner in stale:
+            if not self.busy_login(owner):
                 self.forget(owner)
         with self.lock:
             previous, self.readiness = self.readiness, {account['id']: account['status'] for account in accounts}
             settings = dict(self.data['settings'])
-        if not settings['enabled']:
-            return
         for account in accounts:
             login_id = account['id']
             if account['status'] != 'active':
@@ -378,11 +424,44 @@ class DailyGoldScheduler:
                 if restored and not attempt.get('blocked') and attempt.get('state') not in ('ineligible', 'rate_limited'):
                     kind = 'restored' if settings['enabled'] and now.strftime('%H:%M:%S') >= settings['start_time'] else 'refresh'
                 else:
-                    due = self._next(account, now)
+                    due = self._next(account, now, active=campaign['active'])
                     if due is None or due > now:
                         continue
                     kind = 'automatic'
             self._enqueue(login_id, kind)
+
+    def _idle_interval(self):
+        if self.quit.is_set():
+            return 0.0
+        if self.load_error or not feature_running():
+            return 5.0
+        now = self.now()
+        accounts = [] if accounts_load_error(self.accounts) else self.accounts()
+        with self.lock:
+            campaign = self.data['campaign']
+            start = datetime.fromisoformat(campaign['start_at'])
+            end = datetime.fromisoformat(campaign['end_at'])
+            if now >= end:
+                return 0.0
+            if now < start:
+                return min(max(0.05, (start - now).total_seconds()), 5.0)
+            if self.restored:
+                return 0.05
+            if not self.data['settings']['enabled']:
+                return 5.0
+            nearest = None
+            for account in accounts:
+                if account['status'] != 'active' or account['id'] in self.running:
+                    continue
+                due = self._next(account, now, active=True)
+                if due is None:
+                    continue
+                delta = (due - now).total_seconds()
+                if nearest is None or delta < nearest:
+                    nearest = delta
+            if nearest is None:
+                return 5.0
+            return min(max(0.05, nearest), 5.0)
 
     def start(self):
         if self.thread is not None:
@@ -392,17 +471,24 @@ class DailyGoldScheduler:
 
     def _loop(self):
         while not self.quit.is_set():
-            if self.metadata()['ended']:
-                self.quit.set()
-                break
+            self.wake.clear()
             try:
+                if self.metadata()['ended']:
+                    self.quit.set()
+                    break
                 self.tick()
-            except (DailyGoldError, LoginStorageError, RequestException) as error:
+            except (DailyGoldError, RequestException, LoginStorageError) as error:
                 self.warning = str(error)
-            self.quit.wait(.1)
+            except Exception:
+                logging.getLogger(__name__).exception('天天转金喜调度循环异常')
+                self.warning = '天天转金喜后台调度发生异常，请查看日志。'
+            if self.quit.is_set():
+                break
+            self.wake.wait(self._idle_interval())
 
     def shutdown(self, wait=False):
         self.quit.set()
+        self.wake.set()
         if self.thread is not None:
             self.thread.join(timeout=2)
-        self.executor.shutdown(wait=wait, cancel_futures=True)
+        shutdown_regular_executor(self.executor, owns_executor=self._owns_executor, wait=wait, cancel_futures=True)

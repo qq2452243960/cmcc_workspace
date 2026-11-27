@@ -51,20 +51,36 @@ public final class MainActivity extends Activity {
                 if (packageFile != null) packageFile.onReceiveValue(null);
                 packageFile = callback;
                 Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip");
-                startActivityForResult(pick, OPEN_ACTIVITY_ZIP);
+                try {
+                    startActivityForResult(pick, OPEN_ACTIVITY_ZIP);
+                } catch (ActivityNotFoundException ignored) {
+                    if (packageFile != null) {
+                        packageFile.onReceiveValue(null);
+                        packageFile = null;
+                    }
+                    Toast.makeText(MainActivity.this, "未找到可选择文件的系统组件", Toast.LENGTH_SHORT).show();
+                }
                 return true;
             }
         });
         web.setDownloadListener((url, agent, disposition, mime, length) -> {
+            if (url == null) return;
             Uri source = Uri.parse(url);
-            Uri local = Uri.parse(WorkspaceService.url);
-            if (!"http".equals(source.getScheme()) || !"127.0.0.1".equals(source.getHost())
-                    || source.getPort() != local.getPort() || !"application/zip".equals(mime)
-                    || !source.getPath().matches("/api/platforms/[a-z][a-z0-9-]{0,63}/package")) return;
+            Uri local = Uri.parse(WorkspaceService.url == null ? "" : WorkspaceService.url);
+            if (!("http".equals(source.getScheme()) && "127.0.0.1".equals(source.getHost())
+                    && local.getPort() > 0 && source.getPort() == local.getPort()
+                    && "application/zip".equals(mime)
+                    && source.getPath() != null
+                    && source.getPath().matches("/api/platforms/[a-z][a-z0-9-]{0,63}/package"))) return;
             packageExport = url;
             Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                     .setType("application/zip").putExtra(Intent.EXTRA_TITLE, URLUtil.guessFileName(url, disposition, mime));
-            startActivityForResult(save, SAVE_ACTIVITY_ZIP);
+            try {
+                startActivityForResult(save, SAVE_ACTIVITY_ZIP);
+            } catch (ActivityNotFoundException ignored) {
+                packageExport = null;
+                Toast.makeText(MainActivity.this, "未找到可保存文件的系统组件", Toast.LENGTH_SHORT).show();
+            }
         });
         web.setWebViewClient(new WebViewClient() {
             @Override public void onPageFinished(WebView view, String url) { status.setVisibility(View.GONE); }
@@ -143,7 +159,13 @@ public final class MainActivity extends Activity {
         if (item.getItemId() == 1) web.reload();
         if (item.getItemId() == 2) new AlertDialog.Builder(this).setTitle("手机独立运行")
                 .setMessage("电脑关闭后仍可使用。定时任务需要保持后台服务运行；请在系统设置中允许本应用后台运行，并关闭电池限制。若手机关机、断网或系统强制停止，任务不能准时执行。启动后会补查当日签到。")
-                .setPositiveButton("应用设置", (d, w) -> startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:"+getPackageName())))).setNegativeButton("知道了", null).show();
+                .setPositiveButton("应用设置", (d, w) -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+                    } catch (ActivityNotFoundException ignored) {
+                        Toast.makeText(MainActivity.this, "未能打开系统应用设置，请手动前往系统设置查看", Toast.LENGTH_SHORT).show();
+                    }
+                }).setNegativeButton("知道了", null).show();
         if (item.getItemId() == 3) { stopService(new Intent(this, WorkspaceService.class)); finish(); }
         return true;
     }

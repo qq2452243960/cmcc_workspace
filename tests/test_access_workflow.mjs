@@ -97,3 +97,25 @@ test('local settings allow logout and a failed logout keeps the page available f
   await ui.get('access-logout').handlers.click();
   assert.deepEqual(ui.redirects,['/access']);
 });
+
+test('R-H03: authenticated redirect rejects dot-segment, backslash, control-char, and /access bypass vectors',async()=>{
+  const blocked=[
+    '/a/..//example.com',
+    '/\\127.0.0.1:5500//evil.com/phish',
+    '/a/..///evil.com',
+    '/\\example.com',
+    '//evil.com',
+    '/\t/evil.com',
+    '/foo\r\nbar',
+    '/coupons\\evil',
+    '/access',
+    '/access/',
+    '/access?next=/coupons',
+  ];
+  for(const next of blocked){
+    const ui=await fixture({configured:true,authenticated:true,next});
+    assert.deepEqual(ui.redirects,['/'],`expected blocked redirect for ${JSON.stringify(next)}`);
+  }
+  const ok=await fixture({configured:true,authenticated:true,next:'/coupons?state=available#top'});
+  assert.deepEqual(ok.redirects,['/coupons?state=available#top']);
+});

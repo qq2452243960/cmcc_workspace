@@ -9,11 +9,11 @@ import html
 import re
 from urllib.parse import unquote
 
-from feature_runtime import feature_running
-from http_transport import requests
-from monthly_coupon_auth import (PLATFORM, MonthlyCouponAuthError,
-                                 guizhou_session, referral_params)
+from features.monthly_coupon.auth import (PLATFORM, MonthlyCouponAuthError,
+                                          guizhou_session, referral_params)
 from recharge.cmcc import SHANGHAI
+from workspace.feature_runtime import feature_running
+from workspace.http_transport import requests
 
 ACT_ID = 'V6WJp8'
 ENTRY = PLATFORM + '/static/templet/act/index.html?actId=' + ACT_ID
@@ -41,7 +41,9 @@ def campaign_config(*, session=None):
     """Public template is shared by all accounts; scheduler persists it daily."""
     client = session or requests.Session(impersonate='chrome')
     try:
-        response = client.get(PLATFORM+'/ac/nlInit', params={'actId': ACT_ID}, timeout=(5, 15))
+        response = client.get(PLATFORM+'/ac/nlInit', params={'actId': ACT_ID}, timeout=(5, 15), allow_redirects=False)
+        if 300 <= getattr(response, 'status_code', 200) < 400:
+            raise ValueError('unexpected redirect')
         response.raise_for_status()
         value = response.json()
         if value.get('code') != 200:
@@ -108,7 +110,10 @@ class DailyGoldClient:
             fields.update(referral_params(ENTRY), mpToken='', assistantUserInfo='', longitude='', latitude='')
         try:
             response = self.session.request(method, PLATFORM+path,
-                **({'json': fields} if method == 'post' else {'params': fields}), timeout=(5, 20))
+                **({'json': fields} if method == 'post' else {'params': fields}),
+                timeout=(5, 20), allow_redirects=False)
+            if 300 <= getattr(response, 'status_code', 200) < 400:
+                raise ValueError('unexpected redirect')
             response.raise_for_status()
             value = response.json()
         except (requests.RequestsError, ValueError) as error:

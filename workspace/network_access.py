@@ -9,6 +9,7 @@ import socket
 from threading import Event, Lock, RLock, get_ident
 import time
 from urllib.parse import urlsplit
+from workspace.accounts.storage import LoginStorageError
 from workspace.network_interfaces import interface_addresses
 
 
@@ -69,6 +70,10 @@ def create_http_server(application, port=None, *, fallback_if_occupied=False, on
         return server
     return ManagedHttpServer(application,port,manager,port_editable=port_editable,
                              fallback_if_occupied=fallback_if_occupied,on_port_changed=on_port_changed)
+
+
+SCAN_INTERVAL = 10.0
+STATUS_CACHE_TTL = 10.0
 
 
 class ManagedHttpServer:
@@ -143,6 +148,17 @@ class ManagedHttpServer:
             if not channel.requests:channel.close_when_flushed = True
         self.draining.append(listener)
 
+    def _wake(self):
+        for listener in list(self.listeners.values()):
+            try:
+                listener.pull_trigger()
+            except OSError:
+                pass
+
+    def notify_changed(self):
+        self.changed.set()
+        self._wake()
+
     def change_port(self, settings, interfaces):
         done = Event()
         with self.lock:
@@ -154,6 +170,7 @@ class ManagedHttpServer:
             change = {'settings':settings,'interfaces':interfaces,'done':done}
             self.settings_change = change
             self.changed.set()
+            self._wake()
         done.wait()
         if 'error' in change:raise change['error']
 
@@ -245,8 +262,8 @@ class ManagedHttpServer:
                 if self.changed.is_set() or time.monotonic() >= next_scan:
                     self.changed.clear()
                     self.reconcile()
-                    next_scan = time.monotonic()+3
-                self.asyncore.loop(timeout=.25,count=1,map=self.map,use_poll=self.adj.asyncore_use_poll)
+                    next_scan = time.monotonic()+SCAN_INTERVAL
+                self.asyncore.loop(timeout=1.0,count=1,map=self.map,use_poll=self.adj.asyncore_use_poll)
         finally:
             with self.lock:
                 self.closed.set()
@@ -265,7 +282,9 @@ class ManagedHttpServer:
     def close(self):
         with self.lock:
             self.closed.set()
-            if not self.running and not self.done.is_set():
+            if self.running:
+                self._wake()
+            elif not self.done.is_set():
                 self._close_backend()
         if self.owner != get_ident():self.done.wait(10)
 
@@ -278,13 +297,27 @@ class NetworkSettings:
     def __init__(self, storage=None):
         self.storage, self.lock = storage,RLock()
         self.update_lock = Lock()
-        saved = storage.load_network_settings() if storage is not None else None
+        self.load_error = ''
+        saved = None
+        if storage is not None:
+            try:
+                loaded = storage.load_network_settings()
+                if loaded is not None and not isinstance(loaded, dict):
+                    raise ValueError('网络监听配置格式无效，已保留原数据库。')
+                saved = loaded
+            except (LoginStorageError, ValueError) as error:
+                self.load_error = str(error)
         self.settings = {'ipv4':True,'ipv6':True,'custom':False,'addresses':[],**(saved or {})}
         self.interfaces = self.settings.pop('interfaces',{})
-        self.legacy_addresses = set(self.settings['addresses']) if saved and 'interfaces' not in saved else set()
+        if not isinstance(self.interfaces, dict) or not isinstance(self.settings.get('addresses'), list):
+            if saved is not None and not self.load_error:
+                self.load_error = '网络监听配置格式无效，已保留原数据库。'
+            self.settings = {'ipv4':True,'ipv6':True,'custom':False,'addresses':[]}
+            self.interfaces = {}
+        self.legacy_addresses = set(self.settings['addresses']) if saved and not self.load_error and 'interfaces' not in saved else set()
         self.port, self.bindings, self.active, self.override = None,[],None,''
-        self.applied_settings, self.server, self.records = None,None,None
-        self.warning = ''
+        self.applied_settings, self.server, self.records, self.records_at = None,None,None,None
+        self.warning = self.load_error
 
     def attach(self, port, bindings, *, override='', server=None):
         with self.lock:
@@ -335,6 +368,7 @@ class NetworkSettings:
             if settings != self.settings or interfaces != self.interfaces:
                 self._save(settings,interfaces)
             self.records = deepcopy(rows)
+            self.records_at = time.monotonic()
             return self._hosts(settings,available)
 
     @staticmethod
@@ -351,6 +385,8 @@ class NetworkSettings:
                 and r['family'] == row['family'] and r['address'] != row['address'] and r['address'] not in selected]}
 
     def _save(self, settings, interfaces):
+        if self.load_error:
+            raise LoginStorageError(self.load_error)
         if self.storage is not None:
             self.storage.save_network_settings({**settings,'interfaces':interfaces})
         self.settings, self.interfaces = settings,interfaces
@@ -378,6 +414,8 @@ class NetworkSettings:
             payload = {**payload,'addresses':[str(address) for address in sorted(selected,key=lambda a:(a.version,int(a)))]}
         with self.update_lock:
             with self.lock:
+                if self.load_error:
+                    raise LoginStorageError(self.load_error)
                 if self.override:
                     raise NetworkError('当前监听由环境或手机版控制，无法在此修改。')
                 server = self.server
@@ -392,7 +430,7 @@ class NetworkSettings:
                     elif value in self.interfaces:interfaces[value] = self.interfaces[value]
                 if 'port' not in payload or payload['port'] == self.port:
                     self._save(updated,interfaces)
-                    if server is not None:server.changed.set()
+                    if server is not None:server.notify_changed()
                     return False
             server.change_port(updated,interfaces)
             return True
@@ -404,12 +442,15 @@ class NetworkSettings:
             state = self.status(last_scan=True)
         return {'active': state['active'] or state['settings'], 'listening': state['listening']}
 
-    def status(self, fallback_port=5500, *, last_scan=False):
+    def status(self, fallback_port=5500, *, last_scan=False, refresh=False):
         with self.lock:
             port,active = self.port or fallback_port,self.active
             settings = deepcopy(self.settings)
             bindings = list(self.bindings)
-            rows = self.records or []
+            cache_fresh = (self.records is not None and self.records_at is not None
+                           and (time.monotonic() - self.records_at) < STATUS_CACHE_TTL)
+            rows = list(self.records) if self.records is not None else []
+            interface_names = {key: value.get('interface_name', '') for key, value in self.interfaces.items()}
             result = {'settings':settings,'active':dict(active) if active is not None else None,
                 'port':port,'managed':not self.override,
                 'port_editable':self.server is not None and self.server.port_editable,
@@ -420,12 +461,16 @@ class NetworkSettings:
                 'local':[f'http://127.0.0.1:{port}/',f'http://[::1]:{port}/'],'ipv4':[],'ipv6':[]}
             if self.override == 'android':
                 result['local'] = [f'http://127.0.0.1:{port}/']
-        if not last_scan:
+        if not last_scan and (refresh or not cache_fresh):
             try:
                 rows = interface_addresses()
             except OSError:
                 rows = []
                 result['address_warning'] = '暂时无法读取网卡地址，请刷新后重试。'
+            else:
+                with self.lock:
+                    self.records = deepcopy(rows)
+                    self.records_at = time.monotonic()
         result['addresses'],result['listening'] = [],{'ipv4':[],'ipv6':[]}
         for row in rows:
             address = ip_address(row['address'])
@@ -443,7 +488,7 @@ class NetworkSettings:
             address = ip_address(value)
             result['addresses'].append({'address':value,'url':f'http://{value if address.version==4 else "["+value+"]"}:{port}/',
                 'family':'ipv4' if address.version==4 else 'ipv6','available':False,'listening':False,
-                'interface_name':self.interfaces.get(value,{}).get('interface_name','')})
+                'interface_name':interface_names.get(value,'')})
         return result
 
 
@@ -459,7 +504,8 @@ def register_network(app, storage):
 
     @app.get('/api/network/status')
     def network_status():
-        return jsonify(manager.status(int(request.environ.get('SERVER_PORT') or 5500)))
+        refresh = request.args.get('refresh', '').lower() in ('1', 'true', 'yes')
+        return jsonify(manager.status(int(request.environ.get('SERVER_PORT') or 5500), refresh=refresh))
 
     @app.post('/api/network/settings')
     def network_settings():

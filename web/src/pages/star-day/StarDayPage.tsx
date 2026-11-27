@@ -234,12 +234,26 @@ export function StarDayPage() {
     readyAt: number;
   } | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const workingRef = useRef(false);
+  const setWorkingSync = useCallback((next: boolean) => {
+    workingRef.current = next;
+    setWorking(next);
+  }, []);
 
+  const smsModalOpen = Boolean(smsModal);
   useEffect(() => {
-    if (!smsModal) return;
+    if (!smsModalOpen) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [smsModal]);
+  }, [smsModalOpen]);
+
+  useEffect(
+    () => () => {
+      catalogAbortRef.current?.abort();
+      catalogAbortRef.current = null;
+    },
+    [],
+  );
 
   // F-02: /open is called ONLY when openPage=true (initial mount / explicit user refresh)
   const refresh = useRefreshQueue<boolean>(async (openPage = false) => {
@@ -265,13 +279,13 @@ export function StarDayPage() {
   }, [refresh]);
 
   useVisibilityPoll(() => {
-    if (!working) void refresh(false);
+    if (!workingRef.current) void refresh(false);
   }, 5000);
 
   const mutate = useCallback(
     async (action: () => Promise<void>, refreshAfter = true) => {
-      if (working) return;
-      setWorking(true);
+      if (workingRef.current) return;
+      setWorkingSync(true);
       try {
         await action();
         if (refreshAfter) await refresh(false);
@@ -281,10 +295,10 @@ export function StarDayPage() {
           text: error instanceof Error ? error.message : '操作失败。',
         });
       } finally {
-        setWorking(false);
+        setWorkingSync(false);
       }
     },
-    [working, refresh],
+    [refresh, setWorkingSync],
   );
 
   const openReservationModal = (product: StarDayProduct) => {
@@ -366,13 +380,15 @@ export function StarDayPage() {
             : null,
         );
       } finally {
-        catalogAbortRef.current = null;
+        if (catalogAbortRef.current === controller) {
+          catalogAbortRef.current = null;
+        }
       }
     }
   };
 
   const handleSubmitClaimModal = async () => {
-    if (!claimModal || working) return;
+    if (!claimModal || workingRef.current) return;
     const targetProduct = claimModal.claimNow
       ? claimModal.products.find((p) => `${p.phase}:${p.id}` === claimModal.selectedProductKey)
       : claimModal.product;
@@ -384,7 +400,7 @@ export function StarDayPage() {
       setClaimModal((prev) => (prev ? { ...prev, error: '请至少选择一个账号。' } : null));
       return;
     }
-    setWorking(true);
+    setWorkingSync(true);
     try {
       const res = claimModal.claimNow
         ? await submitStarDayClaim({
@@ -408,7 +424,7 @@ export function StarDayPage() {
           : null,
       );
     } finally {
-      setWorking(false);
+      setWorkingSync(false);
     }
   };
 
@@ -500,10 +516,10 @@ export function StarDayPage() {
   };
 
   const handleSubmitGift = async () => {
-    if (!giftModal || !giftModal.options || working) return;
+    if (!giftModal || !giftModal.options || workingRef.current) return;
     const chosen = giftModal.products.find((p) => `${p.phase}:${p.id}` === giftModal.productKey);
     if (!chosen) return;
-    setWorking(true);
+    setWorkingSync(true);
     try {
       const recipient =
         giftModal.recipientKind === 'phone'
@@ -525,7 +541,7 @@ export function StarDayPage() {
         prev ? { ...prev, error: error instanceof Error ? error.message : '赠送失败。' } : null,
       );
     } finally {
-      setWorking(false);
+      setWorkingSync(false);
     }
   };
 
@@ -542,8 +558,8 @@ export function StarDayPage() {
   };
 
   const handleSendStarSms = async () => {
-    if (!smsModal || working) return;
-    setWorking(true);
+    if (!smsModal || workingRef.current) return;
+    setWorkingSync(true);
     try {
       const res = await sendStarDayLoginSms(smsModal.account.id);
       const ts = Date.now();
@@ -558,13 +574,13 @@ export function StarDayPage() {
         prev ? { ...prev, error: error instanceof Error ? error.message : '发送失败。' } : null,
       );
     } finally {
-      setWorking(false);
+      setWorkingSync(false);
     }
   };
 
   const handleSubmitStarSms = async () => {
-    if (!smsModal || working) return;
-    setWorking(true);
+    if (!smsModal || workingRef.current) return;
+    setWorkingSync(true);
     try {
       const res = await submitStarDayLoginSms(smsModal.account.id, smsModal.code.trim());
       setSmsModal(null);
@@ -575,7 +591,27 @@ export function StarDayPage() {
         prev ? { ...prev, error: error instanceof Error ? error.message : '验证失败。' } : null,
       );
     } finally {
-      setWorking(false);
+      setWorkingSync(false);
+    }
+  };
+
+  const handleSaveSettings = async () => {
+    if (workingRef.current) return;
+    setWorkingSync(true);
+    setSettingsError('');
+    try {
+      const res = await saveStarDaySettings({
+        signin_enabled: signinEnabled,
+        signin_time: signinTime,
+        session_prepare_time: prepareTime,
+      });
+      setSettingsOpen(false);
+      setFeedback({ type: 'success', text: res.message });
+      await refresh(false);
+    } catch (error) {
+      setSettingsError(error instanceof Error ? error.message : '保存失败。');
+    } finally {
+      setWorkingSync(false);
     }
   };
 
@@ -1166,24 +1202,7 @@ export function StarDayPage() {
         okText="保存设置"
         cancelText="取消"
         confirmLoading={working}
-        onOk={async () => {
-          setWorking(true);
-          setSettingsError('');
-          try {
-            const res = await saveStarDaySettings({
-              signin_enabled: signinEnabled,
-              signin_time: signinTime,
-              session_prepare_time: prepareTime,
-            });
-            setSettingsOpen(false);
-            setFeedback({ type: 'success', text: res.message });
-            await refresh(false);
-          } catch (error) {
-            setSettingsError(error instanceof Error ? error.message : '保存失败。');
-          } finally {
-            setWorking(false);
-          }
-        }}
+        onOk={() => void handleSaveSettings()}
         onCancel={() => {
           if (!working) setSettingsOpen(false);
         }}

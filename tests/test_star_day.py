@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from workspace.http_transport import requests
-from workspace.accounts.storage import DatabaseLoginStorage
+from workspace.accounts.storage import DatabaseLoginStorage, LoginStorageError
 from recharge.cmcc import SHANGHAI
 from features.star_day.client import StarDayClient, StarDayError
 from features.star_day.scheduler import StarDayScheduler
@@ -532,6 +532,97 @@ class SchedulerTests(unittest.TestCase):
             with self.assertRaises(StarDayError):
                 self.scheduler.schedule({'product_id':'123','phase':1,'login_ids':['a'],'recipient':recipient})
         self.assertFalse(self.scheduler.data['jobs'])
+
+    def test_month_claimed_account_still_clears_unconfirmed_sign_key_and_recovers_signin(self):
+        self.scheduler.data['actions']['a:benefit:202610']={'submitted':True,'confirmed':True,'time':self.now.isoformat()}
+        self.scheduler.data['actions']['a:signin:20261031']={'submitted':True,'time':self.now.isoformat()}
+        self.scheduler._commit(deepcopy(self.scheduler.data))
+        client=self.scheduler.client_factory(lambda:{'id':'a'})
+        client.inspect=lambda:{'date':'20261031','today_state':'pending','consecutive_days':0,
+                               'month_claimed':True,'eligible':True,'state':'ready','message':'官方记录'}
+        with patch.object(self.scheduler,'client_factory',return_value=client):
+            self.scheduler.run(['a'],inspect=True);self.queue.drain()
+        self.assertNotIn('a:signin:20261031',self.scheduler.data['actions'])
+        self.assertTrue(self.scheduler.data['actions']['a:benefit:202610']['confirmed'])
+        self.scheduler.run(['a']);self.queue.drain()
+        self.assertEqual(self.signs,['a'])
+        self.assertEqual(self.scheduler.status()['accounts'][0]['today_state'],'signed')
+
+    def test_real_client_signin_and_claim_clear_unconfirmed_markers_once_and_preserve_confirmed(self):
+        snapshot={'id':'a','phone':'18200000314','cookie':'JSESSIONID=test; UID=example','credential_revision':1}
+        state={'signed':False,'claimed':True}
+        calls=[]
+        def handle(method,url,kwargs):
+            path=url.split('/xhmqqthy')[1]
+            calls.append((method,path))
+            if path.endswith('/queryVipLevel.do'):data={'userLevel':'4','phone':snapshot['phone']}
+            elif path=='/sign/info':data={'signDates':[{'dayNum':1,'signStatus':1 if state['signed'] else 0}]}
+            elif path.endswith('/queryIndexReceive.do'):data={'prodList':[{'qyName':'月卡'}] if state['claimed'] else [],'enjoycollectabletimes':0 if state['claimed'] else 1}
+            elif path.startswith('/normal/normalNewProdList?phase='):data={'prodList':[{'id':123,'qyName':'会员月卡','stock':100,'levelable':'4','isRandom':False,'isHide':False,'transferable':1}]}
+            elif path=='/sign/sign':state['signed']=True;data={}
+            elif path=='/normal/initNormalNewQy':state['claimed']=True;data={}
+            else:raise AssertionError(path)
+            return Response({'status':'1','data':data},self.now)
+        @contextmanager
+        def auth(*args,**kwargs):
+            session=Session(handle)
+            try:yield session,deepcopy(snapshot)
+            finally:session.close()
+        scheduler=StarDayScheduler(lambda key:deepcopy(snapshot),lambda:deepcopy(self.pool),
+            storage=self.storage,client_factory=lambda provider:StarDayClient(provider,worker_session_factory=lambda:Session(handle)),
+            executor=self.queue,now=lambda:self.now)
+        scheduler.settings({'signin_enabled':False,'signin_time':'08:00'})
+        with patch('features.star_day.client.star_day_session',auth):
+            # 1) Unconfirmed sign_key with month_claimed=True clears and signs in a single call.
+            data=deepcopy(scheduler.data)
+            data['actions']['a:benefit:202610']={'submitted':True,'confirmed':True,'time':self.now.isoformat()}
+            data['actions']['a:signin:20261031']={'submitted':True,'time':self.now.isoformat()}
+            scheduler._commit(data)
+            scheduler.run(['a']);self.queue.drain()
+            self.assertEqual(sum(p=='/sign/sign' for _,p in calls),1)
+            self.assertEqual(scheduler.status()['accounts'][0]['today_state'],'signed')
+            self.assertTrue(scheduler.data['actions']['a:benefit:202610']['confirmed'])
+
+            # 2) Confirmed sign_key is NEVER deleted and NEVER resubmitted.
+            state['signed']=False;calls.clear()
+            data=deepcopy(scheduler.data)
+            data['actions']['a:signin:20261031']={'submitted':True,'confirmed':True,'time':self.now.isoformat()}
+            scheduler._commit(data)
+            scheduler.run(['a']);self.queue.drain()
+            self.assertEqual(sum(p=='/sign/sign' for _,p in calls),0)
+            self.assertTrue(scheduler.data['actions']['a:signin:20261031']['confirmed'])
+            self.assertEqual(scheduler.data['accounts']['a']['query_state'],'unknown')
+
+            # 3) Unconfirmed benefit_key clears and claims in a single immediate claim call.
+            state['claimed']=False;calls.clear()
+            data=deepcopy(scheduler.data)
+            data['actions']['a:benefit:202610']={'submitted':True,'time':self.now.isoformat()}
+            scheduler._commit(data)
+            job=scheduler.schedule({'product_id':'123','phase':1,'login_ids':['a']},immediate=True)
+            scheduler.tick();self.queue.drain();scheduler.tick()
+            self.assertEqual(sum(p=='/normal/initNormalNewQy' for _,p in calls),1)
+            self.assertEqual(scheduler.data['jobs'][job['id']]['results']['a']['state'],'success')
+            self.assertTrue(scheduler.data['actions']['a:benefit:202610']['confirmed'])
+
+            # 4) Confirmed benefit_key is NEVER deleted and NEVER resubmitted.
+            state['claimed']=False;calls.clear()
+            job2=scheduler.schedule({'product_id':'123','phase':1,'login_ids':['a']},immediate=True)
+            scheduler.tick();self.queue.drain();scheduler.tick()
+            self.assertEqual(sum(p=='/normal/initNormalNewQy' for _,p in calls),0)
+            self.assertTrue(scheduler.data['actions']['a:benefit:202610']['confirmed'])
+            self.assertEqual(scheduler.data['jobs'][job2['id']]['results']['a']['state'],'unknown')
+
+    def test_running_is_released_when_commit_or_executor_submit_fails(self):
+        self.scheduler.run(['a'])
+        self.assertTrue(self.scheduler.busy_login('a'))
+        with patch.object(self.storage,'save_star_day_data',side_effect=LoginStorageError('disk full')):
+            with self.assertRaises(LoginStorageError):
+                self.queue.drain()
+        self.assertFalse(self.scheduler.busy_login('a'))
+        with patch.object(self.queue,'submit',side_effect=RuntimeError('executor shutdown')):
+            with self.assertRaises(RuntimeError):
+                self.scheduler.run(['a'])
+        self.assertFalse(self.scheduler.busy_login('a'))
 
 
 class RouteTests(unittest.TestCase):

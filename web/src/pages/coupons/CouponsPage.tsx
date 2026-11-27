@@ -121,6 +121,7 @@ export function CouponsPage() {
   stateRef.current = couponState;
   const sortRef = useRef(sort);
   sortRef.current = sort;
+  const mountedRef = useRef(true);
   const requestVersionRef = useRef(0);
   const reminderGenRef = useRef(0);
   const reminderQueriesRef = useRef(
@@ -130,24 +131,57 @@ export function CouponsPage() {
   const modalOpenRef = useRef(false);
   modalOpenRef.current = modalMode !== null;
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestVersionRef.current += 1;
+      reminderGenRef.current += 1;
+      if (pendingTimerRef.current !== null) {
+        window.clearTimeout(pendingTimerRef.current);
+        pendingTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const applyAccount = useCallback((acc: AccountPublic | undefined, accountId: string): boolean => {
     if (!acc || acc.id !== accountId) return true;
-    let accepted = true;
-    setAccounts((prev) =>
-      prev.map((item) => {
-        if (item.id !== accountId) return item;
-        if (
-          (acc.credential_revision ?? 0) < (item.credential_revision ?? 0)
-          || (acc.credential_revision === item.credential_revision
-            && Number(acc.checked_at ?? 0) < Number(item.checked_at ?? 0))
-        ) {
-          accepted = false;
-          return item;
-        }
-        return acc;
-      }),
-    );
-    return accepted;
+    const current = accountsRef.current.find((item) => item.id === accountId);
+    if (
+      current
+      && ((acc.credential_revision ?? 0) < (current.credential_revision ?? 0)
+        || (acc.credential_revision === current.credential_revision
+          && Number(acc.checked_at ?? 0) < Number(current.checked_at ?? 0)))
+    ) {
+      return false;
+    }
+    setAccounts((prev) => {
+      const idx = prev.findIndex((item) => item.id === accountId);
+      if (idx === -1) return prev;
+      const item = prev[idx]!;
+      if (
+        (acc.credential_revision ?? 0) < (item.credential_revision ?? 0)
+        || (acc.credential_revision === item.credential_revision
+          && Number(acc.checked_at ?? 0) < Number(item.checked_at ?? 0))
+      ) {
+        return prev;
+      }
+      if (
+        item.credential_revision === acc.credential_revision
+        && item.status === acc.status
+        && item.checked_at === acc.checked_at
+        && item.message === acc.message
+        && item.name === acc.name
+        && item.phone_masked === acc.phone_masked
+        && item.logged_in === acc.logged_in
+      ) {
+        return prev;
+      }
+      const next = prev.slice();
+      next[idx] = acc;
+      return next;
+    });
+    return true;
   }, []);
 
   const updateReminder = useCallback(
@@ -164,6 +198,7 @@ export function CouponsPage() {
       window.clearTimeout(pendingTimerRef.current);
       pendingTimerRef.current = null;
     }
+    if (!mountedRef.current || ver !== requestVersionRef.current) return;
     const now = Date.now();
     const stamped = orders.map((order) => ({
       ...order,
@@ -181,12 +216,13 @@ export function CouponsPage() {
     if (deadlines.length === 0) return;
     const delay = Math.max(0, Math.ceil(Math.min(...deadlines) - now));
     pendingTimerRef.current = window.setTimeout(async () => {
-      if (accountId !== loginIdRef.current || ver !== requestVersionRef.current) return;
+      pendingTimerRef.current = null;
+      if (!mountedRef.current || accountId !== loginIdRef.current || ver !== requestVersionRef.current) return;
       const alive = stamped.filter((o) => o._deadline == null || o._deadline > Date.now());
       schedulePendingExpiry(alive, accountId, ver);
       try {
         const res = await fetchCouponPending(accountId);
-        if (accountId === loginIdRef.current && ver === requestVersionRef.current) {
+        if (mountedRef.current && accountId === loginIdRef.current && ver === requestVersionRef.current) {
           schedulePendingExpiry(res.pending_orders, accountId, ver);
         }
       } catch {
@@ -195,16 +231,10 @@ export function CouponsPage() {
     }, delay);
   }, []);
 
-  useEffect(
-    () => () => {
-      if (pendingTimerRef.current !== null) window.clearTimeout(pendingTimerRef.current);
-    },
-    [],
-  );
-
-  const loadNotices = useCallback(async () => {
+  const loadNotices = useCallback(async (ver: number) => {
     try {
       const res = await fetchCouponNotices();
+      if (!mountedRef.current || ver !== requestVersionRef.current) return;
       setNotices(res);
     } catch {
       // Ignore secondary notice errors
@@ -216,6 +246,7 @@ export function CouponsPage() {
       targetId: string,
       opts: { more?: boolean; nextState?: 'available' | 'history'; nextSort?: string; nextPage?: number } = {},
     ) => {
+      if (!mountedRef.current) return;
       const more = opts.more ?? false;
       const activeState = opts.nextState ?? stateRef.current;
       const activeSort = opts.nextSort ?? sortRef.current;
@@ -243,7 +274,7 @@ export function CouponsPage() {
       try {
         if (!more) {
           const pend = await fetchCouponPending(targetId);
-          if (ver !== requestVersionRef.current) return;
+          if (!mountedRef.current || ver !== requestVersionRef.current) return;
           applyAccount(pend.account, targetId);
           schedulePendingExpiry(pend.pending_orders, targetId, ver);
         }
@@ -253,7 +284,7 @@ export function CouponsPage() {
           page: nextPage,
           sort: activeSort,
         });
-        if (ver !== requestVersionRef.current) return;
+        if (!mountedRef.current || ver !== requestVersionRef.current) return;
         applyAccount(result.account, targetId);
         if (activeState === 'available') {
           reminderQueriesRef.current.set(selected.id, {
@@ -272,7 +303,7 @@ export function CouponsPage() {
         setNotices(null);
         setSyncText(`北京时间 · 最近查询 ${formatDate(Date.now())}`);
       } catch (error) {
-        if (ver !== requestVersionRef.current) return;
+        if (!mountedRef.current || ver !== requestVersionRef.current) return;
         if (error instanceof ApiError) {
           const applied = applyAccount(
             error.data.account as AccountPublic | undefined,
@@ -285,9 +316,9 @@ export function CouponsPage() {
         setQueryFailed(true);
         setFeedback(error instanceof Error ? error.message : '查询失败。');
         if (!more) setSyncText('查询未完成，点击“刷新卡券”重试。');
-        void loadNotices();
+        void loadNotices(ver);
       } finally {
-        if (ver === requestVersionRef.current) setLoading(false);
+        if (mountedRef.current && ver === requestVersionRef.current) setLoading(false);
       }
     },
     [applyAccount, loadNotices, page, schedulePendingExpiry, updateReminder],
@@ -295,6 +326,7 @@ export function CouponsPage() {
 
   const probeOtherReminders = useCallback(
     async (list: AccountPublic[], activeId: string, force: boolean) => {
+      if (!mountedRef.current) return;
       const gen = ++reminderGenRef.current;
       const known = new Set(list.map((a) => a.id));
       for (const id of reminderQueriesRef.current.keys()) {
@@ -308,7 +340,7 @@ export function CouponsPage() {
       });
       await Promise.all(
         Array.from({ length: Math.min(3, queue.length) }, async () => {
-          while (gen === reminderGenRef.current && queue.length > 0) {
+          while (mountedRef.current && gen === reminderGenRef.current && queue.length > 0) {
             const acc = queue.shift();
             if (!acc) continue;
             const rec = { revision: acc.credential_revision, loading: true };
@@ -321,7 +353,8 @@ export function CouponsPage() {
                 sort: 'default',
               });
               if (
-                gen !== reminderGenRef.current
+                !mountedRef.current
+                || gen !== reminderGenRef.current
                 || reminderQueriesRef.current.get(acc.id) !== rec
               ) {
                 continue;
@@ -344,6 +377,7 @@ export function CouponsPage() {
   const refresh = useRefreshQueue<boolean>(async (forceReminders = false) => {
     try {
       const res = await fetchCouponsAccounts();
+      if (!mountedRef.current) return;
       accountsRef.current = res.accounts;
       setAccounts(res.accounts);
       setReminderCounts(res.reminders?.accounts ?? {});
@@ -357,7 +391,9 @@ export function CouponsPage() {
       void probeOtherReminders(res.accounts, next, forceReminders);
       await loadCards(next);
     } catch (error) {
-      setFeedback(error instanceof Error ? error.message : '账号读取失败，请刷新重试。');
+      if (mountedRef.current) {
+        setFeedback(error instanceof Error ? error.message : '账号读取失败，请刷新重试。');
+      }
     }
   });
 
@@ -391,6 +427,41 @@ export function CouponsPage() {
     sortRef.current = nextSort;
     void loadCards(loginIdRef.current, { nextSort, nextPage: 1 });
   };
+
+  const handleModalClose = useCallback(
+    (refreshNeeded: boolean) => {
+      setModalMode(null);
+      if (refreshNeeded) void loadCards(loginIdRef.current);
+    },
+    [loadCards],
+  );
+
+  const handleModalSuccessToast = useCallback(
+    (prefix: string, msg: string) => {
+      message.success(`${prefix} · ${msg}`);
+    },
+    [message],
+  );
+
+  const handleOrderClosed = useCallback((orderId: string) => {
+    setPendingOrders((prev) =>
+      prev.some((o) => o.order_id === orderId)
+        ? prev.filter((o) => o.order_id !== orderId)
+        : prev,
+    );
+  }, []);
+
+  const handleOrderStatusUpdated = useCallback((orderId: string, statusMessage: string) => {
+    setPendingOrders((prev) => {
+      let changed = false;
+      const next = prev.map((o) => {
+        if (o.order_id !== orderId || o.status_message === statusMessage) return o;
+        changed = true;
+        return { ...o, status_message: statusMessage };
+      });
+      return changed ? next : prev;
+    });
+  }, []);
 
   const selectedAccount = accounts.find((a) => a.id === loginId);
 
@@ -959,26 +1030,11 @@ export function CouponsPage() {
         mode={modalMode}
         loginId={loginId}
         account={selectedAccount}
-        onClose={(refreshNeeded) => {
-          setModalMode(null);
-          if (refreshNeeded) void loadCards(loginIdRef.current);
-        }}
-        onSuccessToast={(prefix, msg) => {
-          message.success(`${prefix} · ${msg}`);
-        }}
-        onApplyAccount={(acc, id) => {
-          applyAccount(acc, id);
-        }}
-        onOrderClosed={(orderId) => {
-          setPendingOrders((prev) => prev.filter((o) => o.order_id !== orderId));
-        }}
-        onOrderStatusUpdated={(orderId, statusMessage) => {
-          setPendingOrders((prev) =>
-            prev.map((o) =>
-              o.order_id === orderId ? { ...o, status_message: statusMessage } : o,
-            ),
-          );
-        }}
+        onClose={handleModalClose}
+        onSuccessToast={handleModalSuccessToast}
+        onApplyAccount={applyAccount}
+        onOrderClosed={handleOrderClosed}
+        onOrderStatusUpdated={handleOrderStatusUpdated}
       />
     </WorkspaceShell>
   );

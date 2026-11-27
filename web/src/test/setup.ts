@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom/vitest';
+import { vi } from 'vitest';
 
 if (!window.matchMedia) {
   Object.defineProperty(window, 'matchMedia', {
@@ -28,3 +29,9 @@ if (!globalThis.ResizeObserver) {
 const originalGetComputedStyle = window.getComputedStyle.bind(window);
 window.getComputedStyle = ((elt: Element, pseudoElt?: string | null) =>
   originalGetComputedStyle(elt, pseudoElt ? undefined : pseudoElt)) as typeof window.getComputedStyle;
+
+Object.defineProperty(window, 'scrollTo', {
+  value: vi.fn(),
+  writable: true,
+  configurable: true,
+});

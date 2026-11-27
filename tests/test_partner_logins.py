@@ -1,6 +1,7 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock,patch
@@ -197,6 +198,172 @@ class PartnerApiTests(unittest.TestCase):
         self.assertEqual(client.post('/api/checkin/partners/import',json=[]).status_code,400)
         self.assertEqual(client.post('/api/checkin/partners/check',json={'login_id':'a','service':[]}).status_code,400)
         self.assertEqual(client.post('/api/checkin/partners/qr-poll',json={'flow_id':'other'}).status_code,404)
+
+    def _build_api_app(self):
+        app=Flask(__name__);app.secret_key='test-only'
+        storage=MemoryStorage();cache=CredentialCache(storage,now=lambda:1000);beans=Beans()
+        snapshots={'a':{'phone':'13800138000','cookie':'parent-a'}}
+        with requests.Session() as seed_client:
+            seed_client.cookies.set('cookie2','old-a',domain='.taobao.com')
+            cache.connect(TAOBAO_SCOPE,{**snapshots['a'],'id':'a'},seed_client,lambda:{'uid':'uid-a'},
+                          expiry_cookies=('cookie2','sgcookie'))
+        manager=register_partner_logins(app,lambda:[{'id':'a','status':'active'}],lambda id:snapshots.get(id),cache,beans)
+        manager.qr_factory=Qr
+        self.addCleanup(lambda:[manager.cancel(f['owner'],fid) for fid,f in list(manager.flows.items())])
+        return app,manager,storage
+
+    def test_data_directory_visible_on_local_and_hidden_on_remote_across_all_four_endpoints(self):
+        app,manager,storage=self._build_api_app()
+        expected_dir=str(storage.path.parent)
+        self.assertEqual(manager.status('a')['data_directory'],expected_dir)
+
+        for label,overrides,expected in (
+            ('local',{'workspace.local_access':True},expected_dir),
+            ('remote',{'workspace.local_access':False},None),
+            ('missing-flag',{},None),
+        ):
+            with self.subTest(access=label):
+                client=app.test_client()
+                # 1. GET /api/checkin/partners
+                resp_status=client.get('/api/checkin/partners?login_id=a',environ_overrides=overrides)
+                self.assertEqual(resp_status.status_code,200)
+                self.assertEqual(resp_status.json['data_directory'],expected)
+
+                # 2. POST /api/checkin/partners/check
+                with patch.object(manager,'validate',return_value={'uid':'uid-a'}):
+                    resp_check=client.post('/api/checkin/partners/check',
+                                           json={'login_id':'a','service':'taobao'},
+                                           environ_overrides=overrides)
+                self.assertEqual(resp_check.status_code,200)
+                self.assertEqual(resp_check.json['data_directory'],expected)
+
+                # 3. POST /api/checkin/partners/import
+                with patch.object(manager,'validate',return_value={'uid':'uid-a'}):
+                    resp_import=client.post('/api/checkin/partners/import',
+                                            json={'login_id':'a','service':'taobao','text':'cookie2=new-a'},
+                                            environ_overrides=overrides)
+                self.assertEqual(resp_import.status_code,200)
+                self.assertEqual(resp_import.json['data_directory'],expected)
+
+                # 4. POST /api/checkin/partners/qr-poll (complete)
+                resp_start=client.post('/api/checkin/partners/qr-start',
+                                       json={'login_id':'a','service':'taobao'},
+                                       environ_overrides=overrides)
+                self.assertEqual(resp_start.status_code,200)
+                flow_id=resp_start.json['flow_id']
+                manager.flows[flow_id]['qr'].state='confirmed'
+                with patch.object(manager,'validate',return_value={'uid':'uid-a'}):
+                    resp_poll=client.post('/api/checkin/partners/qr-poll',
+                                          json={'flow_id':flow_id},
+                                          environ_overrides=overrides)
+                self.assertEqual(resp_poll.status_code,200)
+                self.assertEqual(resp_poll.json['state'],'complete')
+                self.assertEqual(resp_poll.json['status']['data_directory'],expected)
+
+                if expected is None:
+                    for resp in (resp_status,resp_check,resp_import,resp_poll):
+                        self.assertNotIn(expected_dir,json.dumps(resp.json,ensure_ascii=False))
+
+    def test_legacy_partner_logins_js_hides_directory_when_null_and_shows_when_present(self):
+        js_path=Path(__file__).resolve().parents[1]/'static'/'partner-logins.js'
+        syntax=subprocess.run(['node','--check',str(js_path)],capture_output=True,text=True)
+        self.assertEqual(syntax.returncode,0,syntax.stderr)
+
+        script=r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+
+function makeElement(id, extra = {}) {
+  const listeners = new Map();
+  return {
+    id,
+    textContent: '',
+    value: '',
+    hidden: false,
+    disabled: false,
+    open: false,
+    dataset: {},
+    style: {},
+    children: [],
+    classList: { toggle() {} },
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    async trigger(type, event = {}) { const fn = listeners.get(type); if (fn) return await fn(event); },
+    replaceChildren(...items) { this.children = items; },
+    append(...items) { this.children.push(...items); },
+    querySelectorAll() { return []; },
+    querySelector(sel) { return sel === '.partner-data-directory' ? directoryRow : null; },
+    scrollIntoView() {},
+    focus() {},
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    ...extra,
+  };
+}
+
+const directoryRow = makeElement('partner-data-directory-row');
+const elements = new Map();
+for (const id of [
+  'partner-logins', 'partner-feedback', 'partner-import-submit', 'partner-import-service',
+  'partner-import-text', 'partner-import-file', 'partner-current-account', 'partner-services',
+  'partner-data-directory', 'partner-copy-directory', 'partner-qr', 'partner-qr-title',
+  'partner-qr-image', 'partner-qr-status', 'partner-import', 'checkin-partners-open',
+  'partner-close', 'partner-qr-cancel',
+]) {
+  elements.set(id, makeElement(id));
+}
+elements.get('partner-data-directory').parentElement = directoryRow;
+elements.get('partner-data-directory').closest = (sel) => sel === '.partner-data-directory' ? directoryRow : null;
+
+let apiResponse = { login_id: 'a', services: [], data_directory: null };
+const copied = [];
+const windowListeners = new Map();
+const sandbox = {
+  console,
+  setTimeout,
+  clearTimeout,
+  encodeURIComponent,
+  CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+  $: (id) => elements.get(id),
+  node: (tag, cls = '', text = '') => makeElement(tag, { className: cls, textContent: text }),
+  dateFormat: () => '2026-11-27',
+  api: async () => apiResponse,
+  navigator: { clipboard: { writeText: async (text) => { copied.push(text); } } },
+  window: {
+    CheckinAccount: { current: () => ({ id: 'a', name: 'A', phone_masked: '138****8000' }) },
+    addEventListener(type, fn) { windowListeners.set(type, fn); },
+    dispatchEvent() {},
+  },
+};
+
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), sandbox, { filename: 'partner-logins.js' });
+
+(async () => {
+  // Remote response: data_directory is null -> hidden, empty text, copy disabled & no-op
+  apiResponse = { login_id: 'a', services: [], data_directory: null };
+  await elements.get('checkin-partners-open').trigger('click');
+  assert.equal(directoryRow.hidden, true);
+  assert.equal(directoryRow.style.display, 'none');
+  assert.equal(elements.get('partner-data-directory').textContent, '');
+  assert.equal(elements.get('partner-copy-directory').disabled, true);
+  await elements.get('partner-copy-directory').trigger('click');
+  assert.deepEqual(copied, []);
+
+  // Local response: data_directory is populated -> visible, text shown, copy enabled & copies path
+  apiResponse = { login_id: 'a', services: [], data_directory: '/isolated/data' };
+  await elements.get('checkin-partners-open').trigger('click');
+  assert.equal(directoryRow.hidden, false);
+  assert.equal(directoryRow.style.display, '');
+  assert.equal(elements.get('partner-data-directory').textContent, '/isolated/data');
+  assert.equal(elements.get('partner-copy-directory').disabled, false);
+  await elements.get('partner-copy-directory').trigger('click');
+  assert.deepEqual(copied, ['/isolated/data']);
+  console.log('partner-logins-js-ok');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+        run=subprocess.run(['node','-e',script,str(js_path)],capture_output=True,text=True)
+        self.assertEqual(run.returncode,0,run.stderr or run.stdout)
+        self.assertIn('partner-logins-js-ok',run.stdout)
 
 
 if __name__=='__main__':unittest.main()

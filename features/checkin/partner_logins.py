@@ -7,9 +7,10 @@ import secrets
 from threading import Lock,RLock
 import time
 
-from flask import Blueprint,jsonify,request,session
+from flask import Blueprint,has_request_context,jsonify,request,session
 
 from workspace.accounts.credentials import CredentialCache
+from workspace.accounts.storage import LoginStorageError
 from workspace.http_transport import requests
 from .baidu_map import CheckinBaiduMap,SCOPE as BAIDU_SCOPE,HOME,ENTRY as BAIDU_ENTRY,USER_AGENT
 from .taobao import CheckinTaobao,SCOPE as TAOBAO_SCOPE,ENTRY as TAOBAO_ENTRY
@@ -72,13 +73,27 @@ class PartnerLogins:
         self.accounts,self.credentials,self.cache,self.beans=accounts,credentials,cache,beans
         self.storage=cache.storage;self.qr_factory,self.now=qr_factory,now
         self.lock=RLock();self.flows={}
-        self.profiles=(self.storage.load_activity_data(PROFILE_KEY) if self.storage else None) or {}
-        for account in accounts():
-            snapshot=self.snapshot(account['id'])
-            for service in SERVICES:
-                saved=cache.peek(SERVICES[service]['scope'],snapshot)
-                if saved and any(k in saved['data'] for k in ('uid','phone_info')) and account['id']+':'+service not in self.profiles:
-                    self._record(account['id'],service,{k:saved['data'][k] for k in ('uid','phone_info') if k in saved['data']})
+        self.load_error=''
+        self.profiles={}
+        if self.storage is not None:
+            try:
+                saved=self.storage.load_activity_data(PROFILE_KEY)
+                if saved is not None and not isinstance(saved,dict):
+                    raise ValueError('合作方登录资料格式无效，已保留原数据库。')
+                self.profiles=saved or {}
+            except (LoginStorageError,ValueError) as error:
+                self.load_error=str(error)
+        if not self.load_error:
+            for account in accounts():
+                try:
+                    snapshot=self.snapshot(account['id'])
+                    for service in SERVICES:
+                        saved=cache.peek(SERVICES[service]['scope'],snapshot)
+                        if saved and any(k in saved['data'] for k in ('uid','phone_info')) and account['id']+':'+service not in self.profiles:
+                            self._record(account['id'],service,{k:saved['data'][k] for k in ('uid','phone_info') if k in saved['data']})
+                except (LoginStorageError,ValueError) as error:
+                    self.load_error=str(error)
+                    break
         beans.login_maintenance=self.prune
 
     def snapshot(self,login_id):
@@ -97,6 +112,8 @@ class PartnerLogins:
 
     def _record(self,login_id,service,values):
         with self.lock:
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
             updated=deepcopy(self.profiles);updated.setdefault(login_id+':'+service,{}).update(values)
             if self.storage:self.storage.save_activity_data(PROFILE_KEY,updated)
             self.profiles=updated
@@ -118,7 +135,8 @@ class PartnerLogins:
                 'uid_hint':'****'+str(profile['uid'])[-4:] if profile.get('uid') else '',
                 'message':message,
                 'qr_available':service=='taobao' or bool(profile.get('phone_info') or saved and saved['data'].get('phone_info'))})
-        return {'login_id':login_id,'services':rows,'data_directory':str(self.storage.path.parent) if self.storage else None}
+        show_directory=not has_request_context() or bool(request.environ.get('workspace.local_access',False))
+        return {'login_id':login_id,'services':rows,'data_directory':str(self.storage.path.parent) if (self.storage and show_directory) else None}
 
     @contextmanager
     def candidate(self,snapshot,service,cookies,metadata):
@@ -278,17 +296,21 @@ class PartnerLogins:
 
     def forget(self, login_id):
         with self.lock:
-            matching=[(id,f['owner']) for id,f in self.flows.items() if f.get('id')==login_id]
-        for id,owner in matching:
-            self.cancel(owner,id)
-        for scope in ('partner:taobao','partner:baidu-map','checkin:migu-video','checkin:cmlive','checkin:cloud'):
-            self.cache.forget(login_id,scope=scope)
-
-    def forget(self, login_id):
-        with self.lock:
             matching = [(fid, f['owner']) for fid, f in self.flows.items() if f.get('id') == login_id]
         for fid, owner in matching:
             self.cancel(owner, fid)
+        with self.lock:
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
+            prefix = f'{login_id}:'
+            filtered = {
+                key: value for key, value in self.profiles.items()
+                if key != login_id and not str(key).startswith(prefix)
+            }
+            if len(filtered) != len(self.profiles):
+                if self.storage is not None:
+                    self.storage.save_activity_data(PROFILE_KEY, filtered)
+                self.profiles = filtered
         for service in SERVICES.values():
             self.cache.forget(login_id, scope=service['scope'])
 

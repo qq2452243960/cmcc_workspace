@@ -1,4 +1,10 @@
-import { ApiError, apiRequest, checkWorkspaceResponseHeaders } from '../core/http';
+import {
+  ApiError,
+  apiRequest,
+  checkWorkspaceResponseHeaders,
+  getWorkspaceCsrfToken,
+  handleWorkspaceCsrfRejected,
+} from '../core/http';
 import type { NetworkStatus } from './types';
 
 export interface PlatformItem {
@@ -86,11 +92,23 @@ export function deletePlatform(
   );
 }
 
-export async function uploadActivityPackage(file: File): Promise<{ message: string }> {
+export async function uploadActivityPackage(
+  file: File,
+  signature?: string,
+): Promise<{ message: string }> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/zip' };
+  const trimmedSignature = typeof signature === 'string' ? signature.trim() : '';
+  if (trimmedSignature) {
+    headers['X-Package-Signature'] = trimmedSignature;
+  }
+  const csrfToken = await getWorkspaceCsrfToken();
+  if (csrfToken) {
+    headers['X-CSRF-Token'] = csrfToken;
+  }
   const response = await fetch('/api/platforms/packages', {
     method: 'POST',
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/zip' },
+    headers,
     body: file,
   });
   checkWorkspaceResponseHeaders(response);
@@ -98,20 +116,26 @@ export async function uploadActivityPackage(file: File): Promise<{ message: stri
   if (!contentType.includes('application/json')) {
     throw new ApiError(`活动包导入失败（HTTP ${response.status}）。`, response.status);
   }
-  let data: { message?: string; error?: string };
+  let data: { message?: string; error?: string; code?: string };
   try {
-    data = (await response.json()) as { message?: string; error?: string };
+    data = (await response.json()) as { message?: string; error?: string; code?: string };
   } catch {
     throw new ApiError(`活动包导入响应异常（HTTP ${response.status}）。`, response.status);
   }
   if (!response.ok) {
-    throw new ApiError(data.error || '活动包导入失败。', response.status);
+    const code = typeof data.code === 'string' ? data.code : '';
+    if (response.status === 403 && code === 'CSRF_REJECTED') {
+      handleWorkspaceCsrfRejected();
+    }
+    throw new ApiError(data.error || '活动包导入失败。', response.status, code);
   }
   return { message: data.message || '活动包已导入，重启工具台后生效。' };
 }
 
-export function fetchNetworkStatusFull(): Promise<NetworkStatusFull> {
-  return apiRequest<NetworkStatusFull>('/api/network/status');
+export function fetchNetworkStatusFull(refresh = false): Promise<NetworkStatusFull> {
+  return apiRequest<NetworkStatusFull>(
+    refresh ? '/api/network/status?refresh=1' : '/api/network/status',
+  );
 }
 
 export function saveNetworkSettings(payload: {

@@ -34,7 +34,8 @@
     if (!prizes) return node('small', '', '奖品待查询');
     if (!prizes.length) return node('small', '', '暂无已领奖品');
     if (accountId) {
-      const today = days.format(Date.parse(model.server_time)), current = [], previous = [];
+      const serverStamp = Date.parse(model.server_time);
+      const today = days.format(Number.isFinite(serverStamp) ? serverStamp : Date.now()), current = [], previous = [];
       for (const prize of prizes) {
         const value = (prize.received_at || '').replace(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/, '$1T$2+08:00');
         const stamp = Date.parse(value);

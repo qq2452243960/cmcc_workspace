@@ -952,7 +952,8 @@ class CouponUseTests(unittest.TestCase):
         body = json.loads(base64.b64decode(self.env.final_calls[0][1]['param']))
         self.assertEqual((body['amount'], body['chargeMoney'], body['choseMoney']), (18, '20.00', '20'))
         self.assertNotIn('newAmount', body)
-        self.assertEqual(next(iter(self.storage.data.values()))['charge_amount'], '18.00')
+        saved = next(iter(self.storage.data.values()))
+        self.assertEqual((saved['chose_amount'], saved['charge_amount'], saved['credit_amount']), ('20', '18.00', '20.00'))
 
     def test_wednesday_discount_previews_and_submits_the_official_payable_amount(self):
         self.env.recharge()
@@ -970,7 +971,80 @@ class CouponUseTests(unittest.TestCase):
         body = json.loads(base64.b64decode(self.env.final_calls[0][1]['param']))
         self.assertEqual((body['amount'], body['chargeMoney'], body['choseMoney']), (44, '55.00', '55'))
         self.assertNotIn('newAmount', body)
-        self.assertEqual(next(iter(self.storage.data.values()))['charge_amount'], '44.00')
+        saved = next(iter(self.storage.data.values()))
+        self.assertEqual((saved['chose_amount'], saved['charge_amount'], saved['credit_amount']), ('55', '44.00', '55.00'))
+
+    def test_discount_and_threshold_coupons_end_to_end_status_payment_and_cancel(self):
+        from features.coupons.alipay import CouponAlipay, CouponAlipayError
+        from features.coupons.cashier_h5 import CouponCashierH5
+        from tests.test_coupon_alipay import Session as AlipaySession, WEB
+        from tests.test_coupon_cashier_h5 import Session as CashierSession
+
+        scenarios = [
+            ('discount',
+             {'pCardType': '002', 'stallName': '8折话费折扣券', 'couponValue': '8', 'valueFormat': '8', 'unitFormat': '折'},
+             {'operateId': 'official-operation', 'saleType': 8, 'saleCode': '30~55:0.80', 'capDiscount': '450'},
+             {'minAmount': 1, 'maxAmount': 50}),
+            ('threshold',
+             {'pCardType': '005', 'stallName': '满50减4.5元话费券', 'couponValue': '4.5', 'valueFormat': '4.5', 'unitFormat': '元'},
+             {'operateId': 'official-operation', 'saleType': 10, 'saleCode': '50~1000:4.5'},
+             {'minAmount': 1, 'maxAmount': 1000}),
+        ]
+        self.env.snapshot['profile']['provinceCode'] = '851'
+        for name, row_updates, rule, amount_rule in scenarios:
+            with self.subTest(coupon_type=name):
+                self.env.calls.clear()
+                self.env.sessions.clear()
+                self.storage.data.clear()
+                self.storage.writes.clear()
+                self.manager.data.clear()
+                self.manager.operations.clear()
+                self.env.recharge()
+                self.env.row.update(row_updates)
+                self.env.rule = dict(rule)
+                self.env.amount_rule = dict(amount_rule)
+
+                preview = self.prepare()
+                self.assertEqual(preview['choices'], [{'value': '50', 'label': '充值 50 元 · 实付 45.5 元，到账 50 元'}])
+
+                created = self.confirm(preview['operation_id'], charge_amount='50')
+                self.assertEqual((created['state'], created['order_id']), ('payment_required', 'real-fixture-order'))
+                saved = next(iter(self.storage.data.values()))
+                self.assertEqual(
+                    (saved['chose_amount'], saved['charge_amount'], saved['credit_amount']),
+                    ('50', '45.50', '50.00'),
+                )
+
+                def make_cashier(provider, **kwargs):
+                    session = CashierSession()
+                    session.record['orderId'] = 'real-fixture-order'
+                    session.detail.update(orderId='real-fixture-order', status='17',
+                                          charge='50', chargeFee='50', chargeChoseFee='50')
+                    return CouponCashierH5(provider, session_factory=lambda: session, **kwargs)
+
+                alipay_session = AlipaySession()
+                alipay_session.amount = '4550'
+
+                with patch('features.coupons.use.CouponCashierH5', side_effect=make_cashier), \
+                     patch('features.coupons.use.CouponAlipay',
+                           side_effect=lambda provider: CouponAlipay(provider, session_factory=lambda: alipay_session)), \
+                     patch('features.coupons.use.socket.socket') as route, \
+                     patch('features.coupons.alipay_h5.AlipayH5.payment_url', return_value=WEB):
+                    route.return_value.__enter__.return_value.getsockname.return_value = ('192.168.1.2', 50000)
+
+                    status = self.manager.order_status(LOGIN, 'real-fixture-order')
+                    self.assertEqual((status['state'], status['payable']), ('order_status', True))
+
+                    paid = self.manager.payment(LOGIN, 'real-fixture-order')
+                    self.assertEqual((paid['amount'], paid['credit_amount'], paid['payment_url']), ('45.50', '50.00', WEB))
+
+                    alipay_session.amount = '5000'
+                    with self.assertRaises(CouponAlipayError) as alipay_mismatch:
+                        self.manager.payment(LOGIN, 'real-fixture-order', refresh=True)
+                    self.assertEqual(alipay_mismatch.exception.code, 'ALIPAY_AMOUNT_MISMATCH')
+
+                    cancelled = self.manager.cancel_order(LOGIN, 'real-fixture-order')
+                    self.assertEqual((cancelled['state'], cancelled['cancelled']), ('closed', True))
 
     def test_discount_cap_changed_after_preview_requires_new_confirmation(self):
         self.env.recharge()

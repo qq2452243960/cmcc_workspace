@@ -24,11 +24,23 @@ BUILTINS = (
 class FeatureControl:
     def __init__(self, app, storage=None):
         self.app, self.storage, self.lock = app, storage, RLock()
-        saved = storage.load_activity_data('feature-switches') if storage else None
+        self.load_error = ''
+        saved = None
+        if storage is not None:
+            try:
+                saved = storage.load_activity_data('feature-switches')
+            except (LoginStorageError, ValueError) as error:
+                self.load_error = str(error)
         if saved is not None and (not isinstance(saved, dict) or any(type(value) is not bool for value in saved.values())):
             raise LoginStorageError('功能开关配置无效，已保留原数据库。')
         self.settings = saved or {}
-        order = storage.load_activity_data('feature-order') if storage else None
+        order = None
+        if storage is not None:
+            try:
+                order = storage.load_activity_data('feature-order')
+            except (LoginStorageError, ValueError) as error:
+                if not self.load_error:
+                    self.load_error = str(error)
         if order is not None and (not isinstance(order,list) or any(not isinstance(key,str) for key in order) or len(set(order))!=len(order)):
             raise LoginStorageError('功能排序配置无效，已保留原数据库。')
         self.order = order or []
@@ -49,6 +61,8 @@ class FeatureControl:
             if not isinstance(ids,list) or any(not isinstance(key,str) for key in ids) or len(set(ids))!=len(ids):
                 return jsonify(error='请提供不重复的功能顺序。'),400
             with self.lock:
+                if self.load_error:
+                    raise LoginStorageError(self.load_error)
                 if set(ids)!=set(self.default_order()):
                     return jsonify(error='功能列表已变化，请刷新后重新排序。'),409
                 if self.storage:self.storage.save_activity_data('feature-order',ids)
@@ -103,6 +117,8 @@ class FeatureControl:
 
     def set_enabled(self, feature_id, enabled):
         with self.lock:
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
             if self.enabled(feature_id) == enabled:
                 return
             updated = {**self.settings, feature_id:enabled}

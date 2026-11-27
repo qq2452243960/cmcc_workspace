@@ -39,6 +39,7 @@ class StarDayClient:
         self.allow_login, self.prepare_time = allow_login, prepare_time
         self.worker_session_factory = worker_session_factory or (lambda: requests.Session(impersonate='chrome', default_headers=False, use_thread_local_curl=False))
         self.clock = None
+        self.clear_submit = None
 
     @contextmanager
     def _session(self, *, force=False, allow_login=None):
@@ -267,6 +268,8 @@ class StarDayClient:
             if not observed['eligible'] or observed['today_state'] == 'signed':
                 return {**observed, 'state':'signed' if observed['today_state'] == 'signed' else 'skipped', 'uncertain':False}
             self._current(snapshot)
+            if self.clear_submit and observed.get('today_state') == 'pending':
+                self.clear_submit('signin', observed['date'])
             if not before_submit('signin', observed['date']):
                 return {**observed, 'state':'unknown', 'uncertain':True, 'message':'上次签到结果尚未确认，已查询官方记录，本次没有重复提交。'}
             self._data(self._request(client, '/sign/sign', json={'sspid':'75628'}, writing=True), writing=True)
@@ -291,6 +294,8 @@ class StarDayClient:
                 random = '1' if product['is_random'] else '0'
                 receive_phone, recipient_label = self._gift_destination(client, snapshot, observed, recipient)
             self._current(snapshot)
+            if self.clear_submit and observed.get('month_claimed') is False:
+                self.clear_submit('benefit', observed['date'][:6])
             if not before_submit('benefit', observed['date'][:6]):
                 return {**observed, 'state':'unknown', 'uncertain':True, 'attempt_count':0,
                         'message':'上次权益领取结果尚未确认，已查询官方记录，本次没有重复提交。'}

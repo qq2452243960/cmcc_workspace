@@ -253,6 +253,93 @@ class WebBoundaryTests(unittest.TestCase):
         self.assertEqual(response.headers['Cache-Control'], 'no-store')
         self.assertIn("frame-ancestors 'none'", response.headers['Content-Security-Policy'])
 
+    def test_logout_activity_error_409_and_503_return_json_and_keep_account_state(self):
+        provider = Mock()
+        activity = ActivityClient()
+        activity.mode = 'app'
+        activity.app_material = {'phone': '19900000001', 'cookie': 'JSESSIONID=a', 'profile': {}}
+        app = create_app(activity, app_logout_provider=provider)
+        app.testing = True
+        client = app.test_client()
+        client.get('/')
+        with client.session_transaction() as state:
+            csrf = state['csrf']
+        for status, code, msg in (
+            (409, 'ACCOUNT_BUSY', '子模块任务运行中'),
+            (503, 'STORAGE_ERROR', '存储不可用'),
+        ):
+            with self.subTest(status=status):
+                provider.side_effect = ActivityError(msg, code, status)
+                resp = client.post('/api/logout', json={}, headers={'X-CSRF-Token': csrf})
+                self.assertEqual(resp.status_code, status)
+                self.assertTrue(resp.is_json)
+                self.assertEqual(resp.json, {'error': msg, 'code': code})
+                self.assertEqual(activity.mode, 'app')
+                self.assertIsNotNone(activity.app_material)
+
+
+class MountedRechargeLogoutTests(unittest.TestCase):
+    def setUp(self):
+        from recharge.accounts import AccountManager
+        from recharge.scheduler import ClaimScheduler
+        from tests.workspace_test_support import create_app as create_workspace_app
+
+        self.clients = []
+        def factory(profile_dir=None):
+            client = ActivityClient(profile_dir)
+            client.identity = Mock()
+            def connect(cookie, phone, profile):
+                client.app_material = {'cookie': cookie, 'phone': phone, 'profile': profile}
+                client.mode = 'app'
+                state = {'authenticated': True, 'mode': 'app', 'phone': phone[:3] + '****' + phone[-4:]}
+                client.identity.return_value = state
+                return state
+            client.connect_app = Mock(side_effect=connect)
+            self.clients.append(client)
+            return client
+
+        self.manager = AccountManager(default_client=factory(), client_factory=factory)
+        self.scheduler = ClaimScheduler(self.manager)
+        self.app = create_workspace_app(enable_recharge=True, recharge_manager=self.manager, recharge_scheduler=self.scheduler)
+        # Keep testing=False on both apps so any unhandled exception surfaces as HTTP 500.
+        self.app.testing = False
+        self.app.extensions['recharge_app'].testing = False
+        self.http = self.app.test_client()
+        self.store = self.app.extensions['unified_logins']
+        self.saved = self.store.remember('19900000011', 'JSESSIONID=private-r', {}, 'token-r', '充值号')
+        self.http.get('/recharge/')
+        child = self.app.extensions['recharge_app']
+        value = self.http.get_cookie('recharge_session', path='/recharge').value
+        csrf = child.session_interface.get_signing_serializer(child).loads(value)['csrf']
+        self.headers = {'X-CSRF-Token': csrf}
+        attached = self.http.post('/recharge/api/login/attach', json={'login_id': self.saved.id}, headers=self.headers)
+        self.assertEqual(attached.status_code, 200)
+        self.account_id = attached.json['account_id']
+
+    def test_recharge_and_center_logout_never_return_500_when_submodules_busy(self):
+        modules = (
+            'star_day_scheduler',
+            'monthly_coupon_scheduler',
+            'checkin_scheduler',
+            'checkin_beans',
+            'mobile_rights',
+            'platform_manager',
+        )
+        for ext_name in modules:
+            with self.subTest(module=ext_name):
+                with patch.object(self.app.extensions[ext_name], 'busy_login', return_value=True):
+                    for route, payload, headers in (
+                        ('/recharge/api/logout', {'account_id': self.account_id}, self.headers),
+                        ('/api/logins/logout', {'id': self.saved.id}, {}),
+                    ):
+                        resp = self.http.post(route, json=payload, headers=headers)
+                        self.assertEqual(resp.status_code, 409, (ext_name, route))
+                        self.assertTrue(resp.is_json, (ext_name, route))
+                        self.assertEqual(resp.json['code'], 'ACCOUNT_BUSY', (ext_name, route))
+                        self.assertIsNotNone(self.store.get_id(self.saved.id))
+                        self.assertEqual(self.manager.get(self.account_id).pool_login_id, self.saved.id)
+                        self.assertEqual(self.clients[0].mode, 'app')
+
 
 if __name__ == '__main__':
     unittest.main()

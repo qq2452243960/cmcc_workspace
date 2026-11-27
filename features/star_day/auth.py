@@ -2,6 +2,7 @@
 from contextlib import contextmanager, nullcontext
 import base64
 from datetime import datetime, timedelta, timezone
+import logging
 import re
 import time
 from threading import RLock
@@ -108,6 +109,16 @@ class StarDaySessionCache:
             previous = self.clients.pop(login_id, None)
             if previous:
                 previous[1].close()
+
+    def close(self):
+        with self.lock:
+            clients = list(self.clients.values())
+            self.clients.clear()
+        for _, client in clients:
+            try:
+                client.close()
+            except Exception:
+                logging.getLogger(__name__).exception('关闭星动日缓存会话失败')
 
 
 @contextmanager

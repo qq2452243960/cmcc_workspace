@@ -1,7 +1,6 @@
 """APP-to-Guizhou-WAP SSO, shared by rights, New Youth and AI beans."""
 from copy import copy
 from http.cookiejar import Cookie, CookieJar
-import json
 import logging
 import random
 import re
@@ -9,16 +8,30 @@ from urllib.parse import quote
 from urllib.request import Request as CookieRequest
 
 from workspace.accounts.login import AppLoginError, AppLoginSession
-from workspace.accounts.tokens import APP_AUTH_FAILURE_CODES, fetch_big_net_token
+from workspace.accounts.tokens import APP_AUTH_FAILURE_CODES, APP_TOKEN_PATH, fetch_big_net_token
 from workspace.http_transport import requests, RequestException
-from features.monthly_coupon.auth import APP_TOKEN_PATH, GUIZHOU_PROVINCE_CODES
 from .gateway import page_signature
 from recharge.cmcc import APP_UA
 
 ORIGIN = 'https://wap.gz.10086.cn'
 SCOPE = ORIGIN+'/waps'
 ENTRY = SCOPE+'/static/activity/apRightPlatform/order_list.html?type=10'
+GUIZHOU_PROVINCE_CODES = frozenset(('851', '0851'))
 NON_GUIZHOU_MESSAGE = '当前账号非贵州移动号码，权益领取（含新青年瑞幸、AI 豆）仅支持贵州移动账号；其他省份请使用「会员领取」或「我的卡券」。'
+
+__all__ = (
+    'APP_TOKEN_PATH',
+    'ENTRY',
+    'GUIZHOU_PROVINCE_CODES',
+    'MobileRightsError',
+    'NON_GUIZHOU_MESSAGE',
+    'ORIGIN',
+    'SCOPE',
+    'cookie_header',
+    'login_required',
+    'response_json',
+    'wap_session',
+)
 
 
 class MobileRightsError(Exception):

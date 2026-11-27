@@ -8,6 +8,7 @@ from threading import RLock
 
 from features.coupons.client import CouponError, RECHARGE_CARD_TYPES
 from recharge.cmcc import SHANGHAI
+from workspace.accounts.storage import LoginStorageError
 
 SCOPE = 'coupon-reminders'
 OCCUPIED = {'submitted', 'unknown', 'accepted', 'payment_required'}
@@ -41,8 +42,24 @@ def reminder_summary(data, account_ids, submissions, now):
 class CouponReminders:
     def __init__(self, storage=None):
         self.storage, self.lock = storage, RLock()
-        self.data = (storage.load_activity_data(SCOPE) if storage else None) or {}
+        self.load_error = ''
+        self.data = {}
+        if storage is not None:
+            try:
+                saved = storage.load_activity_data(SCOPE)
+                if saved is not None and not isinstance(saved, dict):
+                    raise ValueError('卡券提醒记录格式无效，已保留原数据库。')
+                self.data = saved or {}
+            except (LoginStorageError, ValueError) as error:
+                self.load_error = str(error)
         self.account_locks = {}
+
+    def _save(self, updated):
+        if self.load_error:
+            raise LoginStorageError(self.load_error)
+        if self.storage:
+            self.storage.save_activity_data(SCOPE, updated)
+        self.data = updated
 
     def observe(self, owner, items, rows, *, state, quote, sort='default'):
         with self.lock:
@@ -102,10 +119,7 @@ class CouponReminders:
                     *(priorities[item['id']] if sort == 'default' else (0,Decimal(0)))))
             record = {'items': observed, 'checked_at': datetime.now(SHANGHAI).isoformat()}
             with self.lock:
-                updated = {**self.data, owner: record}
-                if self.storage:
-                    self.storage.save_activity_data(SCOPE, updated)
-                self.data = updated
+                self._save({**self.data, owner: record})
 
     def summary(self, account_ids, submissions, now=None):
         with self.lock:
@@ -113,7 +127,4 @@ class CouponReminders:
 
     def forget(self, owner):
         with self.lock:
-            updated = {key: value for key, value in self.data.items() if key != owner}
-            if self.storage:
-                self.storage.save_activity_data(SCOPE, updated)
-            self.data = updated
+            self._save({key: value for key, value in self.data.items() if key != owner})

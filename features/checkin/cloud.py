@@ -160,8 +160,11 @@ class CheckinCloud:
                 raise CheckinError('官方云盘浏览入口已变化。', 'TASK_PAGE_CHANGED', 409)
             start = time.monotonic()
             # An activity's cloud login header must never leak to the landing host.
-            with requests.Session(impersonate='chrome', headers={'User-Agent': APP_UA}) as page_client:
-                page = page_client.get(landing, timeout=(8, 20), allow_redirects=False)
+            try:
+                with requests.Session(impersonate='chrome', headers={'User-Agent': APP_UA}) as page_client:
+                    page = page_client.get(landing, timeout=(8, 20), allow_redirects=False)
+            except requests.RequestsError as error:
+                raise CheckinError('云盘任务页面连接失败，未提交完成记录。', 'UPSTREAM_NETWORK') from error
             if page.status_code != 200:
                 raise CheckinError(f'云盘任务页面 HTTP {page.status_code}，未提交完成记录。', 'TASK_PAGE_FAILED')
             detail = self._call(client, 'cloudDisk/getOneTaskInfo', {'taskToken': info['taskToken']})['data']

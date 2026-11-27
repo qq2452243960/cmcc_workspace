@@ -531,6 +531,58 @@ class ServiceCancellationTests(unittest.TestCase):
         self.assertEqual(final.status_code, 200); self.assertEqual(final.json['status'], 'success')
         self.assertEqual(self.calls(CANCEL_PATH)[0]['productId'], 'P-private')
 
+    def test_forget_checks_busy_under_lock_and_cleans_only_target_login(self):
+        import threading
+
+        prepared_a = self.sent()
+        prepared_b = self.prepared('b')
+        flow_a = next(s['flow'] for s in self.cancel.sessions.values() if s['login_id'] == 'a')
+        flow_b = next(s['flow'] for s in self.cancel.sessions.values() if s['login_id'] == 'b')
+        flow_a.transport = Mock()
+        flow_b.transport = Mock()
+
+        lock_held = []
+        original_busy = self.cancel.busy_login
+
+        def spy_busy(login_id):
+            probe = {}
+
+            def check():
+                acquired = self.cancel.lock.acquire(blocking=False)
+                if acquired:
+                    self.cancel.lock.release()
+                probe['held'] = not acquired
+
+            t = threading.Thread(target=check)
+            t.start()
+            t.join(2)
+            lock_held.append(probe['held'])
+            return original_busy(login_id)
+
+        with patch.object(self.cancel, 'busy_login', side_effect=spy_busy):
+            with self.assertRaises(ServicesError) as busy_err:
+                self.cancel.forget('a')
+            self.assertEqual(busy_err.exception.code, 'SERVICES_BUSY')
+            self.assertEqual(busy_err.exception.status, 409)
+            self.assertIn(prepared_a['cancel_id'], self.cancel.sessions)
+            flow_a.transport.close.assert_not_called()
+
+            # Expire the 5-minute SMS busy window; forget now clears A and leaves B intact.
+            self.now += timedelta(minutes=6)
+            self.cancel.forget('a')
+
+        self.assertEqual(lock_held, [True, True])
+        flow_a.transport.close.assert_called_once()
+        flow_b.transport.close.assert_not_called()
+        self.assertNotIn(prepared_a['cancel_id'], self.cancel.sessions)
+        self.assertIn(prepared_b['cancel_id'], self.cancel.sessions)
+        self.assertNotIn('a', self.cancel.actions)
+        self.assertIn('b', self.cancel.actions)
+        self.assertFalse(any(k[0] == 'a' for k in self.cancel.prepared))
+        self.assertTrue(any(k[0] == 'b' for k in self.cancel.prepared))
+        self.assertFalse(any(k[0] == 'a' for k in self.cancel.operation_locks))
+        self.assertTrue(any(k[0] == 'b' for k in self.cancel.operation_locks))
+
 
 if __name__ == '__main__':
     unittest.main()

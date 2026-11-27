@@ -112,7 +112,11 @@ class DramaClient:
 
     def _ensure_entry(self):
         session = self.session
-        token = next(c.value for c in session.cookies.jar if c.name == 'QWHD_SESSION_TOKEN')
+        token = next((c.value for c in session.cookies.jar if c.name == 'QWHD_SESSION_TOKEN'), '')
+        if not token:
+            if self.cache is not None and getattr(session, '_credential_binding', None):
+                self.cache.invalidate(session)
+            raise CheckinError('活动会话缺少登录凭据，请重新查询或恢复共享账号登录。', 'ACTIVITY_LOGIN_REQUIRED', 401)
         tag = hashlib.sha256(token.encode()).hexdigest()
         previous = self.load_route() or {}
         today = datetime.now(SHANGHAI)
@@ -121,8 +125,12 @@ class DramaClient:
             page = self.auth._follow(session, ENTRY, source='追剧活动入口')
             if urlsplit(page.url).path != '/qwhdhub/diy-client/' + ACTIVITY:
                 raise CheckinError('官方活动入口暂不可用，请稍后重新查询。', 'ENTRY_UNAVAILABLE', 409)
-            current_token = next(c.value for c in session.cookies.jar if c.name == 'QWHD_SESSION_TOKEN')
-            if current_token != token and self.cache is not None:
+            current_token = next((c.value for c in session.cookies.jar if c.name == 'QWHD_SESSION_TOKEN'), '')
+            if not current_token:
+                if self.cache is not None and getattr(session, '_credential_binding', None):
+                    self.cache.invalidate(session)
+                raise CheckinError('活动会话缺少登录凭据，请重新查询或恢复共享账号登录。', 'ACTIVITY_LOGIN_REQUIRED', 401)
+            if current_token != token and self.cache is not None and getattr(session, '_credential_binding', None):
                 self.cache.sync(session)
             self.save_route({'auth_tag': hashlib.sha256(current_token.encode()).hexdigest(), 'sunday': sunday})
 

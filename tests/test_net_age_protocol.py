@@ -4,7 +4,9 @@ import unittest
 from http.server import BaseHTTPRequestHandler,HTTPServer
 from threading import Thread
 from unittest.mock import Mock, patch
+import warnings
 
+from curl_cffi.utils import CurlCffiWarning
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -145,6 +147,54 @@ class NetAgeProtocolTests(unittest.TestCase):
                 self.assertEqual(session.impersonate,'chrome142')
             finally:
                 session.close()
+
+    def test_net_age_session_request_preserves_chrome150_impersonate_with_zero_curl_cffi_warnings(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                self.send_response(200)
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(('127.0.0.1', 0), Handler)
+        worker = Thread(target=server.handle_request, daemon=True)
+        worker.start()
+        local_url = f'http://127.0.0.1:{server.server_address[1]}/xhr'
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter('always')
+                with NetAgeSession() as session:
+                    self.assertEqual(session.impersonate, 'chrome150')
+                    self.assertEqual(
+                        session.extra_fp,
+                        {'http2_stream_weight': 220, 'http2_stream_exclusive': 1},
+                    )
+                    response = session.request('POST', local_url, json={}, timeout=3)
+            self.assertEqual(response.status_code, 200)
+            curl_warnings = [item for item in caught if issubclass(item.category, CurlCffiWarning)]
+            self.assertEqual(curl_warnings, [])
+
+            # Non-matching CurlCffiWarning must NOT be suppressed.
+            with warnings.catch_warnings(record=True) as unrelated:
+                warnings.simplefilter('always')
+                with NetAgeSession() as session:
+                    def warn_other(*_args, **_kwargs):
+                        warnings.warn('Wrote bytes != received bytes.', CurlCffiWarning)
+                        return Mock(status_code=200)
+
+                    with patch('workspace.http_transport.FeatureSession.request', side_effect=warn_other):
+                        session.request('POST', local_url, json={}, timeout=3)
+            self.assertEqual(
+                [str(item.message) for item in unrelated if issubclass(item.category, CurlCffiWarning)],
+                ['Wrote bytes != received bytes.'],
+            )
+        finally:
+            server.server_close()
+            worker.join(timeout=2)
 
 
 if __name__ == '__main__':

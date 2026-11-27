@@ -1,4 +1,10 @@
-import { ApiError, apiRequest, checkWorkspaceResponseHeaders } from '../core/http';
+import {
+  ApiError,
+  apiRequest,
+  checkWorkspaceResponseHeaders,
+  getWorkspaceCsrfToken,
+  handleWorkspaceCsrfRejected,
+} from '../core/http';
 
 export interface ChatAccountState {
   has_credentials: boolean;
@@ -36,10 +42,15 @@ export async function streamChatMessage(
   signal: AbortSignal,
   onEvent: (event: ChatStreamEvent) => void,
 ): Promise<boolean> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const csrfToken = await getWorkspaceCsrfToken();
+  if (csrfToken) {
+    headers['X-CSRF-Token'] = csrfToken;
+  }
   const response = await fetch('/api/chat', {
     method: 'POST',
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(payload),
     signal,
   });
@@ -48,15 +59,20 @@ export async function streamChatMessage(
 
   if (!response.ok) {
     let message = '发送失败，请重试。';
+    let code = '';
     if ((response.headers.get('Content-Type') ?? '').includes('application/json')) {
       try {
-        const data = (await response.json()) as { error?: string };
+        const data = (await response.json()) as { error?: string; code?: string };
         if (data.error) message = data.error;
+        if (typeof data.code === 'string') code = data.code;
       } catch {
         // Non-JSON error body
       }
     }
-    throw new ApiError(message, response.status);
+    if (response.status === 403 && code === 'CSRF_REJECTED') {
+      handleWorkspaceCsrfRejected();
+    }
+    throw new ApiError(message, response.status, code);
   }
 
   if (!response.body) {

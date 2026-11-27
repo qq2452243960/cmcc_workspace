@@ -16,8 +16,9 @@ VERSION='2.1.0'
 
 def prepare_runtime_data():
     if os.environ.get('LINGXI_DATA_DIR'):
+        from workspace.file_security import tighten_private_path
         DATA_DIR.mkdir(mode=0o700,parents=True,exist_ok=True)
-        if os.name!='nt':os.chmod(DATA_DIR,0o700)
+        tighten_private_path(DATA_DIR,is_dir=True,ignore_missing=False)
     else:
         from workspace.data_directory import prepare_default_data
         prepare_default_data(ROOT,DATA_DIR,USER_DATA_ROOT)

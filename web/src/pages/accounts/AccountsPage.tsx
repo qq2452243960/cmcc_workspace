@@ -1,18 +1,10 @@
 import { useMemo } from 'react';
 import { AccountManagerCore } from '../../components/AccountManagerCore';
+import { parseSafeInternalPath } from '../../core/url';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
 
-function parseSafeReturnUrl(raw: string | null): string | undefined {
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//')) return undefined;
-  try {
-    const parsed = new URL(raw, window.location.origin);
-    if (parsed.origin !== window.location.origin || parsed.pathname === '/accounts') {
-      return undefined;
-    }
-    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
-  } catch {
-    return undefined;
-  }
+export function parseSafeReturnUrl(raw: string | null | undefined): string | undefined {
+  return parseSafeInternalPath(raw, ['/accounts']) ?? undefined;
 }
 
 export function AccountsPage() {

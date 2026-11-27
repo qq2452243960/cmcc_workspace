@@ -52,6 +52,7 @@ import {
   ensureAccountsBroadcast,
   subscribeWindowEvents,
 } from '../core/events';
+import { safeStorageGet, safeStorageSet } from '../core/storage';
 import { useRefreshQueue } from './hooks/useRefreshQueue';
 import { useVisibilityPoll } from './hooks/useVisibilityPoll';
 import { NavigationMenu } from './NavigationMenu';
@@ -94,20 +95,17 @@ function applySidebarDataset(collapsed: boolean): void {
 }
 
 function readCachedIssues(): NavigationIssuesResponse | null {
+  const raw = safeStorageGet('session', ISSUES_CACHE_KEY);
+  if (!raw) return null;
   try {
-    const raw = window.sessionStorage.getItem(ISSUES_CACHE_KEY);
-    return raw ? (JSON.parse(raw) as NavigationIssuesResponse) : null;
+    return JSON.parse(raw) as NavigationIssuesResponse;
   } catch {
     return null;
   }
 }
 
 function writeCachedIssues(value: NavigationIssuesResponse): void {
-  try {
-    window.sessionStorage.setItem(ISSUES_CACHE_KEY, JSON.stringify(value));
-  } catch {
-    // Ignore storage quota / privacy mode errors.
-  }
+  safeStorageSet('session', ISSUES_CACHE_KEY, JSON.stringify(value));
 }
 
 const SIDEBAR_DARK_THEME: ThemeConfig = {
@@ -247,12 +245,13 @@ function WorkspaceShellFrame({
   const isCompact = screens.md === false;
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [siderCollapsed, setSiderCollapsed] = useState<boolean>(
-    () => window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1',
+    () => safeStorageGet('local', SIDEBAR_COLLAPSED_KEY) === '1',
   );
   const [features, setFeatures] = useState<FeatureItem[]>(() => getInitialFeatures() ?? []);
   const [issues, setIssues] = useState<NavigationIssuesResponse | null>(() => readCachedIssues());
   const [loggingOut, setLoggingOut] = useState(false);
   const seasonalTimerRef = useRef<number | null>(null);
+  const lastVisibilityRefreshAtRef = useRef(0);
 
   useEffect(() => {
     applySidebarDataset(siderCollapsed);
@@ -271,7 +270,7 @@ function WorkspaceShellFrame({
   const toggleSiderCollapsed = useCallback(() => {
     setSiderCollapsed((prev) => {
       const next = !prev;
-      window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, next ? '1' : '0');
+      safeStorageSet('local', SIDEBAR_COLLAPSED_KEY, next ? '1' : '0');
       applySidebarDataset(next);
       return next;
     });
@@ -314,6 +313,11 @@ function WorkspaceShellFrame({
       if (data.member_benefit_counts) {
         window.dispatchEvent(
           new CustomEvent('member-benefit-counts-updated', { detail: data.member_benefit_counts }),
+        );
+      }
+      if (data.net_age_counts) {
+        window.dispatchEvent(
+          new CustomEvent('net-age-counts-updated', { detail: data.net_age_counts }),
         );
       }
     } catch {
@@ -377,28 +381,36 @@ function WorkspaceShellFrame({
         WORKSPACE_EVENTS.couponRemindersChanged,
         WORKSPACE_EVENTS.memberBenefitsChanged,
         WORKSPACE_EVENTS.netAgeCountsChanged,
-        'focus',
       ],
       () => void refreshIssues(),
     );
-    const onVisibility = () => {
-      if (!document.hidden) void refreshIssues();
+    const onFocus = () => {
+      if (Date.now() - lastVisibilityRefreshAtRef.current < 500) return;
+      void refreshIssues();
     };
+    const onVisibility = () => {
+      if (!document.hidden) {
+        lastVisibilityRefreshAtRef.current = Date.now();
+        void refreshIssues();
+      }
+    };
+    window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       unsubFeatures();
       unsubIssues();
+      window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [refreshFeatures, refreshIssues]);
 
   useVisibilityPoll(() => {
     void refreshFeatures();
-  }, 15000);
+  }, 30000);
 
   useVisibilityPoll(() => {
     void refreshIssues();
-  }, 10000);
+  }, 20000);
 
   const handleLogout = useCallback(async () => {
     if (loggingOut) return;

@@ -1,39 +1,50 @@
 """Optional campaign registration; removing this directory removes the feature."""
 from pathlib import Path
 import json
+import sqlite3
 
 from flask import Blueprint, jsonify, render_template, request
 
+from workspace.accounts.credentials import CredentialCache
+from workspace.accounts.storage import LoginStorageError
 from .client import SevenDayError, SevenDayClient
-from credential_cache import CredentialCache
 from .scheduler import SevenDayScheduler
 
 
 class Storage:
     def __init__(self, database):
         self.database = database
+        self.load_error = ''
         # Migrate this activity's initial development table to generic storage.
-        with database.lock, database._connect() as connection:
-            exists = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seven_day_data'").fetchone()
-            legacy = connection.execute('SELECT payload FROM seven_day_data WHERE id=1').fetchone() if exists else None
-        if legacy and database.load_activity_data('seven-day') is None:
-            database.save_activity_data('seven-day', json.loads(database.unprotect(legacy[0]).decode('utf-8')))
-        if exists:
-            with database.lock, database._connect() as connection, connection:
-                connection.execute('DROP TABLE seven_day_data')
+        try:
+            with database.lock, database._connect() as connection:
+                exists = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seven_day_data'").fetchone()
+                legacy = connection.execute('SELECT payload FROM seven_day_data WHERE id=1').fetchone() if exists else None
+            if legacy and database.load_activity_data('seven-day') is None:
+                database.save_activity_data('seven-day', json.loads(database.unprotect(legacy[0]).decode('utf-8')))
+            if exists:
+                with database.lock, database._connect() as connection, connection:
+                    connection.execute('DROP TABLE seven_day_data')
+        except (LoginStorageError, sqlite3.Error, OSError, ValueError, TypeError, UnicodeError) as error:
+            self.load_error = str(error)
 
     def load_seven_day_data(self):
+        if self.load_error:
+            raise LoginStorageError(self.load_error)
         return self.database.load_activity_data('seven-day')
 
     def save_seven_day_data(self, data):
+        if self.load_error:
+            raise LoginStorageError(self.load_error)
         self.database.save_activity_data('seven-day', data)
 
 
 class Controller:
-    def __init__(self, credentials, accounts, database, identity_recover=None, cache=None):
+    def __init__(self, credentials, accounts, database, identity_recover=None, cache=None, *, executor=None):
         self.deleted = False
         self.cache = cache or CredentialCache(database)
         self.scheduler = SevenDayScheduler(credentials, accounts, storage=Storage(database) if database else None,
+            executor=executor,
             client_factory=lambda provider:SevenDayClient(provider,credential_cache=self.cache,
                 app_session_recover=identity_recover))
 
@@ -53,7 +64,8 @@ class Controller:
 
 def register(app, credentials, accounts, storage):
     controller = Controller(credentials, accounts, storage, app.extensions.get('app_identity_recover'),
-                            app.extensions.get('credential_cache'))
+                            app.extensions.get('credential_cache'),
+                            executor=app.extensions.get('regular_executor'))
     blueprint = Blueprint('seven_day', __name__, template_folder='templates', static_folder='static',
                           static_url_path='/activities/seven-day/static')
 

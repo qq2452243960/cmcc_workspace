@@ -5,6 +5,7 @@ import { defineConfig } from 'vite';
 import { cspNonceDynamicCssPlugin } from './csp-nonce-plugin';
 
 const rootDir = fileURLToPath(new URL('.', import.meta.url));
+const includeSandbox = process.env.LINGXI_UI_SANDBOX === '1';
 
 export default defineConfig({
   base: '/static/ui/',
@@ -16,7 +17,9 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       input: {
-        'p0-sandbox': resolve(rootDir, 'src/entries/p0-sandbox.tsx'),
+        ...(includeSandbox
+          ? { 'p0-sandbox': resolve(rootDir, 'src/entries/p0-sandbox.tsx') }
+          : {}),
         home: resolve(rootDir, 'src/entries/home.tsx'),
         'lingxi-tasks': resolve(rootDir, 'src/entries/lingxi-tasks.tsx'),
         accounts: resolve(rootDir, 'src/entries/accounts.tsx'),
@@ -37,38 +40,67 @@ export default defineConfig({
       },
       output: {
         manualChunks(id) {
+          const mod = id.replace(/\\/g, '/');
           if (
-            id.includes('/node_modules/react/')
-            || id.includes('/node_modules/react-dom/')
-            || id.includes('/node_modules/scheduler/')
+            mod.includes('/node_modules/react/')
+            || mod.includes('/node_modules/react-dom/')
+            || mod.includes('/node_modules/scheduler/')
           ) {
             return 'vendor-react';
           }
-          if (id.includes('/node_modules/@ant-design/icons-svg')) {
-            return 'vendor-icons-svg';
+          if (
+            mod.includes('/node_modules/@ant-design/icons/')
+            || mod.includes('/node_modules/@ant-design/icons-svg/')
+          ) {
+            return 'vendor-icons';
           }
           if (
-            id.includes('/node_modules/antd/')
-            || id.includes('/node_modules/@ant-design/')
-            || id.includes('/node_modules/@rc-component/')
-            || id.includes('/node_modules/rc-')
-            || id.includes('/node_modules/dayjs/')
+            mod.includes('/node_modules/@ant-design/cssinjs')
+            || mod.includes('/node_modules/@emotion/')
+            || mod.includes('/node_modules/stylis/')
+          ) {
+            return 'vendor-cssinjs';
+          }
+          if (
+            mod.includes('/node_modules/@rc-component/table/')
+            || mod.includes('/node_modules/rc-table/')
+            || (mod.includes('/node_modules/antd/es/table/')
+              && !mod.includes('TableMeasureRowContext'))
+          ) {
+            return 'vendor-table';
+          }
+          if (
+            mod.includes('/node_modules/@rc-component/')
+            || mod.includes('/node_modules/rc-')
+            || mod.includes('/node_modules/@ant-design/fast-color/')
+            || mod.includes('/node_modules/@ant-design/colors/')
+            || mod.includes('/node_modules/@babel/runtime/')
+            || mod.includes('/node_modules/clsx/')
+            || mod.includes('/node_modules/classnames/')
+            || mod.includes('/node_modules/react-is/')
+            || mod.includes('/node_modules/is-mobile/')
+          ) {
+            return 'vendor-rc';
+          }
+          if (
+            mod.includes('/node_modules/antd/')
+            || mod.includes('/node_modules/@ant-design/')
           ) {
             return 'vendor-antd';
           }
-          if (id.includes('/src/core/events')) {
+          if (mod.includes('/src/core/events')) {
             return 'workspace-events';
           }
           if (
-            id.includes('/src/core/providers')
-            || id.includes('/src/core/theme.ts')
+            mod.includes('/src/core/providers')
+            || mod.includes('/src/core/theme.ts')
           ) {
             return 'workspace-providers';
           }
-          if (id.includes('/src/core/')) {
+          if (mod.includes('/src/core/')) {
             return 'workspace-core';
           }
-          if (id.includes('/src/shell/')) {
+          if (mod.includes('/src/shell/')) {
             return 'workspace-shell';
           }
           return undefined;

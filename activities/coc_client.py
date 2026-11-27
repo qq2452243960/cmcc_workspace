@@ -395,7 +395,9 @@ class CocClient:
             if error.code in ('40', '1000004000') and self.credential_cache is not None and getattr(self.client,'_credential_binding',None):
                 if recover and not mutation and path != 'user/loginCheck' and self.credential_cache.recover(self.client):
                     self.user = self.client._credential_data['user']
-                    return self.post(path,payload,encryption=encryption)
+                    return self.post(path, payload, encryption=encryption, recover=False,
+                                     wheel_environment=wheel_environment, wheel_encrypt=wheel_encrypt,
+                                     request_sender=request_sender)
                 self.credential_cache.invalidate(self.client)
             raise
         except (ValueError, UnicodeError) as error:

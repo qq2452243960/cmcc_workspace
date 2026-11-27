@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from io import BytesIO
 import json
 from pathlib import Path
 import sys
@@ -7,6 +8,7 @@ from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from zipfile import ZipFile
 
 from flask import Flask
 from workspace.accounts.storage import DatabaseLoginStorage
@@ -299,6 +301,44 @@ class PlatformManagerTests(unittest.TestCase):
         self.assertTrue(manager.public()[0]['removal_pending'])
         manager.delete('sample')
         self.assertFalse(folder.exists())
+
+    def test_unsigned_install_forbids_overwriting_catalog_bundled_activity(self):
+        self.activity(name='sample', platform_id='sample')
+        manager = PlatformManager(
+            self.app,
+            root_dir=self.root,
+            package_dir=Path(self.temp.name) / 'packages',
+            storage=self.storage,
+            credentials=self.credentials,
+            accounts=self.accounts,
+            now=lambda: self.clock,
+        )
+        self.addCleanup(manager.shutdown)
+
+        buf = BytesIO()
+        with ZipFile(buf, 'w') as archive:
+            archive.writestr('sample/manifest.json', json.dumps({
+                'format_version': 1,
+                'id': 'sample',
+                'version': '1.0.1',
+                'title': '覆盖测试',
+                'module': 'activities.sample.plugin',
+                'home': '/sample',
+                'temporary': True,
+            }))
+            archive.writestr('sample/__init__.py', '')
+            archive.writestr('sample/plugin.py', 'def register(app, credentials, accounts, storage): return None\n')
+        payload = buf.getvalue()
+
+        with self.assertRaises(PlatformError) as rejected:
+            manager.install(payload, signature_verified=False)
+        self.assertEqual(rejected.exception.status, 403)
+        self.assertIn('禁止未签名活动包覆盖内置活动', str(rejected.exception))
+        self.assertNotIn('sample', manager.releases)
+
+        installed = manager.install(payload, signature_verified=True)
+        self.assertEqual(installed.id, 'sample')
+        self.assertEqual(installed.version, '1.0.1')
 
 
 class PlatformStorageTests(unittest.TestCase):

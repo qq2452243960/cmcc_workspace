@@ -326,6 +326,53 @@ process.stdout.write(JSON.stringify({startTime:state.startTime,endTime:state.end
             fake_dt.strptime.side_effect = lambda *a, **kw: datetime.strptime(*a, **kw)
             self.assertIsNone(self.client.inspect_locked_order())
 
+    def test_inspect_locked_order_requires_expected_coupon_match_when_no_local_order_id(self):
+        from features.coupons.client import SHANGHAI
+        fixed_now = datetime(2026, 11, 26, 17, 0, 0, tzinfo=SHANGHAI)
+        self.session.records = [
+            {**self.session.record, 'orderId': 'unpaid-order', 'status': '17', 'createTime': '2026-11-26 16:30:00'},
+        ]
+        self.session.detail.update(
+            orderId='unpaid-order', status='17', statusDesc='待支付',
+            chargeChoseFee='30', chargeFee='39', createTime='2026-11-26 16:30:00',
+            pCardNo='OTHER-PCARD-999',
+        )
+        with patch('features.coupons.cashier_h5.datetime') as fake_dt:
+            fake_dt.now.return_value = fixed_now
+            fake_dt.strptime.side_effect = lambda *a, **kw: datetime.strptime(*a, **kw)
+            no_expected = self.client.inspect_locked_order()
+            self.assertEqual((no_expected['matched_local'], no_expected['coupon_linked'], no_expected['cancellable']),
+                             (False, False, False))
+
+            mismatched = self.client.inspect_locked_order(expected_coupon_ids=('TARGET-PCARD-111', 'TARGET-ID-111'))
+            self.assertEqual((mismatched['matched_local'], mismatched['coupon_linked'], mismatched['cancellable']),
+                             (False, False, False))
+
+            matched = self.client.inspect_locked_order(expected_coupon_ids=('OTHER-PCARD-999',))
+            self.assertEqual((matched['matched_local'], matched['coupon_linked'], matched['cancellable']),
+                             (False, True, True))
+
+            for field in ('pcardNo', 'couponNo', 'couponId'):
+                self.session.detail.pop('pCardNo', None)
+                for clear in ('pcardNo', 'couponNo', 'couponId'):
+                    self.session.detail.pop(clear, None)
+                self.session.detail[field] = 'TARGET-ID-111'
+                by_field = self.client.inspect_locked_order(expected_coupon_ids=('TARGET-ID-111',))
+                self.assertEqual((by_field['coupon_linked'], by_field['cancellable']), (True, True))
+
+            for clear in ('pCardNo', 'pcardNo', 'couponNo', 'couponId'):
+                self.session.detail.pop(clear, None)
+            plain_order = self.client.inspect_locked_order(expected_coupon_ids=('TARGET-ID-111',))
+            self.assertEqual((plain_order['coupon_linked'], plain_order['cancellable']), (False, False))
+
+            local_matched = self.client.inspect_locked_order(order_id='unpaid-order')
+            self.assertEqual((local_matched['matched_local'], local_matched['coupon_linked'], local_matched['cancellable']),
+                             (True, True, True))
+
+            self.session.detail.update(status='24', statusDesc='超时未付撤销', pCardNo='TARGET-ID-111')
+            closed_matched = self.client.inspect_locked_order(expected_coupon_ids=('TARGET-ID-111',))
+            self.assertEqual((closed_matched['coupon_linked'], closed_matched['cancellable']), (True, False))
+
     def test_request_crypto_and_sign_match_the_official_h4_function_offline(self):
         sources = Path(__file__).resolve().parents[1]/'analysis'/'coupons-cache'
         inner = sources/'reapp-recharge_H5module_inner.js'

@@ -3,7 +3,6 @@ from __future__ import annotations
 import hmac
 import secrets
 from workspace.feature_runtime import ThreadPoolExecutor
-from urllib.parse import urlsplit
 
 from flask import Flask, g, jsonify, render_template, request, session, redirect, url_for
 
@@ -16,7 +15,8 @@ from workspace.ui_assets import ROUTES, enabled_spa_routes, ensure_csp_nonce, re
 
 
 def create_app(client=None, *, manager=None, scheduler=None, app_login_provider=None, app_logout_provider=None,
-               app_accounts_provider=None, app_credentials_provider=None, app_prepare_provider=None,credential_cache=None):
+               app_accounts_provider=None, app_credentials_provider=None, app_prepare_provider=None, credential_cache=None,
+               regular_executor=None):
     app = Flask(__name__)
     app.config.update(SECRET_KEY=secrets.token_hex(32), MAX_CONTENT_LENGTH=48 * 1024,
                       SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Strict')
@@ -26,6 +26,8 @@ def create_app(client=None, *, manager=None, scheduler=None, app_login_provider=
     app.extensions.update(activity=manager.get().client, accounts=manager, scheduler=scheduler)
 
     def bind_credentials(account, login_id):
+        account.client.account_id = account.id
+        account.client.pool_login_id = login_id
         account.client.credential_cache = credential_cache
         if app_credentials_provider is not None:
             account.client.app_credentials_provider = lambda: app_credentials_provider(login_id)
@@ -57,7 +59,7 @@ def create_app(client=None, *, manager=None, scheduler=None, app_login_provider=
         scheduler.configure_automatic(app_accounts_provider, ensure_shared_account, app_prepare_provider)
         scheduler.daily = ContinuousCheckin(app_accounts_provider,ensure_shared_account,
             storage=manager.database,shutdown=scheduler.shutdown_event,now=scheduler.now,
-            weekly_busy=lambda account_id:account_id in scheduler.workers)
+            weekly_busy=lambda account_id:account_id in scheduler.workers,executor=regular_executor)
         app.extensions['continuous_checkin']=scheduler.daily
 
     def account_for_request():
@@ -96,7 +98,7 @@ def create_app(client=None, *, manager=None, scheduler=None, app_login_provider=
         if not app.config.get('WORKSPACE_ACCESS_GUARDED') and not allowed_lan_host(request.host):
             return jsonify(error='访问地址格式不正确。', code='INVALID_HOST'), 403
         origin = request.headers.get('Origin')
-        if origin and urlsplit(origin).netloc != request.host:
+        if origin and origin.rstrip('/') != request.host_url.rstrip('/'):
             return jsonify(error='请求来源无效', code='ORIGIN_REJECTED'), 403
         if app_accounts_provider is not None and request.path == '/static/tasks.html':
             from urllib.parse import urlencode
@@ -408,7 +410,7 @@ def create_app(client=None, *, manager=None, scheduler=None, app_login_provider=
                 manager.update(account, error=error)
                 return {'account_id': account_id, 'ok': False, 'error': str(error)}
 
-        with ThreadPoolExecutor(max_workers=len(ids)) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, min(len(ids), 8))) as pool:
             results = list(pool.map(perform, ids))
         return jsonify(results=results)
 

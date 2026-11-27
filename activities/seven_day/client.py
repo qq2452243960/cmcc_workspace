@@ -11,8 +11,8 @@ import re
 import time
 
 from activities.coc_client import API, ORIGIN, CocClient, CocError as SevenDayError
-from http_transport import requests
 from recharge.cmcc import SHANGHAI
+from workspace.http_transport import requests
 
 PAGE_ID = '2090341662452445184'
 CHANNEL = 'P00000129418'

@@ -4,17 +4,15 @@ import re
 from flask import jsonify, request
 
 from activities.coc_client import CocError
-
-
-def _s():
-    from . import service
-    return service
+from .surprise_scheduler import SurpriseScheduler
+from ._common import RETRY_GROUPS
 
 
 def register_net_age(app, credentials, accounts, cache, storage, recover):
-    service = _s().NetAge(credentials, accounts, cache, storage, recover)
+    from .service import NetAge
+    service = NetAge(credentials, accounts, cache, storage, recover)
     app.extensions['net_age'] = service
-    surprise_scheduler=_s().SurpriseScheduler(service,accounts,storage)
+    surprise_scheduler=SurpriseScheduler(service,accounts,storage)
     app.extensions['net_age_surprise_scheduler']=surprise_scheduler
     app.extensions['net_age_surprise_login_restored']=surprise_scheduler.login_restored
 
@@ -93,7 +91,7 @@ def register_net_age(app, credentials, accounts, cache, storage, recover):
                 isinstance(payload.get(key), str) and payload[key] for key in ('id', 'choice')):
             return jsonify(error='请选择账号和权益。'), 400
         retry = payload.get('retry', False)
-        if type(retry) is not bool or retry and payload['group'] not in _s().RETRY_GROUPS:
+        if type(retry) is not bool or retry and payload['group'] not in RETRY_GROUPS:
             return jsonify(error='请选择可重新准备的权益。'), 400
         probe = payload.get('probe', False)
         if type(probe) is not bool or probe and payload['group'] not in ('flow','member','birthday'):

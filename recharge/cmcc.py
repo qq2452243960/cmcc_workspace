@@ -27,16 +27,18 @@ APP_UA = ('Mozilla/5.0 (Linux; Android 16; 2210132C; wv) AppleWebKit/537.36 '
           '(KHTML, like Gecko) Version/4.0 Chrome/145.0.0.0 Mobile Safari/537.36 leadeon/12.5.6')
 DEVICE_STATE_SCOPE = 'wednesday-recharge-dfp-state'
 DEVICE_TOKEN_SCOPE = 'wednesday-recharge-const-id'
-_DFP_SEMAPHORE = threading.Semaphore(2)
+DEVICE_REJECTION_CODES = frozenset({'160019', '160030', 'DEVICE_AUTH_REJECTED', 'INVALID_CONST_ID'})
+DEVICE_REJECTION_KEYWORDS = ('constid', '设备标识', '设备校验', '设备指纹', '设备异常', '设备风险', '安全校验')
 RD_STATES = {0: '已参与', 1: '可参与', 2: '未中奖', 3: '发放中', 4: '去使用',
              5: '已使用', 6: '未到活动日', 7: '尚未开始', 10: '已锁定'}
 
 
 class ActivityError(Exception):
-    def __init__(self, message, code='ACTIVITY_ERROR', status=400, *, retryable=None):
+    def __init__(self, message, code='ACTIVITY_ERROR', status=400, *, retryable=None, uncertain=False):
         super().__init__(message)
         self.code, self.status = code, status
         self.retryable = retryable
+        self.uncertain = bool(uncertain)
 
 
 def validate_entry(value):
@@ -103,6 +105,50 @@ def mask_phone(value):
     return re.sub(r'(\d{3})\d{4}(\d{4})', r'\1****\2', str(value or ''))
 
 
+def device_account_key(identity: str) -> str:
+    return sha256((str(identity or '') + '|' + DEVICE_APP_ID).encode()).hexdigest()[:24]
+
+
+def forget_device_state(
+    storage,
+    phone: str = '',
+    *,
+    login_id: str = '',
+    account_id: str = '',
+    profile_dir: str = '',
+) -> None:
+    if storage is None:
+        return
+    candidates = []
+    for raw in (phone, login_id, account_id, profile_dir):
+        if isinstance(raw, str) and raw.strip():
+            value = raw.strip()
+            if value not in candidates:
+                candidates.append(value)
+    if isinstance(phone, str) and re.fullmatch(r'1[3-9]\d{9}', phone.strip()):
+        masked = mask_phone(phone.strip())
+        if masked not in candidates:
+            candidates.append(masked)
+    if not candidates:
+        return
+    keys = {device_account_key(value) for value in candidates} | set(candidates)
+
+    def _clean():
+        for scope in (DEVICE_STATE_SCOPE, DEVICE_TOKEN_SCOPE):
+            saved = storage.load_activity_data(scope)
+            if isinstance(saved, dict):
+                filtered = {k: v for k, v in saved.items() if k not in keys}
+                if len(filtered) != len(saved):
+                    storage.save_activity_data(scope, filtered)
+
+    lock = getattr(storage, 'lock', None)
+    if lock is not None:
+        with lock:
+            _clean()
+    else:
+        _clean()
+
+
 def public_prize(prize):
     if not isinstance(prize, dict):
         return None
@@ -145,6 +191,9 @@ class ActivityClient:
         self.app_credentials_provider = app_credentials_provider
         self.credential_cache = credential_cache
         self.app_credential_revision = None
+        self.account_id = ''
+        self.pool_login_id = ''
+        self._const_id_refreshed = False
 
     def send_sms(self, phone):
         try:
@@ -239,6 +288,7 @@ class ActivityClient:
             self.app_credential_revision = snapshot.get('credential_revision')
             self.cached_user = data['user']
             self.user_checked_at = time.monotonic()-max(0,time.time()-data['checked_at'])
+            self._const_id_refreshed = False
             if not self.const_id:
                 saved_token = self._saved_const_id()
                 if saved_token:
@@ -324,6 +374,7 @@ class ActivityClient:
         self.app_material = {'cookie': cookie, 'phone': phone, 'profile': dict(profile)}
         self.app_credential_revision = input_revision
         self.const_id, self.uncertain = '', False
+        self._const_id_refreshed = False
         self.cached_user = identity.get('data') or {}
         self.user_checked_at = time.monotonic()
         return self.cached_user if raw else self.public_identity(self.cached_user)
@@ -336,8 +387,15 @@ class ActivityClient:
     def _device_account_key(self):
         phone = str((self.app_material or {}).get('phone') or
                     (self.cached_user or {}).get('phone') or
-                    (self.cached_user or {}).get('mobile') or '')
-        return sha256((phone + '|' + DEVICE_APP_ID).encode()).hexdigest()[:24]
+                    (self.cached_user or {}).get('mobile') or '').strip()
+        if phone:
+            return device_account_key(phone)
+        fallback = (
+            str(self.pool_login_id or '').strip()
+            or str(self.account_id or '').strip()
+            or str(self.bridge.profile_dir)
+        )
+        return device_account_key(fallback)
 
     def _saved_const_id(self):
         storage = getattr(self.credential_cache, 'storage', None)
@@ -346,8 +404,52 @@ class ActivityClient:
         saved = storage.load_activity_data(DEVICE_TOKEN_SCOPE)
         if not isinstance(saved, dict):
             return ''
-        token = saved.get(self._device_account_key())
+        entry = saved.get(self._device_account_key())
+        token = entry.get('token') if isinstance(entry, dict) else entry
         return token if isinstance(token, str) and len(token) == 40 else ''
+
+    def _invalidate_const_id(self):
+        self.const_id = ''
+        storage = getattr(self.credential_cache, 'storage', None)
+        if not storage:
+            return
+        account_key = self._device_account_key()
+
+        def _clear():
+            saved = storage.load_activity_data(DEVICE_TOKEN_SCOPE)
+            if isinstance(saved, dict) and account_key in saved:
+                filtered = {k: v for k, v in saved.items() if k != account_key}
+                storage.save_activity_data(DEVICE_TOKEN_SCOPE, filtered)
+
+        lock = getattr(storage, 'lock', None)
+        if lock is not None:
+            with lock:
+                _clear()
+        else:
+            _clear()
+
+    @staticmethod
+    def _is_device_rejection(error):
+        if not isinstance(error, ActivityError):
+            return False
+        if getattr(error, 'uncertain', False):
+            return False
+        code = str(error.code or '').strip()
+        if code in {
+            'UPSTREAM_NETWORK', 'UPSTREAM_HTTP', 'UPSTREAM_FORMAT', 'HTTP_ACCESS_LIMIT',
+            'DEVICE_AUTH_TIMEOUT', 'DEVICE_AUTH_FAILED', 'GOTO_LOGIN', 'LOGIN_REQUIRED',
+            'APP_LOGIN_REQUIRED', 'APP_SSO_FAILED', 'APP_SSO_HTTP', 'APP_SSO_FORMAT',
+            'APP_SSO_ENTRY', 'APP_SSO_REDIRECT', 'APP_CREDENTIALS_UNAVAILABLE',
+            'APP_CREDENTIALS_CHANGED', 'ROUND_COMPLETED', 'NOT_AVAILABLE',
+            'CLAIM_BUSY', 'CLAIM_COOLDOWN', 'CLAIM_UNCERTAIN', '-800', '8053',
+        }:
+            return False
+        if error.status in {401, 403, 429, 502, 503, 504}:
+            return False
+        if code in DEVICE_REJECTION_CODES:
+            return True
+        message = str(error).lower()
+        return any(token in message for token in DEVICE_REJECTION_KEYWORDS)
 
     def ensure_browser(self, *, force=False):
         self.const_id = self._device_identifier(force=force)
@@ -389,7 +491,7 @@ class ActivityClient:
                     'body': response.text, 'transport': 'python-native'}
 
         try:
-            with _DFP_SEMAPHORE, TemporaryDirectory(dir=RECHARGE_DATA_DIR) as temporary:
+            with TemporaryDirectory(dir=RECHARGE_DATA_DIR) as temporary:
                 state = Path(temporary) / 'dfp-state.json'
                 if isinstance(saved.get(account_key), dict):
                     state.write_text(json.dumps(saved[account_key], ensure_ascii=False), encoding='utf-8')
@@ -418,7 +520,10 @@ class ActivityClient:
                 latest_tokens = storage.load_activity_data(DEVICE_TOKEN_SCOPE)
                 if not isinstance(latest_tokens, dict):
                     latest_tokens = {}
-                storage.save_activity_data(DEVICE_TOKEN_SCOPE, {**latest_tokens, account_key: token})
+                storage.save_activity_data(
+                    DEVICE_TOKEN_SCOPE,
+                    {**latest_tokens, account_key: {'token': token, 'updated_at': time.time()}},
+                )
         return token
 
     def server_now(self):
@@ -443,9 +548,25 @@ class ActivityClient:
             raise ActivityError('未识别到 Cookie 键值对', 'INVALID_COOKIE')
         if url:
             try:
-                candidate.get(validate_entry(url), timeout=20)
+                entry = validate_entry(url)
+                response = candidate.get(entry, timeout=20, allow_redirects=False)
+                if getattr(response, 'status_code', 200) in {301, 302, 303, 307, 308}:
+                    headers = getattr(response, 'headers', {}) or {}
+                    location = (next((v for k, v in headers.items() if str(k).lower() == 'location'), None)
+                                if hasattr(headers, 'items') else None)
+                    if (not isinstance(location, str) or not location
+                            or any(ord(char) <= 0x20 or ord(char) == 0x7f or char.isspace() for char in location)):
+                        raise ActivityError('活动链接返回了不支持的跳转地址', 'INVALID_URL')
+                    next_url = validate_entry(urljoin(entry, location))
+                    response = candidate.get(next_url, timeout=20, allow_redirects=False)
+                    if getattr(response, 'status_code', 200) in {301, 302, 303, 307, 308}:
+                        raise ActivityError('活动链接跳转次数过多', 'INVALID_URL')
             except requests.RequestsError:
+                candidate.close()
                 raise ActivityError('活动链接初始化失败，请检查网络或链接', 'UPSTREAM_NETWORK', 502)
+            except Exception:
+                candidate.close()
+                raise
         old_http, old_mode, old_id = self.http, self.mode, self.const_id
         old_user, old_checked = self.cached_user, self.user_checked_at
         self.http, self.mode, self.const_id = candidate, 'cookie', const_id.strip()
@@ -459,6 +580,7 @@ class ActivityClient:
         if old_http is not None:
             old_http.close()
         self.uncertain = False
+        self._const_id_refreshed = False
 
     def call(self, endpoint, body=None):
         if endpoint not in ENDPOINTS:
@@ -619,7 +741,18 @@ class ActivityClient:
             # One POST per round. Automated rounds query the official result before resubmitting.
             result = self.call('drawPrize', {'constId': self.const_id})
             self.uncertain = False
-            self.check_result(result)
+            try:
+                self.check_result(result)
+            except ActivityError as error:
+                if self._is_device_rejection(error) and not self._const_id_refreshed:
+                    self._const_id_refreshed = True
+                    self._invalidate_const_id()
+                    try:
+                        self.ensure_browser(force=True)
+                    except ActivityError:
+                        pass
+                raise
+            self._const_id_refreshed = False
             data = result.get('data') or {}
             prizes = data.get('actPrizes') or []
             return {'success': True, 'code': '0', 'message': mask_phone(result.get('msg') or '领取请求成功'),
@@ -627,14 +760,36 @@ class ActivityClient:
         finally:
             self.claim_lock.release()
 
-    def logout(self, *, reopen=True):
+    def logout(self, *, reopen=True, phone='', login_id=''):
+        resolved_phone = (
+            phone
+            or str((self.app_material or {}).get('phone') or
+                   (self.cached_user or {}).get('phone') or
+                   (self.cached_user or {}).get('mobile') or '')
+        )
+        resolved_login_id = login_id or self.pool_login_id
         if self.credential_cache is not None and self.http is not None and getattr(self.http,'_credential_binding',None):
             _,snapshot,_,_,_ = self.http._credential_binding
+            if not resolved_phone and isinstance(snapshot, dict):
+                resolved_phone = str(snapshot.get('phone') or '')
+            if not resolved_login_id:
+                resolved_login_id = self.credential_cache.account(snapshot)
             self.credential_cache.forget(self.credential_cache.account(snapshot),scope='wed-recharge')
+        storage = getattr(self.credential_cache, 'storage', None)
+        if storage is not None and (resolved_phone or resolved_login_id or self.account_id or str(self.bridge.profile_dir)):
+            fallback_profile = '' if (resolved_phone or resolved_login_id or self.account_id) else str(self.bridge.profile_dir)
+            forget_device_state(
+                storage,
+                resolved_phone,
+                login_id=resolved_login_id,
+                account_id=self.account_id,
+                profile_dir=fallback_profile,
+            )
         if self.http is not None:
             self.http.close()
         self.http = requests.Session(impersonate='chrome') if reopen else None
         self.mode, self.const_id, self.uncertain = 'none', '', False
+        self._const_id_refreshed = False
         self.cached_user, self.clock_anchor = None, None
         self.app_material = None
         self.app_credential_revision = None

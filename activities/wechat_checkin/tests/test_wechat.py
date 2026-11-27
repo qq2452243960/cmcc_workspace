@@ -1,15 +1,18 @@
 from copy import deepcopy
 from datetime import datetime
+from pathlib import Path
 import sqlite3
+import tempfile
 import time
 from unittest import TestCase, main
 from unittest.mock import Mock, patch
 
 from flask import Flask
 from workspace.accounts.credentials import CredentialCache
+from workspace.accounts.storage import DatabaseLoginStorage
 from activities.checkin_common.client import WebCheckinError, _identity, SCOPE as WEB_SCOPE
 from activities.checkin_common.scheduler import WebCheckinScheduler
-from activities.wechat_checkin.plugin import SCOPE, WechatLoginManager, client_for, register
+from activities.wechat_checkin.plugin import SCOPE, WechatLoginManager, _phone_id, client_for, register
 from recharge.cmcc import SHANGHAI
 
 SNAPSHOT = {'id':'a','phone':'13800000001','cookie':'APP-ONLY'}
@@ -82,15 +85,16 @@ class WechatPluginTests(TestCase):
         self.assertEqual(self.client.post('/api/checkin-wechat/authorize',json={'id':'a'}).status_code,404)
 
     def test_explicit_sms_login_notifies_daily_work_only_after_login(self):
+        expected_id = _phone_id(SNAPSHOT['phone'])
         with patch.object(self.controller.scheduler,'logged_in') as notify:
             response = self.client.post('/api/checkin-wechat/sms',json={'id':'a'})
             self.assertEqual(response.status_code,200)
             notify.assert_not_called()
             response = self.client.post('/api/checkin-wechat/login',json={'id':'a','code':'123456'})
             self.assertEqual(response.status_code,200)
-            notify.assert_called_once_with('a')
-        self.controller.login.sms.assert_called_once_with('a')
-        self.controller.login.login.assert_called_once_with('a','123456')
+            notify.assert_called_once_with(expected_id)
+        self.controller.login.sms.assert_called_once_with(expected_id)
+        self.controller.login.login.assert_called_once_with(expected_id,'123456')
         self.assertFalse(self.controller.auth_busy)
 
     def test_mismatch_does_not_notify_login_or_leave_busy(self):
@@ -118,6 +122,112 @@ class WechatPluginTests(TestCase):
         self.controller.stop()
         self.controller.cache.forget.assert_called_once_with(scope=SCOPE)
         self.assertEqual(self.client.post('/api/checkin-wechat/sms',json={'id':'a'}).status_code,410)
+
+    def test_compat_shared_id_maps_to_wx_id_with_real_logged_in_and_survives_shared_logout(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        storage = DatabaseLoginStorage(Path(temp.name) / 'accounts.sqlite3')
+        self.addCleanup(storage.close)
+        shared_pool = {'shared-1': {'id': 'shared-1', 'phone': '13800001234', 'name': '共享主号', 'status': 'active'}}
+
+        def shared_credentials(login_id, *, allow_cached=False):
+            entry = shared_pool.get(login_id)
+            if entry is None:
+                return None
+            if not allow_cached and entry['status'] != 'active':
+                return None
+            return {'id': entry['id'], 'phone': entry['phone']}
+
+        def shared_accounts():
+            return [{'id': e['id'], 'name': e['name'], 'phone_masked': '138****1234', 'status': e['status']}
+                    for e in shared_pool.values()]
+
+        app = Flask('wechat-compat-test')
+        app.config['TESTING'] = True
+        controller = register(app, shared_credentials, shared_accounts, storage)
+        self.addCleanup(controller.stop)
+        controller.scheduler.executor = Mock()
+
+        def fake_login(wx_id, code):
+            cred = controller._credentials(wx_id)
+            self.assertIsNotNone(cred)
+            self.assertEqual(cred['id'], wx_id)
+            controller.cache.connect(
+                SCOPE,
+                cred,
+                Mock(headers={}, cookies=Mock(jar=[])),
+                lambda: {'channel': 'wechat'},
+            )
+            return {'message': '微信登录成功'}
+
+        controller.login = Mock()
+        controller.login.sms.return_value = {'message': '已发送', 'retry_after': 60}
+        controller.login.login.side_effect = fake_login
+        client = app.test_client()
+
+        wx_id = _phone_id('13800001234')
+        self.assertEqual(client.post('/api/checkin-wechat/sms', json={'id': 'shared-1'}).status_code, 200)
+        # Real controller.scheduler.logged_in(wx_id) runs here — must succeed with zero 404.
+        self.assertEqual(client.post('/api/checkin-wechat/login', json={'id': 'shared-1', 'code': '654321'}).status_code, 200)
+        self.assertIn(wx_id, controller.phones)
+        self.assertIsNone(controller._credentials('shared-1'))
+        self.assertIsNone(storage.load_credentials(SCOPE, 'shared-1'))
+        self.assertIsNotNone(storage.load_credentials(SCOPE, wx_id))
+
+        # Shared logout clears shared cache & removes shared account: WeChat session must stay intact.
+        shared_pool.pop('shared-1')
+        controller.forget('shared-1')
+        controller.cache.forget('shared-1')
+        self.assertIsNotNone(controller.cache.load(SCOPE, {'id': wx_id, 'phone': '13800001234'}))
+        self.assertIsNotNone(storage.load_credentials(SCOPE, wx_id))
+        status = client.get('/api/checkin-wechat/status').json
+        self.assertEqual(len(status['accounts']), 1)
+        self.assertEqual(status['accounts'][0]['id'], wx_id)
+        self.assertFalse(status['accounts'][0]['activity_login_required'])
+
+    def test_login_required_shared_account_deduplicates_and_adds_via_shared_id(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        storage = DatabaseLoginStorage(Path(temp.name) / 'accounts.sqlite3')
+        self.addCleanup(storage.close)
+        shared_pool = {
+            'expired-1': {'id': 'expired-1', 'phone': '13900008888', 'name': '需重登主号', 'status': 'login_required'},
+            'expired-2': {'id': 'expired-2', 'phone': '13900009999', 'name': '另一需重登主号', 'status': 'login_required'},
+        }
+
+        def shared_credentials(login_id, *, allow_cached=False):
+            entry = shared_pool.get(login_id)
+            if entry is None or (not allow_cached and entry['status'] != 'active'):
+                return None
+            return {'id': entry['id'], 'phone': entry['phone'], 'primary_status': entry['status']}
+
+        def shared_accounts():
+            return [{'id': e['id'], 'name': e['name'], 'phone_masked': e['phone'][:3] + '****' + e['phone'][-4:], 'status': e['status']}
+                    for e in shared_pool.values()]
+
+        app = Flask('wechat-login-required-ref')
+        app.config['TESTING'] = True
+        controller = register(app, shared_credentials, shared_accounts, storage)
+        self.addCleanup(controller.stop)
+        client = app.test_client()
+
+        # Before adding: both login_required shared accounts appear as references.
+        refs_before = [r['id'] for r in controller.shared_references()]
+        self.assertEqual(refs_before, ['expired-1', 'expired-2'])
+
+        # Adding via shared_id works even when shared account status == 'login_required'.
+        resp = client.post('/api/checkin-wechat/accounts', json={'shared_id': 'expired-1'})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json['id'], _phone_id('13900008888'))
+        self.assertEqual(resp.json['label'], '需重登主号')
+
+        # expired-1 is now deduplicated from shared_references(); expired-2 remains.
+        self.assertEqual([r['id'] for r in controller.shared_references()], ['expired-2'])
+
+        # Adding expired-2 manually by phone also deduplicates it from shared_references().
+        resp2 = client.post('/api/checkin-wechat/accounts', json={'phone': '13900009999'})
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(controller.shared_references(), [])
 
 
 if __name__ == '__main__':

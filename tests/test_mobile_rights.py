@@ -347,5 +347,125 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.storage.activities['mobile-rights']['tracked']['b'],['另一账号记录'])
         self.connector.assert_not_called()
 
+    def test_verification_busy_excludes_pending_while_busy_login_includes_it(self):
+        entered, release = Event(), Event()
+        original = self.connector.side_effect
+        def connect(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+            return original(*args, **kwargs)
+        self.connector.side_effect = connect
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(self.manager._context, 'a')
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(self.manager.busy_login('a'))
+            self.assertFalse(self.manager.verification_busy('a'))
+            release.set()
+            context = future.result(timeout=2)
+        self.assertFalse(self.manager.busy_login('a'))
+        self.assertFalse(self.manager.verification_busy('a'))
+        context.writing = 1
+        self.assertTrue(self.manager.verification_busy('a'))
+        self.assertTrue(self.manager.busy_login('a'))
+        self.assertFalse(self.manager.verification_busy('b'))
+        context.writing = 0
+        context.youth._selected = ('member', 'coupon')
+        self.assertTrue(self.manager.verification_busy('a'))
+        self.assertTrue(self.manager.busy_login('a'))
+        self.assertFalse(self.manager.verification_busy('b'))
+
+
+class MobileRightsWorkspaceBusyTests(unittest.TestCase):
+    def setUp(self):
+        from tests.workspace_test_support import create_app
+        self.app = create_app(enable_recharge=False)
+        self.app.testing = True
+        self.http = self.app.test_client()
+        self.http.get('/')
+        self.store = self.app.extensions['unified_logins']
+        self.a = self.store.remember('19900000001', 'JSESSIONID=private-a', {'provinceCode': '851'}, 'token-a', '主号',
+                                     app_context={'device_id': 'dev-a', 'refreshed_at': 0})
+        self.b = self.store.remember('19900000002', 'JSESSIONID=private-b', {'provinceCode': '851'}, 'token-b', '备用号',
+                                     app_context={'device_id': 'dev-b', 'refreshed_at': 0})
+        self.manager = self.app.extensions['mobile_rights']
+
+    def _install_context(self, saved):
+        ss = requests.Session()
+        self.addCleanup(ss.close)
+        self.manager.connector = Mock(return_value=ss)
+        return self.manager._context(saved.id)
+
+    def test_writing_and_youth_sms_block_maintenance_relogin_sms_recovery_and_refresh(self):
+        from workspace.accounts.login import AppCredentialError
+        context = self._install_context(self.a)
+        for kind in ('writing', 'youth_selected'):
+            with self.subTest(kind=kind):
+                context.writing = 1 if kind == 'writing' else 0
+                context.youth._selected = ('member', 'coupon') if kind == 'youth_selected' else None
+                self.assertTrue(self.manager.verification_busy(self.a.id))
+                self.assertTrue(self.manager.busy_login(self.a.id))
+                self.assertFalse(self.manager.verification_busy(self.b.id))
+                before_revision = self.a.credential_revision
+                with patch('app.AppLoginSession') as factory, patch('app.verify_token'):
+                    self.assertFalse(self.app.extensions['session_maintenance'].check(self.a))
+                    for route, payload in (
+                        ('/api/logins/relogin/sms', {'id': self.a.id, 'force': True}),
+                        ('/api/logins/relogin', {'id': self.a.id, 'force': True, 'code': '123456'}),
+                        ('/api/logins/sms', {'phone': self.a.phone}),
+                        ('/api/logins/login', {'phone': self.a.phone, 'code': '123456'}),
+                    ):
+                        response = self.http.post(route, json=payload)
+                        self.assertEqual(response.status_code, 409, route)
+                        self.assertEqual(response.json['code'], 'ACCOUNT_BUSY', route)
+                    snapshot = self.store.credentials(self.a.id)
+                    with self.assertRaises(AppCredentialError):
+                        self.app.extensions['app_identity_recover'](snapshot)
+                    check_resp = self.http.post('/api/logins/check', json={'id': self.a.id})
+                    self.assertEqual(check_resp.status_code, 200)
+                    self.assertEqual(self.a.credential_revision, before_revision)
+                    factory.assert_not_called()
+                    factory.from_credentials.assert_not_called()
+        context.writing = 0
+        context.youth._selected = None
+
+    def test_pending_context_recover_does_not_self_lock_while_blocking_maintenance_and_logout(self):
+        before_revision = self.a.credential_revision
+        recovered = {}
+        ss = requests.Session()
+        self.addCleanup(ss.close)
+        refreshed_flow = SimpleNamespace(
+            cookie='JSESSIONID=recovered-a',
+            user_info={'provinceCode': '851'},
+            refresh=Mock(),
+            export_context=Mock(return_value={'device_id': 'dev-a', 'refreshed_at': 9999999999}),
+        )
+
+        def connector(snapshot, cache, *, recover=None, accept_credentials=None):
+            self.assertIn(self.a.id, self.manager.pending)
+            self.assertTrue(self.manager.busy_login(self.a.id))
+            self.assertFalse(self.manager.verification_busy(self.a.id))
+            # While pending, background maintenance and logout must be blocked.
+            self.assertFalse(self.app.extensions['session_maintenance'].check(self.a))
+            logout_resp = self.http.post('/api/logins/logout', json={'id': self.a.id})
+            self.assertEqual(logout_resp.status_code, 409)
+            self.assertEqual(logout_resp.json['code'], 'ACCOUNT_BUSY')
+            self.assertIsNotNone(self.store.get_id(self.a.id))
+            # Calling recover_activity_identity from inside _context must NOT self-lock.
+            latest = recover(snapshot)
+            recovered['latest'] = latest
+            return ss
+
+        self.manager.connector = connector
+        with patch('app.AppLoginSession.from_credentials', return_value=refreshed_flow) as from_creds:
+            context = self.manager._context(self.a.id)
+        self.assertIs(context.session, ss)
+        from_creds.assert_called_once()
+        refreshed_flow.refresh.assert_called_once_with(force_identity=True)
+        self.assertEqual(recovered['latest']['cookie'], 'JSESSIONID=recovered-a')
+        self.assertEqual(recovered['latest']['credential_revision'], before_revision + 1)
+        self.assertEqual(self.a.cookie, 'JSESSIONID=recovered-a')
+        self.assertNotIn(self.a.id, self.manager.pending)
+        self.assertFalse(self.manager.busy_login(self.a.id))
+
 
 if __name__=='__main__':unittest.main()

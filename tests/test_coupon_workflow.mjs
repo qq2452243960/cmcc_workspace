@@ -3,13 +3,25 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
+const RISK_FRAME_SCRIPT = (() => {
+  const html = fs.readFileSync(new URL('../static/coupon-risk.html', import.meta.url), 'utf8');
+  const match = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(match, 'static/coupon-risk.html must contain its bootstrap script');
+  return match[1];
+})();
+
 class Element {
-  constructor(tag='div') { this.tag=tag;this.children=[];this.handlers={};this.value='';this.hidden=true;this.open=false;this.contentWindow={};this.classList={add(){},remove(){},toggle(){}}; }
+  constructor(tag='div') {
+    this.tag=tag;this.children=[];this.handlers={};this.attributes={};this.style={};this.parentNode=null;
+    this.value='';this.hidden=true;this.open=false;this.contentWindow={};this.classList={add(){},remove(){},toggle(){}};
+  }
   addEventListener(type,handler) { this.handlers[type]=handler; }
-  setAttribute() {}
-  removeAttribute() {}
-  append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.children=nodes; }
+  setAttribute(name,value) { this.attributes[name]=String(value); }
+  getAttribute(name) { return this.attributes[name]??null; }
+  removeAttribute(name) { delete this.attributes[name]; }
+  append(...nodes) { for(const node of nodes){ if(node&&typeof node==='object')node.parentNode=this; this.children.push(node); } }
+  replaceChildren(...nodes) { this.children=[]; this.append(...nodes); }
+  remove() { if(this.parentNode){ this.parentNode.children=this.parentNode.children.filter(c=>c!==this); this.parentNode=null; } }
   querySelector(tag) { return this.children.find(node=>node.tag===tag)||null; }
   reset() {}
   focus() {}
@@ -20,9 +32,14 @@ class Element {
 }
 
 async function fixture(mode,options={}) {
-  const elements=new Map(),calls=[],events={},dispatched=[],timers=new Map(),get=id=>{
+  const elements=new Map(),calls=[],listenerMap=new Map(),dispatched=[],timers=new Map(),headScripts=[],riskFrames=[];
+  const get=id=>{
     if(!elements.has(id))elements.set(id,new Element());return elements.get(id);
   };
+  const emitWindow=(name,event)=>{
+    for(const fn of [...(listenerMap.get(name)||[])])fn(event);
+  };
+  const events=new Proxy({},{get:(_,name)=>event=>emitWindow(String(name),event)});
   get('coupons-use-verification').append(new Element('p'));
   get('coupons-category').value='all';
   const pending=options.pendingOrders||(mode==='payment'?[{order_id:'existing-order',coupon_name:'fixture',amount:'30'}]:[]);
@@ -75,17 +92,61 @@ async function fixture(mode,options={}) {
     };
     return {ok:status===200,status,headers:{get:()=> 'application/json'},json:async()=>result};
   };
+  const parentWindow={
+    addEventListener:(name,fn)=>{ if(!listenerMap.has(name))listenerMap.set(name,new Set()); listenerMap.get(name).add(fn); },
+    removeEventListener:(name,fn)=>{ listenerMap.get(name)?.delete(fn); },
+    dispatchEvent:event=>dispatched.push(event),
+    publishAccountsChanged:()=>emitWindow('accounts-changed'),
+    requestSharedRelogin:id=>new Promise(resolve=>{reloginRequests.push(id);resolveLogin=resolve;}),
+    postMessage(data,targetOrigin){
+      assert.equal(targetOrigin,'http://localhost:5500','iframe must postMessage to exact origin, never wildcard');
+    },
+  };
+  const body=new Element('body');
+  const origBodyAppend=body.append.bind(body);
+  body.append=(...nodes)=>{
+    origBodyAppend(...nodes);
+    for(const node of nodes){
+      if(node.tag==='iframe'&&node.src==='/static/coupon-risk.html'){
+        riskFrames.push(node);
+        const childListeners=[];
+        const childWindow={
+          location:{origin:'http://localhost:5500'},
+          parent:{
+            postMessage(data,targetOrigin){
+              assert.equal(targetOrigin,'http://localhost:5500','coupon-risk.html must postMessage to exact origin');
+              emitWindow('message',{source:childWindow,origin:'http://localhost:5500',data});
+            },
+          },
+          addEventListener:(name,fn)=>{ if(name==='message')childListeners.push(fn); },
+          postMessage(data,targetOrigin){
+            assert.equal(targetOrigin,'http://localhost:5500','parent must postMessage to exact origin');
+            for(const fn of [...childListeners])fn({source:childWindow.parent,origin:'http://localhost:5500',data});
+          },
+          _zw:{ConstID(config,done){calls.push({url:'official-sdk',body:config});done(options.sdkError||null,options.sdkError?'':'real-sdk-token');}},
+        };
+        node.contentWindow=childWindow;
+        const childDocument={
+          cookie:'session=private; _zw_kvani5r=real-sdk-lid',
+          createElement:tag=>new Element(tag),
+          head:{appendChild(script){
+            assert.equal(script.src,'/coupon-verification/wallet/index-private-web_a54cc0c.js');
+            script.onload();
+          }},
+        };
+        vm.runInNewContext(RISK_FRAME_SCRIPT,{window:childWindow,document:childDocument,Object});
+      }
+    }
+  };
   vm.runInNewContext(fs.readFileSync(new URL('../static/coupons.js',import.meta.url),'utf8'),{
-    document:{cookie:'session=private; _zw_kvani5r=real-sdk-lid',getElementById:get,createElement:tag=>new Element(tag),querySelectorAll:()=>[],head:{append(script){script.onload();}}},
-    window:{addEventListener:(name,fn)=>{events[name]=fn;},dispatchEvent:event=>dispatched.push(event),publishAccountsChanged:()=>events['accounts-changed'](),
-      requestSharedRelogin:id=>new Promise(resolve=>{reloginRequests.push(id);resolveLogin=resolve;}),
-      _zw:{ConstID(config,done){calls.push({url:'official-sdk',body:config});done(options.sdkError||null,options.sdkError?'':'real-sdk-token');}}},fetch:http,location:{origin:'http://localhost:5500'},Intl,URLSearchParams,Date:class extends Date{static now(){return options.now??Date.now();}},
+    document:{cookie:'session=private; _zw_kvani5r=real-sdk-lid',getElementById:get,createElement:tag=>new Element(tag),querySelectorAll:()=>[],body,head:{append(script){headScripts.push(script);script.onload?.();}}},
+    window:parentWindow,fetch:http,location:{origin:'http://localhost:5500'},Intl,URLSearchParams,Date:class extends Date{static now(){return options.now??Date.now();}},
     CustomEvent:class{constructor(type,options={}){this.type=type;this.detail=options.detail;}},
     clearInterval(){},setInterval(){return 1;},clearTimeout(id){timers.delete(id);},
     setTimeout(callback,delay){const id=Symbol();timers.set(id,{callback,delay});return id;},
   });
   await new Promise(resolve=>setImmediate(resolve));
-  if(options.onlyCounts)return {get,calls,events,dispatched,timers};
+  if(options.onlyCounts)return {get,calls,events,dispatched,timers,body,headScripts,riskFrames};
   const walk=(node,label)=>node.textContent===label?node:node.children.map(child=>walk(child,label)).find(Boolean);
   let submission;
   if(mode==='payment')await walk(get('coupons-pending-list'),'继续支付').click();
@@ -93,7 +154,7 @@ async function fixture(mode,options={}) {
     await walk(get('coupons-list'),mode==='exchange'?'兑换话费':['rights','flow'].includes(mode)?'兑换流量':'充值使用').click();
     submission=get('coupons-use-form').requestSubmit();if(!['exchange','rights','flow'].includes(mode))await submission;
   }
-  return {get,calls,events,submission,timers,reloginRequests,async completeLogin(success=true){
+  return {get,calls,events,submission,timers,reloginRequests,body,headScripts,riskFrames,async completeLogin(success=true){
     loggedIn=success;
     resolveLogin(success?{id:'account',status:'active',name:'fixture',phone_masked:'138****0000'}:null);
     await new Promise(resolve=>setImmediate(resolve));
@@ -347,7 +408,13 @@ test('a wallet session rejected before ordering resumes the same coupon without 
 });
 
 test('exchange validates SMS, then initializes official SDK, then submits its opaque result',async()=>{
-  const {calls,submission}=await fixture('exchange');await submission;
+  const {calls,submission,body,headScripts,riskFrames}=await fixture('exchange');await submission;
+  assert.equal(headScripts.length,0,'risk SDK must never be injected into top-level document.head');
+  assert.equal(riskFrames.length,1);
+  assert.equal(riskFrames[0].getAttribute('sandbox'),'allow-scripts allow-same-origin');
+  assert.equal(riskFrames[0].getAttribute('aria-hidden'),'true');
+  assert.equal(riskFrames[0].style.display,'none');
+  assert.equal(body.children.length,0,'hidden risk iframe must be removed after completion');
   const confirms=calls.filter(call=>call.url==='/api/coupons/use/confirm');
   assert.equal(confirms.length,2);assert.equal(confirms[0].body.prepare_risk,true);
   assert.equal(confirms[1].body.risk_token,'real-sdk-token');

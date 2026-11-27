@@ -66,8 +66,11 @@ class CheckinBaiduMap:
             started = time.monotonic()
             identity = client._credential_data
             context = {**identity['phone_info'], 'task_from':'zgyd', 'from':'ChinaMobiletask', 'user_token':info['cToken']}
-            page = client.get(ENTRY, params={key:context[key] for key in ('task_from','from','user_token')},
-                              timeout=(10,20),allow_redirects=False)
+            try:
+                page = client.get(ENTRY, params={key:context[key] for key in ('task_from','from','user_token')},
+                                  timeout=(10,20),allow_redirects=False)
+            except requests.RequestsError as error:
+                raise CheckinError('百度地图任务页面连接失败，请稍后重试。', 'UPSTREAM_NETWORK') from error
             if page.status_code != 200:
                 raise CheckinError('百度地图任务页面未成功返回。', 'TASK_PAGE_FAILED')
             home = self._request(client,HOME,{**context,'version':2,'activity':'goldcoinshop'})

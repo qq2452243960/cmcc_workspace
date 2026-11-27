@@ -201,10 +201,17 @@ function getRouteComponent(routeKey: string): ComponentType {
       throw new Error(`Unknown route key: ${routeKey}`);
     }
     lazyComp = lazy(() =>
-      spec.loader().then((mod) => {
-        resolvedComponents.set(routeKey, mod.default);
-        return mod;
-      }),
+      spec
+        .loader()
+        .then((mod) => {
+          resolvedComponents.set(routeKey, mod.default);
+          lazyComponents.delete(routeKey);
+          return mod;
+        })
+        .catch((error) => {
+          lazyComponents.delete(routeKey);
+          throw error;
+        }),
     );
     lazyComponents.set(routeKey, lazyComp);
   }
@@ -228,7 +235,7 @@ const CHUNK_ERROR_RE =
 const CHUNK_RELOAD_WINDOW_MS = 30_000;
 
 export class ChunkErrorBoundary extends Component<
-  { locationKey: string; children: ReactNode },
+  { locationKey: string; onRetry?: () => void; children: ReactNode },
   { hasError: boolean; message: string }
 > {
   state = { hasError: false, message: '' };
@@ -257,7 +264,7 @@ export class ChunkErrorBoundary extends Component<
     }
   }
 
-  componentDidUpdate(prevProps: { locationKey: string }): void {
+  componentDidUpdate(prevProps: { locationKey: string; onRetry?: () => void }): void {
     if (prevProps.locationKey !== this.props.locationKey && this.state.hasError) {
       this.setState({ hasError: false, message: '' });
     }
@@ -285,7 +292,10 @@ export class ChunkErrorBoundary extends Component<
         <div style={{ display: 'flex', gap: 8 }}>
           <button
             type="button"
-            onClick={() => this.setState({ hasError: false, message: '' })}
+            onClick={() => {
+              this.props.onRetry?.();
+              this.setState({ hasError: false, message: '' });
+            }}
             style={{
               padding: '6px 14px',
               borderRadius: 8,
@@ -398,9 +408,11 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
     pathname: window.location.pathname,
     locationKey: `${window.location.pathname}${window.location.search}${window.location.hash}`,
   }));
+  const [retryNonce, setRetryNonce] = useState(0);
 
   const committedRef = useRef(committed);
   committedRef.current = committed;
+  const activeRouteRef = useRef<{ cacheKey: string; component: ComponentType } | null>(null);
 
   const commitNavigation = useCallback(
     (spec: SpaRouteSpec, nextLoc: LocationState, skipViewTransition = false) => {
@@ -451,9 +463,11 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
         .loader()
         .then((mod) => {
           resolvedComponents.set(spec.routeKey, mod.default);
+          lazyComponents.delete(spec.routeKey);
           commitWithTransition();
         })
         .catch(() => {
+          lazyComponents.delete(spec.routeKey);
           if (navSeqRef.current === seq) {
             startTransition(() => {
               setCommitted(nextLoc);
@@ -580,7 +594,14 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
   }, [committed]);
 
   const activeSpec = ROUTE_BY_KEY.get(navTarget.routeKey) ?? ROUTE_BY_KEY.get(initialRouteKey)!;
-  const ActiveComponent = getRouteComponent(committed.routeKey);
+  const routeCacheKey = `${committed.key}:${retryNonce}`;
+  if (activeRouteRef.current?.cacheKey !== routeCacheKey) {
+    activeRouteRef.current = {
+      cacheKey: routeCacheKey,
+      component: getRouteComponent(committed.routeKey),
+    };
+  }
+  const ActiveComponent = activeRouteRef.current.component;
 
   return (
     <PersistentWorkspaceShell
@@ -594,9 +615,15 @@ export function WorkspaceApp({ initialRouteKey, initialComponent }: WorkspaceApp
         featuresRef.current = items;
       }}
     >
-      <ChunkErrorBoundary locationKey={committed.key}>
+      <ChunkErrorBoundary
+        locationKey={committed.key}
+        onRetry={() => {
+          lazyComponents.delete(committed.routeKey);
+          setRetryNonce((n) => n + 1);
+        }}
+      >
         <Suspense fallback={null}>
-          <ActiveComponent key={committed.key} />
+          <ActiveComponent key={routeCacheKey} />
         </Suspense>
       </ChunkErrorBoundary>
     </PersistentWorkspaceShell>

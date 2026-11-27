@@ -106,19 +106,49 @@
     finally{working=false;for(const button of dialog.querySelectorAll('button'))button.disabled=false;$('platforms-delete-submit').textContent='永久移除';await refresh();}
   });
   if(packageButton){
+    const packageTools=$('platforms-package-tools');
+    let packageSignature=null;
+    if(packageTools){
+      if(packageTools.style)packageTools.style.flexWrap='wrap';
+      const sigWrap=element('div','platforms-package-signature-wrap');
+      if(sigWrap.style){sigWrap.style.flexBasis='100%';sigWrap.style.display='flex';sigWrap.style.flexDirection='column';sigWrap.style.gap='4px';}
+      const sigLabel=element('label','access-field','活动包 Ed25519 签名（可选，粘贴 .sig 文本）');
+      sigLabel.setAttribute('for','platforms-package-signature');
+      if(sigLabel.style){sigLabel.style.marginTop='4px';sigLabel.style.fontSize='12px';}
+      packageSignature=element('input','platforms-package-signature');
+      packageSignature.id='platforms-package-signature';
+      packageSignature.type='text';
+      packageSignature.value='';
+      packageSignature.autocomplete='off';
+      packageSignature.spellcheck=false;
+      packageSignature.setAttribute('autocorrect','off');
+      packageSignature.setAttribute('autocapitalize','none');
+      packageSignature.setAttribute('placeholder','粘贴 .sig 文件中的 Base64/Hex 签名，随后点击“导入活动包”选择 ZIP 文件');
+      packageSignature.setAttribute('aria-describedby','platforms-package-trust-note');
+      const trustNote=element('small','platforms-muted','安全提示：活动包将在工具台主 Python 进程内直接加载执行（高信任边界，非沙箱隔离），请仅导入受信任来源的官方签名包；默认禁止未签名导入，且任何情况下均禁止未签名包覆盖内置活动。');
+      trustNote.id='platforms-package-trust-note';
+      sigLabel.append(packageSignature);
+      sigWrap.append(sigLabel,trustNote);
+      packageTools.append(sigWrap);
+    }
     packageButton.addEventListener('click',()=>{if(!working)packageFile.click();});
     packageFile.addEventListener('change',async()=>{
       const file=packageFile.files[0];packageFile.value='';if(!file||working)return;
-      if(!window.confirm(`确定导入活动包「${file.name}」？活动包包含将在本机执行的 Python 插件代码，请仅导入来自受信任官方渠道的文件。`))return;
+      const signature=(packageSignature?.value||'').trim();
+      const sigHint=signature?'本次导入将附带您填写的 Ed25519 签名（X-Package-Signature）进行验签。':'当前未填写 Ed25519 签名（默认会拒绝未签名活动包，仅在显式开启本地开发调试模式时允许未签名第三方包）。';
+      if(!window.confirm(`确定导入活动包「${file.name}」？\n\n安全提示：活动包将在工具台主 Python 进程内直接加载执行（高信任边界，非沙箱隔离），请仅导入受信任官方渠道文件。${sigHint}`))return;
       const status=$('platforms-package-feedback');
       status.classList.toggle('error',false);status.textContent='正在校验并导入活动包…';status.hidden=false;
-      packageButton.disabled=true;working=true;render(rowsData);
+      packageButton.disabled=true;if(packageSignature)packageSignature.disabled=true;working=true;render(rowsData);
       try{
-        const response=await fetch('/api/platforms/packages',{method:'POST',headers:{'Content-Type':'application/zip'},body:file});
+        const headers={'Content-Type':'application/zip'};
+        if(signature)headers['X-Package-Signature']=signature;
+        const response=await fetch('/api/platforms/packages',{method:'POST',headers,body:file});
         const result=await response.json();if(!response.ok)throw new Error(result.error||'活动包导入失败');
+        if(packageSignature)packageSignature.value='';
         status.textContent=result.message;
       }catch(error){status.classList.toggle('error',true);status.textContent=error.message;}
-      finally{packageButton.disabled=false;working=false;await refresh();}
+      finally{packageButton.disabled=false;if(packageSignature)packageSignature.disabled=false;working=false;await refresh();}
     });
   }
   $('platforms-order-reset').addEventListener('click',()=>saveOrder([...defaultOrder]));

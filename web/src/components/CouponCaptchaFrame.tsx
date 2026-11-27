@@ -27,7 +27,13 @@ export function CouponCaptchaFrame({
     const onMessage = (event: MessageEvent) => {
       const frameWindow = iframeRef.current?.contentWindow;
       if (!frameWindow || consumedRef.current) return;
-      if (event.source !== frameWindow || event.origin !== window.location.origin) return;
+      if (
+        event.source !== frameWindow
+        || event.origin === 'null'
+        || event.origin !== window.location.origin
+      ) {
+        return;
+      }
       const payload = event.data as Record<string, unknown> | null;
       if (!payload || payload.type !== 'coupon-captcha-success') return;
       if (
@@ -60,6 +66,7 @@ export function CouponCaptchaFrame({
           ref={iframeRef}
           title={title}
           src={src}
+          sandbox="allow-scripts allow-same-origin"
           style={{ display: 'block', width: '100%', height: 260, border: 0 }}
         />
       </div>

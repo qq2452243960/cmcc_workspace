@@ -1,9 +1,10 @@
+from types import SimpleNamespace
 import time
 import unittest
 from unittest.mock import Mock, patch
 
 from workspace.accounts.login import (AppLoginSession, AppLoginError, AppCredentialError,
-                       REFRESH_PATH, AUTH_REFRESH_PATH, INIT_PATH, merge_app_cookie)
+                       REFRESH_PATH, AUTH_REFRESH_PATH, INIT_PATH, SEND_SMS_PATH, merge_app_cookie)
 from workspace_test_support import create_app
 from workspace.accounts.pool import SessionMaintenance, UnifiedLogins
 from features.lingxi.client import LingxiError
@@ -100,6 +101,131 @@ class RefreshProtocolTests(unittest.TestCase):
             'refreshToken':'login-refresh','validityTerm':123,'provinceCode':'100'}},{}))
         flow.login(flow.phone,'123456')
         self.assertEqual(flow.export_context()['refreshToken'],'login-refresh')
+
+    def _make_scoped_session_factory(self, handler):
+        created = []
+        class FakeHeaders:
+            def __init__(self, set_cookies=()):
+                self._set_cookies = list(set_cookies)
+            def get(self, name, default=''):
+                return ''
+            def get_list(self, name):
+                return list(self._set_cookies) if name.lower() == 'set-cookie' else []
+        class FakeSession:
+            def __init__(self):
+                self.cookies = {}
+                self.calls = []
+                self.closed = False
+                created.append(self)
+            def __enter__(self):
+                return self
+            def __exit__(self, *_exc):
+                self.close()
+            def close(self):
+                self.closed = True
+            def post(self, url, *, data=None, headers=None, **kwargs):
+                path = '/' + url.split('://', 1)[1].split('/', 1)[1]
+                self.calls.append((path, dict(headers or {}), dict(self.cookies)))
+                payload, set_cookies = handler(path, self)
+                return SimpleNamespace(status_code=200, text=payload, headers=FakeHeaders(set_cookies))
+        return FakeSession, created
+
+    def test_refresh_reuses_single_scoped_session_closes_it_and_clears_init_cookies(self):
+        import json
+        def handler(path, session):
+            if path == INIT_PATH:
+                session.cookies['JSESSIONID'] = 'anon-init-cookie'
+                return json.dumps({'retCode': '000000', 'rspBody': {'ssv': 'fresh-xk'}}), ['JSESSIONID=anon-init-cookie; Path=/']
+            if path == REFRESH_PATH:
+                session.cookies['JSESSIONID'] = 'expired-refresh-cookie'
+                return json.dumps({'retCode': '410000'}), ['JSESSIONID=expired-refresh-cookie; Path=/']
+            if path == AUTH_REFRESH_PATH:
+                return json.dumps({'retCode': '000000', 'rspBody': {
+                    'cookie': 'JSESSIONID=renewed', 'refreshToken': 'next-refresh'}}), ['JSESSIONID=renewed; Path=/']
+            raise AssertionError(path)
+
+        factory, created = self._make_scoped_session_factory(handler)
+        flow = self.flow(app_authenticated=True, refresh_token='old-refresh')
+        flow.xk = 'null'
+        original_cookie = flow.cookie
+        with patch('workspace.accounts.login.requests.Session', side_effect=factory):
+            result = flow.refresh()
+
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].closed)
+        self.assertIsNone(flow.transport)
+        self.assertEqual([path for path, _, _ in created[0].calls], [INIT_PATH, REFRESH_PATH, AUTH_REFRESH_PATH])
+
+        _, refresh_headers, refresh_jar = created[0].calls[1]
+        self.assertEqual(refresh_jar, {})
+        self.assertEqual(refresh_headers['Cookie'], original_cookie)
+        self.assertNotIn('anon-init-cookie', refresh_headers['Cookie'])
+
+        _, auth_headers, auth_jar = created[0].calls[2]
+        self.assertEqual(auth_jar, {})
+        self.assertEqual(auth_headers['Cookie'], original_cookie)
+        self.assertNotIn('expired-refresh-cookie', auth_headers['Cookie'])
+
+        self.assertIn('JSESSIONID=renewed', result)
+        self.assertIn('UID=u', result)
+        self.assertEqual(flow.refresh_token, 'next-refresh')
+
+    def test_refresh_closes_scoped_session_on_error_and_preserves_injected_transport(self):
+        import json
+        def fail_handler(path, _session):
+            if path == INIT_PATH:
+                return json.dumps({'retCode': '000000', 'rspBody': {'ssv': 'fresh-xk'}}), []
+            return json.dumps({'retCode': '410000'}), []
+
+        factory, created = self._make_scoped_session_factory(fail_handler)
+        flow = self.flow(app_authenticated=True)
+        flow.xk = 'null'
+        with patch('workspace.accounts.login.requests.Session', side_effect=factory):
+            with self.assertRaises(AppCredentialError):
+                flow.refresh()
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].closed)
+        self.assertIsNone(flow.transport)
+
+        # Injected transport without `.cookies` attribute is preserved untouched.
+        headers = Mock(); headers.get.return_value = ''; headers.get_list.return_value = []
+        posts = []
+        def post(url, **_kwargs):
+            posts.append(url)
+            body = {'retCode': '000000', 'rspBody': {'ssv': 'injected-xk'}} if url.endswith(INIT_PATH) else {'retCode': '000000'}
+            return SimpleNamespace(status_code=200, text=json.dumps(body), headers=headers)
+        injected = SimpleNamespace(post=post)
+        flow2 = self.flow(app_authenticated=True, transport=injected)
+        flow2.xk = 'null'
+        with patch('workspace.accounts.login.requests.Session') as session_cls:
+            flow2.refresh()
+        session_cls.assert_not_called()
+        self.assertIs(flow2.transport, injected)
+        self.assertEqual(len(posts), 2)
+
+    def test_send_sms_reuses_single_scoped_session_and_closes_it(self):
+        import json
+        def handler(path, session):
+            if path == INIT_PATH:
+                session.cookies['JSESSIONID'] = 'sms-init-cookie'
+                return json.dumps({'retCode': '000000', 'rspBody': {'ssv': 'sms-xk'}}), ['JSESSIONID=sms-init-cookie; Path=/']
+            if path == SEND_SMS_PATH:
+                return json.dumps({'retCode': '000000'}), []
+            raise AssertionError(path)
+
+        factory, created = self._make_scoped_session_factory(handler)
+        flow = AppLoginSession()
+        with patch('workspace.accounts.login.requests.Session', side_effect=factory):
+            status = flow.send_sms('19900000001')
+
+        self.assertTrue(status['sent'])
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].closed)
+        self.assertIsNone(flow.transport)
+        self.assertEqual([path for path, _, _ in created[0].calls], [INIT_PATH, SEND_SMS_PATH])
+        _, sms_headers, sms_jar = created[0].calls[1]
+        self.assertEqual(sms_jar, {})
+        self.assertIn('JSESSIONID=sms-init-cookie', sms_headers['Cookie'])
 
 
 class SharedRefreshTests(unittest.TestCase):

@@ -1,13 +1,25 @@
 """Net-age surprise blind-box lottery mixin."""
-from copy import deepcopy
-import secrets
 from contextlib import contextmanager
-from datetime import datetime
+from copy import deepcopy
 import json
-from urllib.parse import urlsplit
+import secrets
 
 from activities.coc_client import CocError
-from recharge.cmcc import SHANGHAI
+from activities.net_age_surprise_protocol import (
+    GETTOKEN_URL as SURPRISE_GETTOKEN,
+    SurpriseProtocolError,
+    SurpriseWheel,
+)
+from recharge.cmcc import mask_phone
+from ._common import (
+    ORIGIN,
+    SURPRISE_DRAWS_SCOPE,
+    SURPRISE_ENTRY,
+    SURPRISE_ID,
+    SURPRISE_LOTTERY,
+    SURPRISE_SCOPE,
+    SURPRISE_UA,
+)
 
 
 def _s():
@@ -19,7 +31,7 @@ class NetAgeSurpriseMixin:
     @staticmethod
     def _surprise_request(session, path, payload, *, mutation=False, headers=None):
         try:
-            response = session.post(_s().ORIGIN + path, json=payload, headers=headers or {}, timeout=(5, 12), allow_redirects=False)
+            response = session.post(ORIGIN + path, json=payload, headers=headers or {}, timeout=(5, 12), allow_redirects=False)
         except _s().requests.RequestsError as error:
             raise CocError('连接官方网龄惊喜礼失败，请稍后核对', 'SURPRISE_NETWORK', uncertain=mutation) from error
         if response.status_code == 401:
@@ -37,7 +49,7 @@ class NetAgeSurpriseMixin:
         return result
 
     def _authorize_surprise(self, login_id, snapshot, session):
-        phone = _s().mask_phone(snapshot['phone'])
+        phone = mask_phone(snapshot['phone'])
         with self.connected(login_id) as activity:
             if activity.user.get('maskedMobile') != phone:
                 raise CocError('网龄会话账号与所选号码不一致', 'SURPRISE_ACCOUNT_MISMATCH', 409)
@@ -63,7 +75,7 @@ class NetAgeSurpriseMixin:
 
     def _read_surprise(self, session, path, payload):
         def read():
-            response = self._surprise_request(session, _s().SURPRISE_LOTTERY + path, payload)
+            response = self._surprise_request(session, SURPRISE_LOTTERY + path, payload)
             data = response.get('data')
             code = data.get('resultCode') if isinstance(data, dict) else None
             if str(code) == '-516' or str(response.get('code')) == '-516':
@@ -85,10 +97,10 @@ class NetAgeSurpriseMixin:
         if snapshot is None:
             raise CocError('请先恢复该共享账号登录', 'APP_LOGIN_REQUIRED', 401)
         with _s().requests.Session(impersonate='chrome150',default_headers=False) as session:
-            session.headers.update({'Origin': _s().ORIGIN, 'Referer': _s().SURPRISE_ENTRY,
-                'User-Agent':_s().SURPRISE_UA,'Accept':'application/json, text/plain, */*',
+            session.headers.update({'Origin': ORIGIN, 'Referer': SURPRISE_ENTRY,
+                'User-Agent':SURPRISE_UA,'Accept':'application/json, text/plain, */*',
                 'Content-Type':'application/json;charset=UTF-8','Accept-Language':'zh-CN,zh;q=0.9'})
-            self.cache.connect(_s().SURPRISE_SCOPE, snapshot, session,
+            self.cache.connect(SURPRISE_SCOPE, snapshot, session,
                                lambda: self._authorize_surprise(login_id, snapshot, session), headers=('phone',))
             try:
                 yield snapshot,session
@@ -96,10 +108,10 @@ class NetAgeSurpriseMixin:
                 self.cache.sync(session)
 
     def _surprise_snapshot(self, session):
-        remaining = self._read_surprise(session, 'residueLotteryCount', {'activityId': int(_s().SURPRISE_ID)})
+        remaining = self._read_surprise(session, 'residueLotteryCount', {'activityId': int(SURPRISE_ID)})
         if type(remaining) is not int or remaining < 0:
             raise CocError('官方抽奖次数格式异常', 'SURPRISE_FORMAT')
-        awards = self._read_surprise(session, 'lotteryList', {'activityIds': [int(_s().SURPRISE_ID)],
+        awards = self._read_surprise(session, 'lotteryList', {'activityIds': [int(SURPRISE_ID)],
                                                              'pageIndex': 1, 'pageSize': 10, 'lotteryFlag': False})
         if not isinstance(awards, dict) or not (isinstance(awards.get('list'), list)
                                                 or awards.get('list') is None and str(awards.get('total')) == '0'):
@@ -117,9 +129,11 @@ class NetAgeSurpriseMixin:
             return {key:state[key] for key in ('remaining','prizes')}
 
     def _save_surprise_draw(self, login_id, record):
+        if isinstance(record, dict) and isinstance(record.get('outcomes'), list) and len(record['outcomes']) > 60:
+            record = {**record, 'outcomes': record['outcomes'][-60:]}
         with self.lock:
             updated={**self.surprise_draws,login_id:record}
-            if self.storage:self.storage.save_activity_data(_s().SURPRISE_DRAWS_SCOPE,updated)
+            if self.storage:self.storage.save_activity_data(SURPRISE_DRAWS_SCOPE,updated)
             self.surprise_draws=updated
 
     def surprise_progress(self, login_id):
@@ -162,7 +176,7 @@ class NetAgeSurpriseMixin:
                             and state['remaining']<pending['before_remaining']):
                         outcome={**outcome,'confirmed':True,'confirmed_at':self.now().isoformat()}
                         draws.append(outcome)
-                        saved.setdefault('outcomes',[]).append(outcome)
+                        saved['outcomes']=[*saved.get('outcomes',[]),outcome][-60:]
                         saved['pending']=None
                         self._save_surprise_draw(login_id,saved)
                     else:
@@ -182,23 +196,23 @@ class NetAgeSurpriseMixin:
                                 'http_only' not in c._rest and c.has_nonstandard_attr('HttpOnly')}
                             for c in session.cookies.jar if not c.is_expired()]
                         wheel_kwargs = {'storage': self.storage, 'cookies': cookies}
-                        if self.surprise_wheel_factory is _s().SurpriseWheel:
+                        if self.surprise_wheel_factory is SurpriseWheel:
                             wheel_kwargs['account_key'] = login_id
-                        wheel=self.surprise_wheel_factory(session.headers['phone'],_s().SURPRISE_UA,_s().SURPRISE_ENTRY,
+                        wheel=self.surprise_wheel_factory(session.headers['phone'],SURPRISE_UA,SURPRISE_ENTRY,
                             **wheel_kwargs)
                     def device_request(body,headers):
-                        return self._surprise_request(session,_s().SURPRISE_GETTOKEN[len(_s().ORIGIN):],body,headers=headers)
+                        return self._surprise_request(session,SURPRISE_GETTOKEN[len(ORIGIN):],body,headers=headers)
                     try:
                         signed=wheel.sign(transport=device_request)
-                    except _s().SurpriseProtocolError as error:
+                    except SurpriseProtocolError as error:
                         raise CocError(str(error),error.code,error.status) from error
                     headers={'wasmParams':json.dumps(signed['wasm_params'],separators=(',',':')),'gr-risk-p3':''}
-                    payload={'activityId':int(_s().SURPRISE_ID),'channelNo':'P00000122499','referer':'wljxmh','operDfp':None}
+                    payload={'activityId':int(SURPRISE_ID),'channelNo':'P00000122499','referer':'wljxmh','operDfp':None}
                     pending={'attempt_id':secrets.token_hex(16),'created_at':self.now().isoformat(),
                              'before_remaining':state['remaining'],'outcome':None}
                     saved['pending']=pending
                     self._save_surprise_draw(login_id,saved)
-                    response=self._surprise_request(session,_s().SURPRISE_LOTTERY+'lottery',payload,mutation=True,headers=headers)
+                    response=self._surprise_request(session,SURPRISE_LOTTERY+'lottery',payload,mutation=True,headers=headers)
                     code=str(response.get('code'))
                     data=response.get('data')
                     if code!='60000':
@@ -225,7 +239,7 @@ class NetAgeSurpriseMixin:
                         raise CocError('官方已返回抽奖回执，次数或奖品记录尚未同步；未继续提交','SURPRISE_RESULT_UNCERTAIN',uncertain=True)
                     outcome={**outcome,'confirmed':True,'confirmed_at':self.now().isoformat()}
                     draws.append(outcome)
-                    saved.setdefault('outcomes',[]).append(outcome)
+                    saved['outcomes']=[*saved.get('outcomes',[]),outcome][-60:]
                     saved.update(pending=None,remaining=after['remaining'],prizes=after['prizes'],checked_at=self.now().isoformat())
                     self._save_surprise_draw(login_id,saved)
                     state=after

@@ -265,9 +265,14 @@ class CouponCashierH5:
             _, summary = self._details(flow, order_id, expected)
             return summary
 
-    def inspect_locked_order(self, *, order_id='', window_hours=48):
+    def inspect_locked_order(self, *, order_id='', window_hours=48, expected_coupon_ids=()):
         if not isinstance(order_id, str) or len(order_id) > 128:
             raise CouponCashierError('订单筛选无效。', 'INVALID_ORDER', 400)
+        raw_expected = (expected_coupon_ids,) if isinstance(expected_coupon_ids, str) else tuple(expected_coupon_ids or ())
+        expected_ids = frozenset(
+            str(value).strip() for value in raw_expected
+            if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip()
+        )
         with self._session() as flow:
             def read_candidate():
                 rows = [row for row in self._list_orders(flow) if str(row.get('orderType')) == '004']
@@ -286,12 +291,17 @@ class CouponCashierH5:
                     return None
                 _, detail, summary = self._read_record_detail(flow, record, None)
                 credit = _amount(detail.get('chargeFee') or detail.get('charge') or detail.get('chargeChoseFee'))
-                coupon_linked = bool(matched_local or detail.get('pCardNo') or detail.get('pcardNo')
-                                     or detail.get('couponNo') or detail.get('couponId'))
+                order_coupon_ids = frozenset(
+                    str(value).strip()
+                    for field in ('pCardNo', 'pcardNo', 'couponNo', 'couponId')
+                    for value in (detail.get(field),)
+                    if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip()
+                )
+                coupon_linked = bool(matched_local or (expected_ids and (order_coupon_ids & expected_ids)))
                 return {**summary, 'credit_amount': format(credit, '.2f'),
                         'created_at_text': str(detail.get('createTime') or record.get('createTime') or ''),
                         'matched_local': matched_local, 'coupon_linked': coupon_linked,
-                        'cancellable': summary['payable'] and coupon_linked}
+                        'cancellable': bool(summary['payable'] and coupon_linked)}
 
             return self._with_bearer(flow, read_candidate)
 

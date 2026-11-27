@@ -6,6 +6,7 @@ import re
 from threading import Event, RLock
 import time
 
+from workspace.accounts.storage import LoginStorageError
 from workspace.http_transport import requests, RequestException
 from features.coupons.client import APP_UA, ENTRY, ORIGIN, CouponClient, CouponError, _unpack, _date
 
@@ -40,7 +41,25 @@ class CouponNotices:
         self.now,self.session_factory=now,session_factory or (lambda:requests.Session(impersonate='chrome'))
         self.lock=RLock()
         self._inflight={}
-        self.data=(storage.load_activity_data(SCOPE) if storage else None) or {}
+        self.load_error=''
+        self.data={}
+        if storage is not None:
+            try:
+                saved=storage.load_activity_data(SCOPE)
+                if saved is not None and not isinstance(saved,dict):
+                    raise ValueError('官方公告记录格式无效，已保留原数据库。')
+                self.data=saved or {}
+            except (LoginStorageError,ValueError) as error:
+                self.load_error=str(error)
+
+    def _save(self, data=None):
+        if self.load_error:
+            raise LoginStorageError(self.load_error)
+        target = self.data if data is None else data
+        if self.storage:
+            self.storage.save_activity_data(SCOPE, target)
+        if data is not None:
+            self.data = target
 
     def _fetch_province(self, province, selected, now):
         client=self.session_factory()
@@ -80,11 +99,11 @@ class CouponNotices:
         provinces=sorted({str(row.get('profile',{}).get('provinceCode')) for row in materials
                           if re.fullmatch(r'\d{2,4}',str(row.get('profile',{}).get('provinceCode','')))})
         now=self.now()
-        to_fetch,waiters=[],[]
+        to_fetch,waiters,transient_errors=[],[],[]
         with self.lock:
             for province in provinces:
-                saved=self.data.setdefault(province,{'notices':[],'checked_at':0,'next_check_at':0,'error':''})
-                if now<saved['next_check_at']:continue
+                saved=self.data.get(province)
+                if saved is not None and now<saved['next_check_at']:continue
                 inflight=self._inflight.get(province)
                 if inflight is not None:
                     waiters.append(inflight)
@@ -94,15 +113,11 @@ class CouponNotices:
                     if str(snapshot.get('profile',{}).get('provinceCode'))!=province:continue
                     cached=self.cache.load(SCOPE,snapshot)
                     if cached is None:
-                        wallet=self.cache.load('coupon-wallet:12014',snapshot)
-                        if wallet is not None:
-                            cached=deepcopy(wallet)
-                            if self.cache.storage:self.cache.storage.save_credentials(SCOPE,self.cache.account(snapshot),cached)
-                            with self.cache.lock:self.cache.entries[SCOPE,self.cache.account(snapshot)]=cached
+                        cached=self.cache.clone_scope('coupon-wallet:12014',SCOPE,snapshot)
                     if cached is not None:
                         selected=snapshot;break
                 if selected is None:
-                    saved['error']='暂无可复用的卡券会话，公告暂未同步；不会为读取公告额外登录。'
+                    transient_errors.append('暂无可复用的卡券会话，公告暂未同步；不会为读取公告额外登录。')
                     continue
                 done=Event()
                 self._inflight[province]=done
@@ -111,9 +126,12 @@ class CouponNotices:
             try:
                 outcome=self._fetch_province(province,selected,now)
                 with self.lock:
-                    saved=self.data.setdefault(province,{'notices':[],'checked_at':0,'next_check_at':0,'error':''})
+                    if self.load_error:
+                        raise LoginStorageError(self.load_error)
+                    updated=deepcopy(self.data)
+                    saved=updated.setdefault(province,{'notices':[],'checked_at':0,'next_check_at':0,'error':''})
                     saved.update(outcome)
-                    if self.storage:self.storage.save_activity_data(SCOPE,self.data)
+                    self._save(updated)
             finally:
                 with self.lock:
                     self._inflight.pop(province,None)
@@ -123,7 +141,7 @@ class CouponNotices:
         with self.lock:
             now=self.now()
             notices={}
-            checked=[];errors=[]
+            checked=[];errors=list(transient_errors)
             for saved in self.data.values():
                 if saved['checked_at']:checked.append(saved['checked_at'])
                 if saved['error']:errors.append(saved['error'])

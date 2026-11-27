@@ -88,11 +88,27 @@ export function BeansTab({
   const accountId = account?.id ?? '';
   const accountIdRef = useRef(accountId);
   accountIdRef.current = accountId;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const mountedRef = useRef(true);
+  const tabGenRef = useRef(0);
   const requestSeqRef = useRef(0);
+  const pollGenRef = useRef(0);
   const progressDateRef = useRef<string | null | undefined>(undefined);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      tabGenRef.current += 1;
+      requestSeqRef.current += 1;
+      pollGenRef.current += 1;
+    };
+  }, []);
 
   const loadBeans = useCallback(
     async (operation?: { kind: 'claim' | 'redeem'; item_id: string; cost?: string | number }) => {
+      if (!mountedRef.current || !activeRef.current) return;
       const targetId = accountIdRef.current;
       const seq = ++requestSeqRef.current;
       if (!targetId) {
@@ -116,7 +132,14 @@ export function BeansTab({
         const result = payload
           ? await submitCheckinBeansOp(targetId, payload)
           : await fetchCheckinBeans(targetId);
-        if (requestSeqRef.current !== seq || accountIdRef.current !== targetId) return;
+        if (
+          !mountedRef.current
+          || !activeRef.current
+          || requestSeqRef.current !== seq
+          || accountIdRef.current !== targetId
+        ) {
+          return;
+        }
         setState(result);
         setStale(false);
         setStatusMessage(
@@ -125,22 +148,44 @@ export function BeansTab({
             || (result.pending ? '上次操作结果待核实，请刷新查询。' : '已同步官方 AI 豆状态。'),
         );
       } catch (error) {
-        if (requestSeqRef.current !== seq || accountIdRef.current !== targetId) return;
+        if (
+          !mountedRef.current
+          || !activeRef.current
+          || requestSeqRef.current !== seq
+          || accountIdRef.current !== targetId
+        ) {
+          return;
+        }
         setStale(true);
         setStatusMessage(error instanceof Error ? error.message : 'AI 豆状态读取失败。');
       } finally {
-        if (requestSeqRef.current === seq && accountIdRef.current === targetId) setBusy(false);
+        if (
+          mountedRef.current
+          && requestSeqRef.current === seq
+          && accountIdRef.current === targetId
+        ) {
+          setBusy(false);
+        }
       }
     },
     [],
   );
 
   const pollExecution = useCallback(async () => {
+    if (!mountedRef.current || !activeRef.current) return;
     const targetId = accountIdRef.current;
     if (!targetId) return;
+    const gen = ++pollGenRef.current;
     try {
       const progress: CheckinBeansTasksProgress = await fetchCheckinBeansTasks();
-      if (accountIdRef.current !== targetId) return;
+      if (
+        !mountedRef.current
+        || !activeRef.current
+        || pollGenRef.current !== gen
+        || accountIdRef.current !== targetId
+      ) {
+        return;
+      }
       const rec = progress.records[targetId];
       const running = progress.running.includes(targetId);
       setCurrentRunning(running);
@@ -154,18 +199,28 @@ export function BeansTab({
       const nextDate = rec?.checked_at ?? null;
       const changed = progressDateRef.current !== undefined && progressDateRef.current !== nextDate;
       progressDateRef.current = nextDate;
-      if (!running && changed) {
+      if (!running && changed && mountedRef.current && activeRef.current) {
         void loadBeans();
       }
     } catch (error) {
-      if (accountIdRef.current === targetId) {
+      if (
+        mountedRef.current
+        && activeRef.current
+        && pollGenRef.current === gen
+        && accountIdRef.current === targetId
+      ) {
         setRunStatus(error instanceof Error ? error.message : '任务状态读取失败。');
       }
     }
   }, [loadBeans]);
 
   useEffect(() => {
+    tabGenRef.current += 1;
+    requestSeqRef.current += 1;
+    pollGenRef.current += 1;
     setState(null);
+    setBusy(false);
+    setEnqueueing(false);
     setStale(false);
     setConfirmPrize(null);
     setCurrentRunning(false);
@@ -174,21 +229,36 @@ export function BeansTab({
       void loadBeans();
       void pollExecution();
     }
+    return () => {
+      tabGenRef.current += 1;
+      requestSeqRef.current += 1;
+      pollGenRef.current += 1;
+    };
   }, [active, accountId, loadBeans, pollExecution]);
 
   useEffect(() => {
     if (!active || !accountId) return;
     const timer = window.setInterval(() => {
-      if (!document.hidden) void pollExecution();
+      if (!document.hidden && mountedRef.current && activeRef.current) void pollExecution();
     }, 3000);
     return () => window.clearInterval(timer);
   }, [active, accountId, pollExecution]);
 
   const handleRunTasks = async (all: boolean) => {
-    if (busy || enqueueing) return;
+    if (busy || enqueueing || !activeRef.current) return;
+    const targetId = accountIdRef.current;
+    const tabGen = tabGenRef.current;
     setEnqueueing(true);
     try {
-      const res = await runCheckinBeansTasks(all ? undefined : accountId);
+      const res = await runCheckinBeansTasks(all ? undefined : targetId);
+      if (
+        !mountedRef.current
+        || !activeRef.current
+        || tabGenRef.current !== tabGen
+        || accountIdRef.current !== targetId
+      ) {
+        return;
+      }
       setRunStatus(
         res.queued
           ? `已安排 ${res.queued} 个账号执行，正在核对进度…`
@@ -196,9 +266,18 @@ export function BeansTab({
       );
       await pollExecution();
     } catch (error) {
-      setRunStatus(error instanceof Error ? error.message : '安排领豆任务失败。');
+      if (
+        mountedRef.current
+        && activeRef.current
+        && tabGenRef.current === tabGen
+        && accountIdRef.current === targetId
+      ) {
+        setRunStatus(error instanceof Error ? error.message : '安排领豆任务失败。');
+      }
     } finally {
-      setEnqueueing(false);
+      if (mountedRef.current && tabGenRef.current === tabGen) {
+        setEnqueueing(false);
+      }
     }
   };
 

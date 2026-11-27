@@ -55,6 +55,11 @@ export interface NetAgeSurpriseStatusResponse {
   accounts: NetAgeSurpriseAccount[];
 }
 
+export interface NetAgeSurpriseRunResponse {
+  queued: boolean;
+  message: string;
+}
+
 export interface SevenDayAccountStatus {
   id: string;
   status: string;
@@ -102,8 +107,8 @@ export function fetchNetAgeSurpriseAuto(): Promise<NetAgeSurpriseStatusResponse>
   return apiRequest<NetAgeSurpriseStatusResponse>('/api/net-age/surprise/auto');
 }
 
-export function runNetAgeSurpriseAuto(id: string): Promise<NetAgeSurpriseStatusResponse> {
-  return apiRequest<NetAgeSurpriseStatusResponse>('/api/net-age/surprise/auto', { body: { id } });
+export function runNetAgeSurpriseAuto(id: string): Promise<NetAgeSurpriseRunResponse> {
+  return apiRequest<NetAgeSurpriseRunResponse>('/api/net-age/surprise/auto', { body: { id } });
 }
 
 export async function fetchSevenDayStatus(): Promise<SevenDayStatusResponse | null> {

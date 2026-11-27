@@ -13,16 +13,26 @@
   };
   const current = () => model.accounts.find(a => a.id === selected);
   const label = a => a ? (a.name && !a.phone_masked.endsWith(a.name) ? `${a.name} · ${a.phone_masked}` : a.phone_masked) : '请选择账号';
-  const date = value => value ? clock.format(new Date(value)) : '—';
-  const sunday = () => new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Shanghai',weekday:'short'}).format(new Date(model.server_time)) === 'Sun';
+  const date = value => {
+    if (value === null || value === undefined || value === '') return '—';
+    const stamp = new Date(value).getTime();
+    return Number.isFinite(stamp) ? clock.format(stamp) : '—';
+  };
+  const sunday = () => {
+    const stamp = model.server_time ? new Date(model.server_time).getTime() : NaN;
+    return new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Shanghai',weekday:'short'}).format(Number.isFinite(stamp) ? stamp : Date.now()) === 'Sun';
+  };
   function feedback(message, error=false) {
     $('drama-feedback').textContent = message; $('drama-feedback').hidden = !message;
     $('drama-feedback').classList.toggle('error', error);
   }
   async function api(path, payload) {
     const r = await fetch(endpoint+path, payload === undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-    const value = await r.json();
-    if (!r.ok) throw new Error(value.error || '操作未完成，请稍后再试。');
+    const text = await r.text();
+    let value;
+    try { value = JSON.parse(text); }
+    catch { throw new Error(r.ok ? '服务返回了异常页面，请刷新后重试。' : `本地服务暂未完成请求（HTTP ${r.status}），请稍后再试。`); }
+    if (!r.ok) throw new Error(value?.error || '操作未完成，请稍后再试。');
     return value;
   }
   function action(text, kind, extra={}, disabled=false) {

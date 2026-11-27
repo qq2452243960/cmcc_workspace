@@ -1,9 +1,12 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,12 +14,15 @@ from unittest.mock import Mock, call, patch
 
 from features.member_benefits import risk_runtime
 from features.member_benefits.risk_runtime import (
+    DFP_ALLOWED_SERVERS,
+    DFP_DEFAULT_SERVER,
     DFP_SDK_SHA256,
     WHEEL_GLUE_SHA256,
     WHEEL_WASM_SHA256,
     run_dfp,
     run_wheel,
 )
+import recharge.cmcc as recharge_cmcc
 
 
 class RiskRuntimeTests(unittest.TestCase):
@@ -49,9 +55,15 @@ print('concurrent-runtime-ok')
                        env={**os.environ, 'LINGXI_ANDROID': '1'}, check=True)
 
     def test_android_http_callbacks_round_trip_json(self):
-        payload = {'url': 'https://example.test/device', 'method': 'POST', 'headers': {}, 'body': '{}'}
+        payload = {'url': DFP_DEFAULT_SERVER, 'method': 'POST', 'headers': {}, 'body': '{}'}
         response = {'status': 200, 'headers': {'content-type': 'application/json'}, 'body': '{"结果":"通过"}'}
         http_bridge = Mock(return_value=response)
+        pure_wheel_bridge = Mock(return_value={
+            'status': 200,
+            'headers': {'content-type': 'application/json'},
+            'body': '{"code":"0","data":"00000000000000000000000000000000","success":true}',
+            'transport': 'android-native',
+        })
 
         def native_run(result, args):
             callback = args[-2]
@@ -61,8 +73,8 @@ print('concurrent-runtime-ok')
         wheel_result = {'calls': []}
         device_result = {'token': 't' * 40}
         native = SimpleNamespace(
-            runWheel=lambda *args: native_run(wheel_result, args),
-            runDfp=lambda *args: native_run(device_result, args),
+            runWheel=Mock(side_effect=lambda *args: native_run(wheel_result, args)),
+            runDfp=Mock(side_effect=lambda *args: native_run(device_result, args)),
         )
         java = SimpleNamespace(jclass=lambda name: native)
         with patch.dict(sys.modules, {'java': java}), patch.object(risk_runtime, 'ANDROID', True):
@@ -70,9 +82,166 @@ print('concurrent-runtime-ok')
                 state = Path(temporary) / 'dfp-state.json'
                 result = run_dfp(server=payload['url'], state_path=state, http_bridge=http_bridge)
             self.assertEqual(result['result']['gr-risk-p3'], device_result['token'])
-            self.assertEqual(run_wheel('t' * 36, http_bridge=http_bridge), wheel_result)
+            self.assertEqual(native.runDfp.call_count, 1)
 
-        self.assertEqual(http_bridge.call_args_list, [call(payload), call(payload)])
+            default_wheel = run_wheel('t' * 36, wheel_min_lifetime_ms=0, http_bridge=pure_wheel_bridge)
+            self.assertEqual(default_wheel['module_url_kind'], 'python-pure')
+            self.assertEqual(default_wheel['calls'][0]['transport'], 'android-native')
+            native.runWheel.assert_not_called()
+            self.assertEqual(pure_wheel_bridge.call_count, 1)
+
+            self.assertEqual(run_wheel('t' * 36, trace_env=True, http_bridge=http_bridge), wheel_result)
+            self.assertEqual(native.runWheel.call_count, 1)
+
+            self.assertEqual(run_wheel('t' * 36, edge_context={}, http_bridge=http_bridge), wheel_result)
+            self.assertEqual(native.runWheel.call_count, 2)
+
+        self.assertEqual(http_bridge.call_args_list, [call(payload), call(payload), call(payload)])
+
+    def test_v8_semaphore_defaults_by_platform_and_replaces_recharge_local_semaphore(self):
+        self.assertFalse(hasattr(recharge_cmcc, '_DFP_SEMAPHORE'))
+        self.assertEqual(risk_runtime._V8_SEMAPHORE._value, 2)
+        code = (
+            'import features.member_benefits.risk_runtime as runtime; '
+            'assert runtime.ANDROID; '
+            'assert runtime._V8_SEMAPHORE._value == 1'
+        )
+        subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).resolve().parents[1],
+                       env={**os.environ, 'LINGXI_ANDROID': '1'}, check=True)
+
+    def test_v8_semaphore_caps_concurrency_across_member_benefits_and_recharge(self):
+        for android, limit in ((False, 2), (True, 1)):
+            with self.subTest(android=android, limit=limit), tempfile.TemporaryDirectory() as temporary:
+                temp_path = Path(temporary)
+                counter_lock = threading.Lock()
+                active = 0
+                peak = 0
+                invocations = 0
+
+                def enter_v8():
+                    nonlocal active, peak, invocations
+                    with counter_lock:
+                        active += 1
+                        invocations += 1
+                        if active > peak:
+                            peak = active
+
+                def leave_v8():
+                    nonlocal active
+                    with counter_lock:
+                        active -= 1
+
+                async def fake_desktop_dfp(*_args, **_kwargs):
+                    enter_v8()
+                    try:
+                        await risk_runtime.asyncio.sleep(0.04)
+                        return {'token': 'd' * 40, 'cache': 'c' * 45, 'records': []}
+                    finally:
+                        leave_v8()
+
+                async def fake_desktop_wheel(*_args, **_kwargs):
+                    enter_v8()
+                    try:
+                        await risk_runtime.asyncio.sleep(0.04)
+                        return {'calls': [], 'module_url_kind': 'embedded-v8'}
+                    finally:
+                        leave_v8()
+
+                def fake_android_dfp(*_args, **_kwargs):
+                    enter_v8()
+                    try:
+                        time.sleep(0.04)
+                        return {'token': 'a' * 40, 'cache': 'c' * 45, 'records': []}
+                    finally:
+                        leave_v8()
+
+                def fake_android_wheel(*_args, **_kwargs):
+                    enter_v8()
+                    try:
+                        time.sleep(0.04)
+                        return {'calls': [], 'module_url_kind': 'embedded-v8'}
+                    finally:
+                        leave_v8()
+
+                def run_member_dfp(index):
+                    result = run_dfp(state_path=temp_path / f'member-{index}.json')
+                    return result['result']['gr-risk-p3']
+
+                def run_member_v8_wheel():
+                    result = run_wheel('t' * 36, trace_env=True, wheel_min_lifetime_ms=0)
+                    return result['module_url_kind']
+
+                def run_recharge_dfp(index):
+                    client = recharge_cmcc.ActivityClient()
+                    try:
+                        client.mode = 'app'
+                        client.app_material = {'phone': f'1380013800{index}'}
+                        client.ensure_browser(force=True)
+                        return client.const_id
+                    finally:
+                        client.close()
+
+                sem = threading.Semaphore(limit)
+                patches = [
+                    patch.object(risk_runtime, 'ANDROID', android),
+                    patch.object(risk_runtime, '_V8_SEMAPHORE', sem),
+                    patch.object(recharge_cmcc, 'RECHARGE_DATA_DIR', temp_path / 'recharge'),
+                ]
+                if android:
+                    patches.extend([
+                        patch.object(risk_runtime, '_android_dfp', side_effect=fake_android_dfp),
+                        patch.object(risk_runtime, '_android_wheel', side_effect=fake_android_wheel),
+                    ])
+                else:
+                    patches.extend([
+                        patch.object(risk_runtime, '_run_dfp_async', side_effect=fake_desktop_dfp),
+                        patch.object(risk_runtime, '_run_wheel_async', side_effect=fake_desktop_wheel),
+                    ])
+
+                with patches[0], patches[1], patches[2], patches[3], patches[4]:
+                    with ThreadPoolExecutor(max_workers=6) as pool:
+                        futures = [
+                            pool.submit(run_member_dfp, 0),
+                            pool.submit(run_member_v8_wheel),
+                            pool.submit(run_recharge_dfp, 0),
+                            pool.submit(run_member_dfp, 1),
+                            pool.submit(run_member_v8_wheel),
+                            pool.submit(run_recharge_dfp, 1),
+                        ]
+                        outputs = [future.result(timeout=10) for future in futures]
+
+                expected_token = ('a' if android else 'd') * 40
+                self.assertEqual(outputs, [expected_token, 'embedded-v8', expected_token,
+                                           expected_token, 'embedded-v8', expected_token])
+                self.assertEqual(invocations, 6)
+                self.assertEqual(active, 0)
+                self.assertLessEqual(peak, limit)
+                self.assertEqual(peak, limit)
+                self.assertEqual(sem._value, limit)
+
+    def test_pure_python_wheel_does_not_acquire_v8_semaphore_and_errors_release_permits(self):
+        class ForbidSemaphore:
+            def __enter__(self):
+                raise AssertionError('pure Python wheel must not acquire _V8_SEMAPHORE')
+
+            def __exit__(self, *_args):
+                return False
+
+        for android in (False, True):
+            with self.subTest(android=android), \
+                    patch.object(risk_runtime, 'ANDROID', android), \
+                    patch.object(risk_runtime, '_V8_SEMAPHORE', ForbidSemaphore()):
+                result = run_wheel('t' * 36, mock_gettoken=True, wheel_min_lifetime_ms=0)
+                self.assertEqual(result['module_url_kind'], 'python-pure')
+
+        sem = threading.Semaphore(1)
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(risk_runtime, 'ANDROID', False), \
+                patch.object(risk_runtime, '_V8_SEMAPHORE', sem), \
+                patch.object(risk_runtime, '_run_dfp_async', side_effect=RuntimeError('boom')):
+            with self.assertRaisesRegex(RuntimeError, 'boom'):
+                run_dfp(state_path=Path(temporary) / 'dfp.json')
+        self.assertEqual(sem._value, 1)
 
     def test_dfp_mock_runs_pinned_sdk_and_persists_state(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -139,6 +308,20 @@ print('concurrent-runtime-ok')
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0]["method"], "POST")
         self.assertEqual(result["calls"][0]["transport"], "python-test")
+
+    def test_run_dfp_rejects_non_allowlisted_server(self):
+        self.assertEqual(DFP_ALLOWED_SERVERS, frozenset({DFP_DEFAULT_SERVER}))
+        for bad_server in (
+            "http://127.0.0.1:5500/mgt/decision-engine/udid/c1",
+            "https://evil.example/mgt/decision-engine/udid/c1",
+            DFP_DEFAULT_SERVER + "?extra=1",
+            "",
+        ):
+            with self.subTest(server=bad_server), \
+                    patch.object(risk_runtime, "_run_dfp_async", side_effect=AssertionError("must not run")), \
+                    patch.object(risk_runtime, "_android_dfp", side_effect=AssertionError("must not run")):
+                with self.assertRaisesRegex(ValueError, "不支持的风控服务地址"):
+                    run_dfp(server=bad_server, mock_server=True)
 
 
 if __name__ == "__main__":

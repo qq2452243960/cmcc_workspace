@@ -15,11 +15,12 @@ import secrets
 import time
 from functools import lru_cache
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Semaphore
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
 from runtime_paths import DATA_DIR
+from workspace.file_security import atomic_write_json
 
 ANDROID = os.environ.get("LINGXI_ANDROID") == "1"
 if not ANDROID:
@@ -39,10 +40,12 @@ DFP_RUNTIME = RESOURCE_ROOT / "dfp_runtime.js"
 DFP_SDK_VERSION = "1.1511.0"
 DFP_SDK_SHA256 = "f267b0f6a46b2b093204762b58aa321d7a25bfc0c150dfa42a657b53b76c96bc"
 DFP_DEFAULT_SERVER = "https://yxfk.market.chinamobile.com:8081/mgt/decision-engine/udid/c1"
+DFP_ALLOWED_SERVERS = frozenset({DFP_DEFAULT_SERVER})
 DFP_DEFAULT_APP_ID = "50c71040541846d2e70e393e73271c7f"
 DFP_SCHEMA_VERSION = 1
 _CONTEXT_START_LOCK = Lock()
 _CONTEXT_READY = False
+_V8_SEMAPHORE = Semaphore(1 if ANDROID else 2)
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -481,7 +484,7 @@ def run_wheel(
     cache = dfp_cache if len(dfp_cache) in (45, 72) else ""
     cookie = document_cookie or _default_document_cookie(cache)
     login_ts = login_timestamp_ms or (time.time_ns() // 1_000_000)
-    if not ANDROID and not trace_env and edge_context is None:
+    if not trace_env and edge_context is None:
         return _run_wheel_python(
             token, user_agent, page_url,
             nav_platform=nav_platform, gr_risk_p3=gr_risk_p3, dfp_cache=cache,
@@ -518,9 +521,10 @@ def run_wheel(
         "trace_env": trace_env,
         "mobile": mobile,
     }
-    if ANDROID:
-        return _android_wheel(config, http_bridge)
-    return asyncio.run(_run_wheel_async(config, http_bridge))
+    with _V8_SEMAPHORE:
+        if ANDROID:
+            return _android_wheel(config, http_bridge)
+        return asyncio.run(_run_wheel_async(config, http_bridge))
 
 
 def _dfp_fingerprint(user_agent: str, page_url: str, platform: str) -> str:
@@ -569,10 +573,7 @@ def _save_dfp_state(path: Path, fingerprint: str, cache: str) -> bool:
         "cache": cache,
         "updated_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(),
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(5)}.tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    atomic_write_json(path, payload, indent=2, trailing_newline=True, private=True)
     return True
 
 
@@ -624,8 +625,11 @@ async def _run_dfp_async(
 
                 req_url = str(payload.get("url") or "")
                 req_method = str(payload.get("method") or "GET").upper()
-                allowed_urls = {DFP_DEFAULT_SERVER, DFP_DEFAULT_SERVER + "?",
-                                config["server"], config["server"] + "?"}
+                allowed_urls = {
+                    url
+                    for allowed_server in DFP_ALLOWED_SERVERS
+                    for url in (allowed_server, allowed_server + "?")
+                }
                 if req_url not in allowed_urls or req_method not in ("GET", "POST"):
                     raise ValueError("DFP HTTP 桥拒绝了非官方设备接口地址")
                 response = await asyncio.to_thread(
@@ -719,6 +723,8 @@ def run_dfp(
     http_bridge: HttpBridge | None = None,
 ) -> dict[str, Any]:
     """Generate ``gr-risk-p3`` using the pinned SDK in embedded V8."""
+    if not isinstance(server, str) or server not in DFP_ALLOWED_SERVERS:
+        raise ValueError("不支持的风控服务地址")
     if not 100 <= timeout_ms <= 60_000:
         raise ValueError("timeout_ms 必须在 100..60000 范围")
     platform = platform or ("Win32" if ("windows" in user_agent.lower() or os.name == "nt") else "Linux x86_64")
@@ -734,8 +740,9 @@ def run_dfp(
         "server": server,
     }
     started = time.perf_counter()
-    result = (_android_dfp(config, cache, reusable, mock_server, http_bridge) if ANDROID else
-              asyncio.run(_run_dfp_async(config, cache, reusable, mock_server, http_bridge)))
+    with _V8_SEMAPHORE:
+        result = (_android_dfp(config, cache, reusable, mock_server, http_bridge) if ANDROID else
+                  asyncio.run(_run_dfp_async(config, cache, reusable, mock_server, http_bridge)))
     token = str(result.get("token") or "")
     if len(token) != 40:
         raise RuntimeError(f"DFP 未返回 40 字符 gr-risk-p3（长度 {len(token)}）")

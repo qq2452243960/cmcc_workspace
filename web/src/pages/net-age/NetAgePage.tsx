@@ -116,6 +116,7 @@ export function NetAgePage() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      accountVersionRef.current += 1;
       queryVersionRef.current += 1;
       clearPolls();
       clearSmsTimer();
@@ -171,11 +172,11 @@ export function NetAgePage() {
       const version = queryVersionRef.current;
       try {
         const res = await runSevenDay(id, kind);
-        if (version !== queryVersionRef.current || currentIdRef.current !== id) return;
+        if (!mountedRef.current || version !== queryVersionRef.current || currentIdRef.current !== id) return;
         if (announce && res.message) setFeedback(res.message);
         await pollSeven(id, announce, version);
       } catch (error) {
-        if (announce && version === queryVersionRef.current) {
+        if (mountedRef.current && announce && version === queryVersionRef.current) {
           setFeedback(error instanceof Error ? error.message : '操作失败。');
         }
       }
@@ -200,7 +201,7 @@ export function NetAgePage() {
       void pollSurprise(targetId, version);
       void fetchSevenDayStatus()
         .then((campaign) => {
-          if (version !== queryVersionRef.current) return;
+          if (!mountedRef.current || version !== queryVersionRef.current) return;
           setSevenDay(campaign);
           if (campaign?.campaign.active) {
             const acc = campaign.accounts.find((item) => item.id === targetId);
@@ -212,13 +213,13 @@ export function NetAgePage() {
 
       try {
         const age = await fetchNetAgeStatus(targetId);
-        if (version !== queryVersionRef.current) return;
+        if (!mountedRef.current || version !== queryVersionRef.current) return;
         setModel(age);
         setAvailableCounts((prev) => ({ ...prev, [targetId]: age.available_count || 0 }));
         window.dispatchEvent(new Event(WORKSPACE_EVENTS.netAgeCountsChanged));
         setFeedback('');
       } catch (error) {
-        if (version !== queryVersionRef.current) return;
+        if (!mountedRef.current || version !== queryVersionRef.current) return;
         if (
           error instanceof ApiError
           && ['APP_LOGIN_REQUIRED', 'ACTIVITY_LOGIN_REQUIRED'].includes(error.code)
@@ -237,13 +238,14 @@ export function NetAgePage() {
       let changed = false;
       await Promise.all(
         Array.from({ length: Math.min(3, queue.length) }, async () => {
-          while (queue.length > 0 && version === accountVersionRef.current) {
+          while (queue.length > 0 && mountedRef.current && version === accountVersionRef.current) {
             const next = queue.shift();
             if (!next || next.id === currentIdRef.current) continue;
             try {
               const { count } = await fetchNetAgeAvailability(next.id);
               if (
-                version === accountVersionRef.current
+                mountedRef.current
+                && version === accountVersionRef.current
                 && next.id !== currentIdRef.current
                 && count !== null
               ) {
@@ -259,7 +261,7 @@ export function NetAgePage() {
           }
         }),
       );
-      if (changed) {
+      if (changed && mountedRef.current && version === accountVersionRef.current) {
         window.dispatchEvent(new Event(WORKSPACE_EVENTS.netAgeCountsChanged));
       }
     },
@@ -271,7 +273,7 @@ export function NetAgePage() {
     setLoadingAccounts(true);
     try {
       const data = await fetchNetAgeAccounts();
-      if (version !== accountVersionRef.current) return;
+      if (!mountedRef.current || version !== accountVersionRef.current) return;
       const prev = currentIdRef.current;
       const chosen =
         data.accounts.find((a) => a.id === prev)
@@ -285,11 +287,11 @@ export function NetAgePage() {
       void probeOtherCounts(data.accounts, nextId, version);
       await loadStatus(nextId);
     } catch (error) {
-      if (version === accountVersionRef.current) {
+      if (mountedRef.current && version === accountVersionRef.current) {
         setFeedback(error instanceof Error ? error.message : '账号读取失败，请刷新重试。');
       }
     } finally {
-      if (version === accountVersionRef.current) setLoadingAccounts(false);
+      if (mountedRef.current && version === accountVersionRef.current) setLoadingAccounts(false);
     }
   }, [loadStatus, probeOtherCounts]);
 
@@ -330,14 +332,14 @@ export function NetAgePage() {
     setSurpriseError('');
     try {
       await runNetAgeSurpriseAuto(id);
-      if (version !== queryVersionRef.current) return;
+      if (!mountedRef.current || version !== queryVersionRef.current) return;
       await pollSurprise(id, version);
     } catch (error) {
-      if (version === queryVersionRef.current) {
+      if (mountedRef.current && version === queryVersionRef.current) {
         setSurpriseError(error instanceof Error ? error.message : '惊喜礼检查失败。');
       }
     } finally {
-      setSurpriseBusyId('');
+      if (mountedRef.current) setSurpriseBusyId('');
     }
   };
 
@@ -398,7 +400,9 @@ export function NetAgePage() {
       void verifyNetAge('cancel', {
         id: dialog.accountId,
         operation: dialog.operation.id,
-      }).catch((error) => setFeedback(error instanceof Error ? error.message : ''));
+      }).catch((error) => {
+        if (mountedRef.current) setFeedback(error instanceof Error ? error.message : '');
+      });
     }
     setDialog(null);
   };
@@ -414,11 +418,13 @@ export function NetAgePage() {
           prev ? { ...prev, note: [operation.notice, '正在自动完成图形验证…'].filter(Boolean).join(' ') } : null,
         );
         await verifyNetAge('auto-slider', { id: accountId, operation: operation.id });
+        if (!mountedRef.current) return;
       }
       setDialog((prev) =>
         prev ? { ...prev, note: [operation.notice, '正在发送验证码…'].filter(Boolean).join(' ') } : null,
       );
       const data = await verifyNetAge('sms', { id: accountId, operation: operation.id });
+      if (!mountedRef.current) return;
       setDialog((prev) =>
         prev && prev.operation
           ? {
@@ -433,6 +439,7 @@ export function NetAgePage() {
       );
       startSmsCooldown(data.retry_after || 60);
     } catch (error) {
+      if (!mountedRef.current) return;
       const msg = error instanceof Error ? error.message : '验证码发送失败。';
       setDialog((prev) =>
         prev ? { ...prev, note: [prev.operation?.notice, msg].filter(Boolean).join(' ') } : null,
@@ -441,7 +448,7 @@ export function NetAgePage() {
         startSmsCooldown(error.retryAfter);
       }
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 
@@ -480,6 +487,7 @@ export function NetAgePage() {
             choice,
             ...(retry ? { retry: true } : {}),
           });
+      if (!mountedRef.current) return;
 
       if (data.operation) {
         setDialog((prev) =>
@@ -553,10 +561,12 @@ export function NetAgePage() {
           );
         } else {
           await loadStatus(accountId);
+          if (!mountedRef.current) return;
         }
         if (data.message) setFeedback(data.message);
       }
     } catch (error) {
+      if (!mountedRef.current) return;
       const apiErr = error instanceof ApiError ? error : null;
       const opActive = apiErr?.data.operation_active;
       const traceId = typeof apiErr?.data.trace_id === 'string' ? apiErr.data.trace_id : '';
@@ -581,7 +591,7 @@ export function NetAgePage() {
       if (group === 'member' || group === 'birthday') {
         window.dispatchEvent(new Event(WORKSPACE_EVENTS.netAgeCountsChanged));
       }
-      setSubmitting(false);
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 

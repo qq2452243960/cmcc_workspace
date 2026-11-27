@@ -6,12 +6,13 @@ from uuid import uuid4
 
 
 PROBE = r'''
+import base64
 import json
 import os
 import re
+import shutil
 from http.cookiejar import CookieJar
 from pathlib import Path
-import subprocess
 import urllib.error
 import urllib.request
 
@@ -38,6 +39,7 @@ with opener.open(base + '/access', timeout=3) as access_resp:
     assert 'id="workspace-root"' in access_html and '/static/ui/assets/access-' in access_html
     assert 'workspace-shell' not in access_html
     assert 'name="workspace-features"' not in access_html
+    assert 'name="workspace-csrf-token"' in access_html
     for access_asset in sorted(set(re.findall(r'/static/ui/assets/[^"\']+\.(?:js|css)', access_html))):
         with opener.open(base + access_asset, timeout=3) as asset_resp:
             assert asset_resp.status == 200, access_asset
@@ -51,11 +53,22 @@ except urllib.error.HTTPError as error:
     assert error.code == (401 if status['configured'] else 428), error.code
 else:
     raise AssertionError('Anonymous access must require password login or setup')
+csrf = json.load(opener.open(base + '/api/csrf', timeout=3))['csrf_token']
+assert isinstance(csrf, str) and csrf
 password = 'synthetic-docker-smoke-password'
 endpoint = '/api/access/login' if status['configured'] else '/api/access/password'
 payload = {'password': password, 'confirmation': password}
+no_csrf_req = urllib.request.Request(base + endpoint, data=json.dumps(payload).encode(),
+    headers={'Content-Type': 'application/json', 'Origin': base})
+try:
+    opener.open(no_csrf_req, timeout=3)
+except urllib.error.HTTPError as error:
+    assert error.code == 403, error.code
+    assert json.loads(error.read().decode('utf-8')).get('code') == 'CSRF_REJECTED'
+else:
+    raise AssertionError('POST without X-CSRF-Token must be rejected')
 request = urllib.request.Request(base + endpoint, data=json.dumps(payload).encode(),
-    headers={'Content-Type': 'application/json'})
+    headers={'Content-Type': 'application/json', 'Origin': base, 'X-CSRF-Token': csrf})
 assert opener.open(request, timeout=3).status == 200
 react_routes = (
     '/', '/accounts', '/information', '/platforms', '/lingxi', '/lingxi/tasks',
@@ -95,10 +108,30 @@ for path in ('/app/.local', '/app/analysis', '/app/.git', '/app/.env', '/app/tes
     assert not Path(path).exists(), path
 assert Path('/app/workspace/accounts/app_login_public_key.json').is_file()
 assert Path('/app/features/mobile_rights/gateway.json').is_file()
-subprocess.run(['node', '--input-type=module', '-e',
-    'import { createCanvas } from "@napi-rs/canvas"; '
-    'if (!createCanvas(2, 2).toBuffer("image/png").length) process.exit(1)'],
-    cwd='/app', check=True)
+assert shutil.which('node') is None
+from activities.net_age_surprise_protocol import encrypt_frame
+from features.member_benefits.risk_runtime import DEFAULT_PAGE_URL, DEFAULT_UA, _run_wheel_python
+from py_mini_racer import MiniRacer
+wheel_pair = encrypt_frame({'activityId': '109230918290', 'deviceToken': ''}, {'platform': 'Linux x86_64'}, 1700000000000)
+assert isinstance(wheel_pair, list) and len(wheel_pair) == 2
+assert len(base64.b64decode(wheel_pair[0])) == 256 and len(base64.b64decode(wheel_pair[1])) > 28
+wheel_result = _run_wheel_python(
+    'synthetic-token', DEFAULT_UA, DEFAULT_PAGE_URL,
+    nav_platform='Linux x86_64', gr_risk_p3='', dfp_cache='',
+    phone='', refresh_token='', login_timestamp_ms=1700000000000,
+    document_cookie='', mock_gettoken=True, emit_values=True,
+    wheel_min_lifetime_ms=0, http_bridge=None,
+)
+assert wheel_result['module_url_kind'] == 'python-pure'
+assert wheel_result['assets']['source'] == 'pure-python'
+assert wheel_result['g_dt']['len'] == 32
+assert wheel_result['roto_simple']['count'] == 2
+assert len(wheel_result['roto_simple']['value']) == 2 and all(wheel_result['roto_simple']['value'])
+v8_ctx = MiniRacer()
+try:
+    assert v8_ctx.eval('1 + 1') == 2
+finally:
+    v8_ctx.close()
 from runtime_paths import DATA_DIR, RECHARGE_DATA_DIR
 assert DATA_DIR == Path('/data')
 assert RECHARGE_DATA_DIR == Path('/data/recharge')
@@ -166,7 +199,7 @@ def main():
             docker('exec', name, 'python', '-c', SAVE if cycle == 0 else RESTORE)
             docker('stop', '--time', '30', name)
             docker('rm', name)
-        print('Docker smoke passed: non-root startup, pages, access protection, Node canvas, persistent key, credentials and tasks.')
+        print('Docker smoke passed: non-root startup, pages, access protection, pure Python Wheel/V8 runtime, persistent key, credentials and tasks.')
     except (subprocess.CalledProcessError, RuntimeError) as error:
         logs = docker('logs', '--tail', '80', name, check=False)
         print(logs.stdout + logs.stderr)

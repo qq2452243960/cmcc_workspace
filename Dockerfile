@@ -24,7 +24,7 @@ RUN apt-get update \
     && install -d -m 0700 -o lingxi -g lingxi /data
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY *.py ./
+COPY app.py activity_packages.py runtime_paths.py ./
 COPY workspace ./workspace
 COPY features ./features
 COPY templates ./templates

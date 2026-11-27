@@ -1,10 +1,15 @@
 from copy import deepcopy
 from datetime import datetime,timezone,timedelta
 import base64
+from pathlib import Path
+import tempfile
+import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from cryptography.fernet import Fernet
 from workspace.accounts.credentials import CredentialCache
+from workspace.accounts.storage import DatabaseLoginStorage
 from features.coupons.notices import CouponNotices,SCOPE,INTERVAL
 from tests.test_coupon_client import encoded,Response
 from curl_cffi import requests
@@ -106,3 +111,72 @@ class CouponNoticeTests(unittest.TestCase):
         self.assertEqual(client.get('/api/coupons/notices',base_url='http://public.example:5500',
             environ_overrides={'REMOTE_ADDR':'2001:db8::2'}).status_code,401)
         app.extensions['coupon_notices'].get.assert_called_once()
+
+    def test_get_uses_clone_scope_and_cannot_resurrect_credentials_when_racing_with_forget(self):
+        with patch.object(self.cache,'clone_scope',wraps=self.cache.clone_scope) as clone_spy:
+            result=self.service.get()
+        self.assertEqual(len(result['notices']),1)
+        clone_spy.assert_called_once_with('coupon-wallet:12014',SCOPE,self.snapshot)
+
+        modes=(
+            ('login',lambda cache:cache.forget(self.snapshot['id'])),
+            ('notice_scope',lambda cache:cache.forget(scope=SCOPE)),
+            ('wallet_scope',lambda cache:cache.forget(scope='coupon-wallet:12014')),
+            ('global',lambda cache:cache.forget()),
+        )
+        for label,forget_fn in modes:
+            with self.subTest(mode=label):
+                directory=tempfile.TemporaryDirectory()
+                self.addCleanup(directory.cleanup)
+                codec=Fernet(Fernet.generate_key())
+                storage=DatabaseLoginStorage(Path(directory.name)/'accounts.sqlite3',
+                    protect=codec.encrypt,unprotect=codec.decrypt)
+                self.addCleanup(lambda s=storage:getattr(s,'close',lambda:None)())
+                cache=CredentialCache(storage,now=lambda:self.clock[0])
+                wallet_client=Mock(headers={},cookies=requests.Cookies())
+                wallet_client.cookies.set('sessionToken','wallet-fixture',domain='touch.10086.cn')
+                cache.connect('coupon-wallet:12014',self.snapshot,wallet_client,lambda:{})
+
+                entered,release=threading.Event(),threading.Event()
+                original_load=cache.load
+
+                def pausing_load(scope,snapshot):
+                    value=original_load(scope,snapshot)
+                    if scope=='coupon-wallet:12014':
+                        entered.set()
+                        self.assertTrue(release.wait(timeout=5))
+                    return value
+
+                cache.load=pausing_load
+                factory=Mock(side_effect=AssertionError('forgotten session must not fetch notices'))
+                service=CouponNotices(lambda:[self.snapshot],cache,storage,
+                    now=lambda:self.clock[0],session_factory=factory)
+                results,errors=[],[]
+
+                def run_get():
+                    try:
+                        results.append(service.get())
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                thread_a=threading.Thread(target=run_get)
+                thread_a.start()
+                self.assertTrue(entered.wait(timeout=5))
+
+                thread_b=threading.Thread(target=lambda:forget_fn(cache))
+                thread_b.start()
+                thread_b.join(timeout=5)
+                self.assertFalse(thread_b.is_alive())
+
+                release.set()
+                thread_a.join(timeout=5)
+                self.assertFalse(thread_a.is_alive())
+                self.assertEqual(errors,[])
+                self.assertEqual(len(results),1)
+                self.assertEqual(results[0]['notices'],[])
+                factory.assert_not_called()
+                self.assertIsNone(storage.load_credentials(SCOPE,self.snapshot['id']))
+                self.assertIsNone(cache.peek(SCOPE,self.snapshot))
+                if label in ('login','wallet_scope','global'):
+                    self.assertIsNone(storage.load_credentials('coupon-wallet:12014',self.snapshot['id']))
+                    self.assertIsNone(cache.peek('coupon-wallet:12014',self.snapshot))

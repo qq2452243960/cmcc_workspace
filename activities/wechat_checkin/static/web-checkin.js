@@ -2,8 +2,8 @@
 const $=id=>document.getElementById(id);
 const wechat=document.body?.dataset.checkinChannel==='wechat';
 const stateNames={login_required:'渠道待登录',ready:'已登录',running:'正在检查',queued:'等待检查',signed:'今日已签到',completed:'本周期已完成',unsigned:'今日未签到',unknown:'尚未查询',failed:'检查失败',error:'检查失败',ineligible:'不符合活动资格',rate_limited:'请求频繁',uncertain:'结果待核实',unknown_result:'结果待核实'};
-let model={settings:{enabled:true,time:'08:00'},accounts:[]},localRefresh=Promise.resolve(true),refreshing=false,loginId='',historyId='',loginWorking=false;
-const smsDeadlines=new Map(),smsPending=new Set();
+let model={settings:{enabled:true,time:'08:00'},accounts:[]},localRefresh=Promise.resolve(true),refreshing=false,loginId='',historyId='',loginWorking=false,addingAccount=false,savingSettings=false;
+const smsDeadlines=new Map(),smsPending=new Set(),pendingOps=new Set();
 const dateText=value=>value?new Date(value).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';
 function node(tag,className='',text){const element=document.createElement(tag);element.className=className;if(text!==undefined)element.textContent=text;return element;}
 async function api(path,payload){
@@ -20,7 +20,7 @@ function accountState(account){return account.activity_state||'unknown';}
 function attention(account){return ['login_required','failed','error','ineligible','rate_limited','uncertain','unknown_result'].includes(accountState(account));}
 function renderHistory(){
   const account=model.accounts.find(item=>item.id===historyId);
-  $('web-checkin-history-account').textContent=account?`${account.label} · ${account.phone_masked}`:'账号已退出共享池';
+  $('web-checkin-history-account').textContent=account?`${account.label} · ${account.phone_masked}`:(wechat||model.independent?'账号已移除':'账号已退出共享池');
   const records=account?.records||[];
   const rows=[...records].reverse().map(record=>{const item=node('article','web-checkin-history-item'),head=node('div');head.append(node('time','',dateText(record.time||record.at)),badge(stateNames[record.state]||record.state||'执行记录',record.state==='signed'?'success':'ended'));item.append(head,node('p','',record.message||''));return item;});
   $('web-checkin-history-body').replaceChildren(...(rows.length?rows:[node('p','web-checkin-note','暂无本渠道执行记录。')]));
@@ -36,7 +36,7 @@ function render(){
   $('web-checkin-summary').textContent=`显示 ${accounts.length} / ${model.accounts.length} 个账号 · 今日已签到 ${signed} 个`;
   const rows=accounts.map(account=>{
     const row=node('tr'),identity=node('td'),today=node('td'),count=node('td'),recent=node('td'),next=node('td'),actionsCell=node('td'),actions=node('div','checkin-row-actions');
-    const state=accountState(account),busy=['running','queued'].includes(state),complete=account.cycle_complete===true||state==='completed';
+    const state=accountState(account),busy=['running','queued'].includes(state)||pendingOps.has(account.id),complete=account.cycle_complete===true||state==='completed';
     identity.append(node('strong','',account.label||account.phone_masked),node('small','',account.phone_masked));
     if(account.status==='login_required')identity.append(node('small','web-checkin-shared-status','共享 APP 登录需恢复'));
     today.append(account.today_signed===true?badge('今日已签到','success'):complete?badge('本周期已完成','success'):account.today_signed===false?badge('今日未签到','waiting'):badge('尚未查询'));
@@ -75,12 +75,18 @@ function refreshLocal(){
   return localRefresh;
 }
 async function run(id,kind){
+  if(pendingOps.has(id))return;
+  pendingOps.add(id);render();
   try{await api('/api/checkin-web/run',{id,kind});await refreshLocal();}
   catch(error){feedback(error.message);}
+  finally{pendingOps.delete(id);render();}
 }
 async function removeAccount(id){
+  if(pendingOps.has(id))return;
+  pendingOps.add(id);render();
   try{const res=await api('/api/checkin-web/accounts/remove',{id});await refreshLocal();feedback(res.message||'已移除号码。',true);}
   catch(error){feedback(error.message);}
+  finally{pendingOps.delete(id);render();}
 }
 async function refreshOfficial(){
   if(refreshing)return;refreshing=true;$('web-checkin-refresh').disabled=true;
@@ -111,7 +117,8 @@ function openLogin(id){
 }
 if($('web-checkin-add-open'))$('web-checkin-add-open').addEventListener('click',()=>{$('web-checkin-add-phone').value='';$('web-checkin-add-label').value='';if($('web-checkin-add-ref'))$('web-checkin-add-ref').value='';$('web-checkin-add-error').hidden=true;$('web-checkin-add').showModal();});
 if($('web-checkin-add-form'))$('web-checkin-add-form').addEventListener('submit',async event=>{
-  event.preventDefault();$('web-checkin-add-submit').disabled=true;$('web-checkin-add-error').hidden=true;
+  event.preventDefault();if(addingAccount)return;
+  addingAccount=true;$('web-checkin-add-submit').disabled=true;$('web-checkin-add-error').hidden=true;
   try{
     const shared_id=$('web-checkin-add-ref')?.value||'';
     const phone=$('web-checkin-add-phone').value.trim();
@@ -119,16 +126,17 @@ if($('web-checkin-add-form'))$('web-checkin-add-form').addEventListener('submit'
     const res=await api('/api/checkin-web/accounts',{phone,label,shared_id});
     await refreshLocal();$('web-checkin-add').close();feedback(res.message||'手机号已添加。',true);
   }catch(error){$('web-checkin-add-error').textContent=error.message;$('web-checkin-add-error').hidden=false;}
-  finally{$('web-checkin-add-submit').disabled=false;}
+  finally{addingAccount=false;$('web-checkin-add-submit').disabled=false;}
 });
 $('web-checkin-refresh').addEventListener('click',refreshOfficial);
 $('web-checkin-search').addEventListener('input',render);$('web-checkin-filter').addEventListener('change',render);
 $('web-checkin-settings-open').addEventListener('click',()=>{$('web-checkin-enabled').checked=model.settings.enabled;$('web-checkin-time').value=model.settings.time;$('web-checkin-settings-error').hidden=true;$('web-checkin-settings').showModal();});
 $('web-checkin-settings-form').addEventListener('submit',async event=>{
-  event.preventDefault();$('web-checkin-settings-save').disabled=true;
+  event.preventDefault();if(savingSettings)return;
+  savingSettings=true;$('web-checkin-settings-save').disabled=true;$('web-checkin-settings-error').hidden=true;
   try{await api('/api/checkin-web/settings',{enabled:$('web-checkin-enabled').checked,time:$('web-checkin-time').value});await refreshLocal();$('web-checkin-settings').close();feedback('自动签到设置已保存。',true);}
   catch(error){$('web-checkin-settings-error').textContent=error.message;$('web-checkin-settings-error').hidden=false;}
-  finally{$('web-checkin-settings-save').disabled=false;}
+  finally{savingSettings=false;$('web-checkin-settings-save').disabled=false;}
 });
 $('web-checkin-sms').addEventListener('click',sendSms);
 $('web-checkin-login-form').addEventListener('submit',async event=>{

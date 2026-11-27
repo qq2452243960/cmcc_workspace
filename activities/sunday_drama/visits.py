@@ -151,8 +151,10 @@ class TargetVisits:
                         raise
                     profile = fresh_profile if fresh_profile is not None else self._profile(client, snapshot)
                 meta = client._credential_data
-                saved = self.cache.load(GIFT_SCOPE, snapshot)
-                issued = meta.get('identity_created_at', saved['created_at'])
+                issued = meta.get('identity_created_at')
+                if issued is None:
+                    saved = self.cache.load(GIFT_SCOPE, snapshot)
+                    issued = saved['created_at'] if saved is not None else self.now()
                 self.cache.sync(client, data={**meta, 'identity_created_at': issued, 'phone_verified': True})
                 # Publish only an already authenticated identity, without
                 # Star-Day login, sign-in, parameters, or preparation requests.

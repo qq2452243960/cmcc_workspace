@@ -4,7 +4,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from workspace.accounts.storage import DatabaseLoginStorage
+from unittest.mock import patch
+
+from workspace.accounts.storage import DatabaseLoginStorage, LoginStorageError
 from features.monthly_coupon.auth import MonthlyCouponAuthError
 from features.monthly_coupon.scheduler import MonthlyCouponScheduler, MonthlyTaskError
 
@@ -426,6 +428,137 @@ class MonthlySchedulerTests(unittest.TestCase):
         self.queue.drain()
         self.now=datetime(2026,11,1,7,tzinfo=SHANGHAI)
         self.assertEqual(self.scheduler.status()['accounts'][0]['direct_receipt'],{})
+
+    def test_commit_storage_error_still_releases_running_and_executing(self):
+        self.now = self.now.replace(hour=9)
+        self.scheduler.run(['a'])
+        self.assertTrue(self.scheduler.busy_login('a'))
+        self.assertIn('a', self.scheduler.executing)
+        real_save = self.storage.save_monthly_coupon_data
+
+        def fail_on_finally_commit(data):
+            if 'last_finished_at' in data['accounts'].get('a', {}):
+                raise LoginStorageError('disk full')
+            return real_save(data)
+
+        with patch.object(self.storage, 'save_monthly_coupon_data', side_effect=fail_on_finally_commit):
+            with self.assertRaises(LoginStorageError):
+                self.queue.drain()
+        self.assertFalse(self.scheduler.busy_login('a'))
+        self.assertEqual(self.scheduler.running, set())
+        self.assertEqual(self.scheduler.executing, set())
+        self.scheduler.forget('a')
+
+    def test_uninitialized_inspect_commit_error_still_releases_running(self):
+        self.assertNotIn('a', self.scheduler.data['accounts'])
+        self.assertTrue(self.scheduler._queue('a', execute=False))
+        self.assertTrue(self.scheduler.busy_login('a'))
+        with patch.object(self.storage, 'save_monthly_coupon_data', side_effect=LoginStorageError('disk full')):
+            with self.assertRaises(LoginStorageError):
+                self.queue.drain()
+        self.assertFalse(self.scheduler.busy_login('a'))
+        self.assertEqual(self.scheduler.running, set())
+        self.assertEqual(self.scheduler.executing, set())
+
+    def test_executor_submit_runtime_error_clears_running_and_executing(self):
+        class BrokenExecutor:
+            def submit(self, *args):
+                raise RuntimeError('cannot schedule new futures after shutdown')
+            def shutdown(self, **kwargs):
+                pass
+
+        self.scheduler.executor = BrokenExecutor()
+        with self.assertRaises(RuntimeError):
+            self.scheduler._queue('a', execute=False)
+        self.assertFalse(self.scheduler.busy_login('a'))
+        self.assertEqual(self.scheduler.running, set())
+        self.assertEqual(self.scheduler.executing, set())
+        with self.assertRaises(RuntimeError):
+            self.scheduler.run(['a'])
+        self.assertFalse(self.scheduler.busy_login('a'))
+        self.assertEqual(self.scheduler.running, set())
+        self.assertEqual(self.scheduler.executing, set())
+
+    def test_login_recovery_during_failed_execution_triggers_single_followup_inspect(self):
+        for max_retries in (5, 0):
+            with self.subTest(max_retries=max_retries):
+                self.storage.save_monthly_coupon_data({'accounts': {}, 'actions': {}})
+                self.client_entries.clear()
+                self.pool[0].update(status='active', credential_revision=1)
+                self.now = datetime(2026, 10, 29, 9, tzinfo=SHANGHAI)
+                self.scheduler = self.create()
+                self.scheduler.settings({'enabled': True, 'time': '08:05',
+                                         'retry_interval_minutes': 5, 'max_retries': max_retries})
+                parent = self
+                inspect_calls = []
+
+                class Client:
+                    def __init__(self, credentials, *, entry_url):
+                        parent.client_entries.append(entry_url)
+                    def execute(self, *, before_submit, knowledge=None):
+                        parent.pool[0]['status'] = 'login_required'
+                        parent.scheduler._ensure_accounts(deepcopy(parent.pool))
+                        parent.pool[0].update(status='active', credential_revision=2)
+                        parent.scheduler._ensure_accounts(deepcopy(parent.pool))
+                        raise MonthlyCouponAuthError('request interrupted')
+                    def inspect(self):
+                        inspect_calls.append(parent.now.isoformat())
+                        month = parent.now.strftime('%Y%m')
+                        return {
+                            'month': month, 'date': parent.now.strftime('%Y%m%d'), 'eligible': True,
+                            'direct_state': 'available', 'bonus_state': 'pending',
+                            'punch_days': 0, 'punched_today': False, 'task_progress': 0,
+                            'tasks': [{'id': t, 'name': t, 'done': 0, 'total': 1} for t in ['bill', 'signin', 'age']],
+                            'message': 'recovered inspect',
+                        }
+
+                self.scheduler.client_factory = Client
+                self.scheduler.tick()
+                self.queue.drain()
+                self.assertEqual(len(inspect_calls), 1)
+                record = self.scheduler.data['accounts']['a']
+                self.assertGreater(datetime.fromisoformat(record['next_run_at']), self.now)
+                self.assertNotIn('query_error', record)
+                self.assertEqual(record['message'], 'recovered inspect')
+                self.assertFalse(self.scheduler.busy_login('a'))
+                self.scheduler.checked.clear()
+                self.scheduler.status()
+                self.queue.drain()
+                self.assertEqual(len(inspect_calls), 1)
+
+    def test_ineligible_cooldown_is_not_bypassed_by_pending_refresh(self):
+        for code in ('NOT_ELIGIBLE', 'ACTIVITY_CLOSED'):
+            with self.subTest(code=code):
+                self.storage.save_monthly_coupon_data({'accounts': {}, 'actions': {}})
+                self.client_entries.clear()
+                self.pool[0].update(status='active', credential_revision=1)
+                self.now = datetime(2026, 10, 29, 9, tzinfo=SHANGHAI)
+                self.scheduler = self.create()
+                parent = self
+                inspect_calls = []
+
+                class CooldownClient:
+                    def __init__(self, credentials, *, entry_url):
+                        parent.client_entries.append(entry_url)
+                    def execute(self, *, before_submit, knowledge=None):
+                        parent.pool[0]['status'] = 'login_required'
+                        parent.scheduler._ensure_accounts(deepcopy(parent.pool))
+                        parent.pool[0].update(status='active', credential_revision=2)
+                        parent.scheduler._ensure_accounts(deepcopy(parent.pool))
+                        raise MonthlyCouponAuthError('不符合资格或活动已关闭', code, 409)
+                    def inspect(self):
+                        inspect_calls.append(parent.now.isoformat())
+                        return {}
+
+                self.scheduler.client_factory = CooldownClient
+                self.scheduler.tick()
+                self.queue.drain()
+                self.assertEqual(len(self.client_entries), 1)
+                self.assertEqual(inspect_calls, [])
+                record = self.scheduler.data['accounts']['a']
+                self.assertGreater(datetime.fromisoformat(record['retry_at']), self.now)
+                self.assertEqual(record['error_code'], code)
+                self.assertFalse(self.scheduler.busy_login('a'))
 
 
 class MonthlyApiTests(unittest.TestCase):

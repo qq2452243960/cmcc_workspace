@@ -13,7 +13,7 @@ import {
   Tag,
   Typography,
 } from 'antd';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   adjustLingxiTasks,
   deleteLingxiTasksBatch,
@@ -399,9 +399,13 @@ export function BatchAdjustModal({ open, tasks, onClose, onAdjusted }: BatchAdju
   const [weekly, setWeekly] = useState(false);
   const [errorText, setErrorText] = useState('');
 
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
+
   useEffect(() => {
-    if (!open || tasks.length === 0) return;
-    const first = tasks[0]!;
+    const currentTasks = tasksRef.current;
+    if (!open || currentTasks.length === 0) return;
+    const first = currentTasks[0]!;
     setEnableContent(false);
     setEnableRunAt(false);
     setEnableRepeat(false);
@@ -415,7 +419,7 @@ export function BatchAdjustModal({ open, tasks, onClose, onAdjusted }: BatchAdju
     setDateMinute(parts.dateMinute);
     setSecond(parts.second);
     setErrorText('');
-  }, [open, tasks]);
+  }, [open]);
 
   const hasSelection =
     enableContent || enableRunAt || enableRepeat || enableInterval || enableWeekly;

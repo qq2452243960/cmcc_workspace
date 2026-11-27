@@ -1,26 +1,40 @@
 """Campus and Platinum zero-cost gift-bag claim mixin."""
 from copy import copy
 import re
-from features.member_benefits.protocol import CampusRiskProtocol
-from recharge.cmcc import APP_UA
-from datetime import datetime, timedelta, timezone
-import json
 import secrets
 import time
-from urllib.parse import parse_qsl, urlsplit
 
-from features.member_benefits.protocol import CampusProtocolError
-from workspace.accounts.login import AppLoginError
-from workspace.http_transport import RequestException
-
-def _s():
-    from . import service
-    return service
+from features.member_benefits.protocol import CampusProtocolError, CampusRiskProtocol
+from recharge.cmcc import APP_UA
+from ._common import (
+    CAMPUS_ACTIVITY,
+    CAMPUS_CHANNEL,
+    CAMPUS_CLAIMS,
+    CAMPUS_ENTRY,
+    CAMPUS_MEMBER,
+    CAMPUS_ORDER,
+    CAMPUS_PAGE,
+    CAMPUS_SMS,
+    CAMPUS_SMS_COOLDOWN,
+    ORIGIN,
+    PLATINUM_ACTIVITY,
+    PLATINUM_ENTRY,
+    PLATINUM_MEMBER,
+    PLATINUM_PAGE,
+    PRODUCT_DETAIL,
+    CampusPreparation,
+    MemberBenefitsError,
+    _count,
+    _list_members,
+    _market_encrypt,
+    _product_agreement,
+    _public_id,
+)
 
 
 class CampusMixin:
     def _campus_benefit(self, session, member_id, *, recover=True):
-        members = _s()._list_members(self._catalog(session, recover=recover), include_source=True)
+        members = _list_members(self._catalog(session, recover=recover), include_source=True)
         return next((benefit for member in members if member['id'] == member_id
                      for benefit in member['benefits'] if benefit.get('claim_flow') == 'campus'), None)
 
@@ -30,52 +44,52 @@ class CampusMixin:
             return None, '', '', None
         if (not benefit or benefit['_source']['status'] != '1' or not benefit['remaining']
                 or sku_id in benefit['_source']['ordered_ids']):
-            raise _s().MemberBenefitsError('当前会员没有可领取的福袋次数。', 'MEMBER_NOT_ELIGIBLE', 409)
+            raise MemberBenefitsError('当前会员没有可领取的福袋次数。', 'MEMBER_NOT_ELIGIBLE', 409)
         selection = self._benefit_offers(session, benefit, member_id, recover=recover, include_rule=True)
         if not any(offer['id'] == sku_id and offer.get('can_claim') for offer in selection['offers']):
-            raise _s().MemberBenefitsError('请选择此会员可免费领取的福袋商品。', 'MEMBER_OFFER_NOT_FOUND', 404)
+            raise MemberBenefitsError('请选择此会员可免费领取的福袋商品。', 'MEMBER_OFFER_NOT_FOUND', 404)
         activity_id = benefit['_source']['activity_id']
         mutex = self._read(session, '/coc3/coc3-market-activity/api/activity/checkActivityMutex',
                            recover=recover, activityId=activity_id, memberId=member_id)
         if not isinstance(mutex, dict) or str(mutex.get('status')) != '0':
             message = mutex.get('mutexRemind') if isinstance(mutex, dict) else None
-            raise _s().MemberBenefitsError(str(message or '官方要求确认活动限制，本次未进入领取验证。'),
+            raise MemberBenefitsError(str(message or '官方要求确认活动限制，本次未进入领取验证。'),
                                       'MEMBER_VERIFICATION', 409)
         result = self._check_sku(session, activity_id, sku_id, recover=recover, memberId=member_id)
         if not result['eligible']:
-            raise _s().MemberBenefitsError(result['message'], 'MEMBER_NOT_ELIGIBLE', 409)
-        detail = self._read(session, _s().PRODUCT_DETAIL, recover=recover, id=sku_id, isNeedDesc='false')
-        if (not isinstance(detail, dict) or _s()._public_id(detail.get('id')) != sku_id
-                or _s()._count(detail.get('price')) != 0 or str(detail.get('paytype')) != '1'
+            raise MemberBenefitsError(result['message'], 'MEMBER_NOT_ELIGIBLE', 409)
+        detail = self._read(session, PRODUCT_DETAIL, recover=recover, id=sku_id, isNeedDesc='false')
+        if (not isinstance(detail, dict) or _public_id(detail.get('id')) != sku_id
+                or _count(detail.get('price')) != 0 or str(detail.get('paytype')) != '1'
                 or detail.get('newSku') or detail.get('accountType') not in (None, '', 0, '0', 17, '17')):
-            raise _s().MemberBenefitsError('该商品需要额外订购或绑定验证，本次未发送验证码。', 'MEMBER_VERIFICATION', 409)
+            raise MemberBenefitsError('该商品需要额外订购或绑定验证，本次未发送验证码。', 'MEMBER_VERIFICATION', 409)
         binding = ''
         if str(detail.get('accountType')) == '17':
             account = self._read(session, '/coc3/coc3-market/arrange/queryPhoneBindInfo', recover=recover, id=sku_id)
             if not isinstance(account, dict) or not (account.get('nickname') or account.get('sensiveMobile')):
-                raise _s().MemberBenefitsError('官方未确认该商品的到账账号。', 'MEMBER_VERIFICATION', 409)
+                raise MemberBenefitsError('官方未确认该商品的到账账号。', 'MEMBER_VERIFICATION', 409)
             binding = '权益将发放至：' + str(account.get('nickname') or account['sensiveMobile'])
         restriction = self._request(session, 'POST', '/coc3/coc3-market-order/api/external/black/checkBlacklist',
                                     json={'skuId': int(sku_id)})
         if not isinstance(restriction, dict) or str(restriction.get('isBlackList')) != '0':
-            raise _s().MemberBenefitsError('官方订购限制核对未通过，本次未发送验证码。', 'MEMBER_NOT_ELIGIBLE', 409)
+            raise MemberBenefitsError('官方订购限制核对未通过，本次未发送验证码。', 'MEMBER_NOT_ELIGIBLE', 409)
         return detail, binding, str(mutex.get('preRemind') or ''), selection.get('_rule_code')
 
     def campus_prepare(self, login_id, sku_id, *, member_id=None):
         if member_id is None:
-            member_id = _s().CAMPUS_MEMBER
+            member_id = CAMPUS_MEMBER
         period = self._starbucks_period()
         result_key = self._gift_bag_result_key(login_id, member_id)
         with self.claim_lock:
             if self.campus_results.get(result_key, {}).get('period') == period:
-                raise _s().MemberBenefitsError('已有领取提交记录，请刷新核对官方状态。', 'MEMBER_CLAIM_PENDING', 409)
+                raise MemberBenefitsError('已有领取提交记录，请刷新核对官方状态。', 'MEMBER_CLAIM_PENDING', 409)
         with self._connected(login_id) as session:
-            session.headers['Referer'] = (_s().PLATINUM_ENTRY if member_id == _s().PLATINUM_MEMBER else
-                                          _s().CAMPUS_ENTRY + '&memberId=' + _s().CAMPUS_MEMBER)
+            session.headers['Referer'] = (PLATINUM_ENTRY if member_id == PLATINUM_MEMBER else
+                                          CAMPUS_ENTRY + '&memberId=' + CAMPUS_MEMBER)
             detail, binding, reminder, _ = self._campus_product(session, member_id, sku_id)
             phone = session._credential_binding[1]['phone']
         agreement = self._campus_agreement(detail, reminder)
-        terms = _s().CampusPreparation(phone, member_id, sku_id, period, agreement, binding)
+        terms = CampusPreparation(phone, member_id, sku_id, period, agreement, binding)
         with self.claim_lock:
             preparations = self.campus_prepared.get(login_id, {})
             preparations = {key: value for key, value in preparations.items() if value.period == period}
@@ -91,9 +105,9 @@ class CampusMixin:
 
     @staticmethod
     def _campus_agreement(detail, reminder):
-        agreement = _s()._product_agreement(detail)
+        agreement = _product_agreement(detail)
         if not agreement:
-            raise _s().MemberBenefitsError('官方未返回商品受理说明，本次未进入短信验证。', 'MEMBER_FORMAT', 409)
+            raise MemberBenefitsError('官方未返回商品受理说明，本次未进入短信验证。', 'MEMBER_FORMAT', 409)
         return f'{reminder}\n\n{agreement}' if reminder else agreement
 
     def _campus_device(self, session, order, before_submit, *, login_id=None):
@@ -106,7 +120,7 @@ class CampusMixin:
                                                   **kwargs)
         except CampusProtocolError as error:
             code = 'MEMBER_CLAIM_PENDING' if error.uncertain else 'MEMBER_VERIFICATION'
-            raise _s().MemberBenefitsError(str(error), code, 409) from error
+            raise MemberBenefitsError(str(error), code, 409) from error
         for cookie in result['cookies']:
             session.cookies.set(cookie['name'], cookie['value'], domain=cookie['domain'],
                                 path=cookie.get('path') or '/', secure=bool(cookie.get('secure')))
@@ -117,39 +131,39 @@ class CampusMixin:
         with self.claim_lock:
             preparation = self.campus_prepared.get(login_id, {}).get(preparation_id)
             if preparation is None or preparation.sku_id != sku_id or preparation.period != period:
-                raise _s().MemberBenefitsError('商品受理说明已更新，请重新选择商品。', 'MEMBER_CLAIM_STALE', 409)
+                raise MemberBenefitsError('商品受理说明已更新，请重新选择商品。', 'MEMBER_CLAIM_STALE', 409)
             member_id = preparation.member_id
             op_key = (login_id, member_id)
             result_key = self._gift_bag_result_key(login_id, member_id)
             previous = self.campus_operations.get(op_key, {})
             if self.campus_results.get(result_key, {}).get('period') == period:
-                raise _s().MemberBenefitsError('已有领取提交记录，请刷新核对官方状态。', 'MEMBER_CLAIM_PENDING', 409)
+                raise MemberBenefitsError('已有领取提交记录，请刷新核对官方状态。', 'MEMBER_CLAIM_PENDING', 409)
             if previous.get('state') in ('sending', 'submitting'):
-                raise _s().MemberBenefitsError('当前账号已有一笔福袋操作正在处理。', 'MEMBER_CLAIM_BUSY', 409)
-            if 'sent_at' in previous and previous['sent_at'] + _s().CAMPUS_SMS_COOLDOWN > time.monotonic():
+                raise MemberBenefitsError('当前账号已有一笔福袋操作正在处理。', 'MEMBER_CLAIM_BUSY', 409)
+            if 'sent_at' in previous and previous['sent_at'] + CAMPUS_SMS_COOLDOWN > time.monotonic():
                 if previous.get('state') == 'sent' and previous['preparation'] == preparation:
                     return {'operation_id': previous['id'], 'message': '请使用刚收到的福袋领取验证码。'}
-                raise _s().MemberBenefitsError('请在 60 秒后重新获取验证码。', 'MEMBER_RATE_LIMIT', 429)
+                raise MemberBenefitsError('请在 60 秒后重新获取验证码。', 'MEMBER_RATE_LIMIT', 429)
             operation = {'id': secrets.token_urlsafe(24), 'sku_id': sku_id, 'state': 'sending', 'period': period,
                          'preparation': preparation, 'result_key': result_key, 'op_key': op_key}
             self.campus_operations[op_key] = operation
         try:
             with self._connected(login_id) as session:
-                session.headers['Referer'] = (_s().PLATINUM_ENTRY if member_id == _s().PLATINUM_MEMBER else
-                                              _s().CAMPUS_ENTRY + '&memberId=' + _s().CAMPUS_MEMBER)
+                session.headers['Referer'] = (PLATINUM_ENTRY if member_id == PLATINUM_MEMBER else
+                                              CAMPUS_ENTRY + '&memberId=' + CAMPUS_MEMBER)
                 detail, binding, reminder, rule_code = self._campus_product(session, member_id, sku_id)
                 snapshot = session._credential_binding[1]
                 if (snapshot['phone'] != preparation.phone or self._campus_agreement(detail, reminder) != preparation.agreement
                         or binding != preparation.binding):
-                    raise _s().MemberBenefitsError('商品受理说明或账号已变化，请重新选择商品。', 'MEMBER_CLAIM_STALE', 409)
+                    raise MemberBenefitsError('商品受理说明或账号已变化，请重新选择商品。', 'MEMBER_CLAIM_STALE', 409)
                 token = session.headers['phone']
                 operation['sent_at'] = time.monotonic()
                 try:
-                    self._request(session, 'POST', _s().CAMPUS_SMS, json={
-                        'receivers': token, 'skuId': _s()._market_encrypt(f'{sku_id}_{time.time_ns() // 1_000_000}', b'72fc912ce498430d'),
-                        'member': True, 'businessChannelCode': _s().CAMPUS_CHANNEL,
+                    self._request(session, 'POST', CAMPUS_SMS, json={
+                        'receivers': token, 'skuId': _market_encrypt(f'{sku_id}_{time.time_ns() // 1_000_000}', b'72fc912ce498430d'),
+                        'member': True, 'businessChannelCode': CAMPUS_CHANNEL,
                     })
-                except _s().MemberBenefitsError as error:
+                except MemberBenefitsError as error:
                     if error.code == 'MEMBER_SESSION_EXPIRED':
                         self.cache.invalidate(session)
                     raise
@@ -176,12 +190,12 @@ class CampusMixin:
         else:
             records.pop(result_key, None)
         if self.claim_storage:
-            self.claim_storage.save_activity_data(_s().CAMPUS_CLAIMS, records)
+            self.claim_storage.save_activity_data(CAMPUS_CLAIMS, records)
         self.campus_results = records
 
     def campus_claim(self, login_id, operation_id, sms_code, *, resume=False):
         if not resume and not re.fullmatch(r'(?:[0-9]{4}|[0-9]{6})', sms_code):
-            raise _s().MemberBenefitsError('请输入短信里的 4 位或 6 位验证码。', 'MEMBER_SMS_FORMAT', 400)
+            raise MemberBenefitsError('请输入短信里的 4 位或 6 位验证码。', 'MEMBER_SMS_FORMAT', 400)
         snapshot = self.credentials(login_id)
         with self.claim_lock:
             operation = next((op for key, op in self.campus_operations.items()
@@ -190,12 +204,12 @@ class CampusMixin:
             if (operation.get('id') != operation_id or operation.get('state') != ('verification' if resume else 'sent')
                     or operation.get('period') != self._starbucks_period()
                     or not snapshot or operation['phone'] != snapshot['phone']):
-                raise _s().MemberBenefitsError('当前福袋验证不可继续，请重新获取验证码。', 'MEMBER_CLAIM_STALE', 409)
-            encrypted_sms = operation.pop('verification_sms') if resume else _s()._market_encrypt(sms_code, b'a4jdiq597p3gls0r')
+                raise MemberBenefitsError('当前福袋验证不可继续，请重新获取验证码。', 'MEMBER_CLAIM_STALE', 409)
+            encrypted_sms = operation.pop('verification_sms') if resume else _market_encrypt(sms_code, b'a4jdiq597p3gls0r')
             operation['state'] = 'submitting'
         preparation = operation['preparation']
         member_id = preparation.member_id
-        platinum = member_id == _s().PLATINUM_MEMBER
+        platinum = member_id == PLATINUM_MEMBER
         state = ''
         claimed = None
         retain_sms = False
@@ -210,9 +224,9 @@ class CampusMixin:
                 attempt_recorded = True
 
         try:
-            entry = _s().PLATINUM_ENTRY if platinum else _s().CAMPUS_ENTRY + '&memberId=' + _s().CAMPUS_MEMBER
+            entry = PLATINUM_ENTRY if platinum else CAMPUS_ENTRY + '&memberId=' + CAMPUS_MEMBER
             with self.session_factory() as session:
-                session.headers.update({'User-Agent': APP_UA, 'Origin': _s().ORIGIN, 'Referer': entry,
+                session.headers.update({'User-Agent': APP_UA, 'Origin': ORIGIN, 'Referer': entry,
                                         'Accept': 'application/json', 'phone': operation['token']})
                 for cookie in operation['cookies']:
                     session.cookies.jar.set_cookie(cookie)
@@ -227,31 +241,31 @@ class CampusMixin:
                         return {'state': state, 'claimed': True, 'status_label': '已领取',
                                 'message': '官方已确认领取成功。'}
                     if self._campus_agreement(detail, reminder) != preparation.agreement or binding != preparation.binding:
-                        raise _s().MemberBenefitsError('商品受理说明或到账账号已变化，请重新选择商品。', 'MEMBER_CLAIM_STALE', 409)
-                order = {'skuId': int(operation['sku_id']), 'activityId': int(_s().PLATINUM_ACTIVITY if platinum else _s().CAMPUS_ACTIVITY),
-                         'channelCode': _s().CAMPUS_CHANNEL, 'selfChannelCode': _s().CAMPUS_CHANNEL,
+                        raise MemberBenefitsError('商品受理说明或到账账号已变化，请重新选择商品。', 'MEMBER_CLAIM_STALE', 409)
+                order = {'skuId': int(operation['sku_id']), 'activityId': int(PLATINUM_ACTIVITY if platinum else CAMPUS_ACTIVITY),
+                         'channelCode': CAMPUS_CHANNEL, 'selfChannelCode': CAMPUS_CHANNEL,
                          'smsCode': encrypted_sms, 'dealType': 0,
-                         'referer': _s().PLATINUM_PAGE if platinum else _s().CAMPUS_PAGE, 'receipt': True, 'faultyReceipt': True}
+                         'referer': PLATINUM_PAGE if platinum else CAMPUS_PAGE, 'receipt': True, 'faultyReceipt': True}
                 if platinum:
                     order['memberId'] = member_id
                     if operation['rule_code']:
                         order['ruleCode'] = operation['rule_code']
                 try:
                     risk = self._campus_device(session, order, record_order_attempt, login_id=login_id)
-                except _s().MemberBenefitsError as error:
+                except MemberBenefitsError as error:
                     if state:
                         raise
                     if error.code == 'MEMBER_SESSION_EXPIRED':
                         self.cache.invalidate(session)
                         raise
                     retain_sms = True
-                    raise _s().MemberBenefitsError(f'设备校验未完成，尚未提交领取。{error}',
+                    raise MemberBenefitsError(f'设备校验未完成，尚未提交领取。{error}',
                                               'MEMBER_CAMPUS_DEVICE_UNAVAILABLE', error.status) from error
                 operation['cookies'] = tuple(copy(cookie) for cookie in session.cookies.jar)
                 try:
                     response = risk['order']
-                    self._official_result(_s().CAMPUS_ORDER, response['status'], response['body'])
-                except _s().MemberBenefitsError as error:
+                    self._official_result(CAMPUS_ORDER, response['status'], response['body'])
+                except MemberBenefitsError as error:
                     if error.code == 'MEMBER_SESSION_EXPIRED':
                         self.cache.invalidate(session)
                     raise
@@ -261,9 +275,9 @@ class CampusMixin:
                     if benefit and operation['sku_id'] in benefit['_source']['ordered_ids']:
                         claimed = True
                         state = 'claimed'
-                except _s().MemberBenefitsError:
+                except MemberBenefitsError:
                     pass  # The order was accepted. A later overview read can confirm it.
-        except _s().MemberBenefitsError as error:
+        except MemberBenefitsError as error:
             if not state or error.code in ('MEMBER_SMS_INVALID', 'MEMBER_CLAIM_REJECTED', 'MEMBER_VERIFICATION',
                                           'MEMBER_CAMPUS_DEVICE_REFUSED', 'MEMBER_RATE_LIMIT', 'MEMBER_SESSION_EXPIRED'):
                 state = ''
@@ -273,7 +287,7 @@ class CampusMixin:
                 raise
             if error.code == 'MEMBER_CLAIM_PENDING':
                 raise
-            raise _s().MemberBenefitsError('未收到官方领取结果，请刷新查看状态。', 'MEMBER_CLAIM_PENDING', 409) from error
+            raise MemberBenefitsError('未收到官方领取结果，请刷新查看状态。', 'MEMBER_CLAIM_PENDING', 409) from error
         finally:
             with self.claim_lock:
                 operation['state'] = state or ('verification' if verification_pending else 'sent' if retain_sms else 'failed')

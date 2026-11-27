@@ -9,7 +9,7 @@ export interface AccountPublic {
   name: string;
   phone_masked: string;
   logged_in: boolean;
-  created_at?: string;
+  created_at?: number;
   status: AccountStatus;
   checked_at?: number | string | null;
   message?: string;

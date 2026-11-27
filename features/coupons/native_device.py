@@ -28,7 +28,16 @@ CLIENT_CONTEXT={'version_name':APP_CLIENT_VERSION_NAME,'version_code':APP_CLIENT
 class NativeRechargeDevices:
     def __init__(self,credentials,storage=None,clock=time.time):
         self.credentials,self.storage,self.clock=credentials,storage,clock
-        self.records=(storage.load_activity_data(SCOPE)or{})if storage else{}
+        self.load_error=''
+        self.records={}
+        if storage is not None:
+            try:
+                saved=storage.load_activity_data(SCOPE)
+                if saved is not None and not isinstance(saved,dict):
+                    raise ValueError('充值原生设备凭据格式无效，已保留原数据库。')
+                self.records=saved or {}
+            except (LoginStorageError,ValueError) as error:
+                self.load_error=str(error)
         self.lock=RLock();self.pending={};self.generation={};self.ignore_cookie=set()
         self.legacy=RechargeDevices(storage,clock)
 
@@ -36,6 +45,8 @@ class NativeRechargeDevices:
         with self.lock:
             if self.generation.get(login_id,0)!=generation:
                 raise RechargeDeviceError('充值设备准备已取消。','RISK_PREPARATION_CANCELLED',409)
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
             updated={**self.records,login_id:record}
             if self.storage:
                 try:self.storage.save_activity_data(SCOPE,updated)
@@ -139,6 +150,8 @@ class NativeRechargeDevices:
         with self.lock:
             self.generation[login_id]=self.generation.get(login_id,0)+1
             self.pending.pop(login_id,None);self.ignore_cookie.add(login_id)
+            if self.load_error:
+                raise LoginStorageError(self.load_error)
             updated={key:value for key,value in self.records.items()if key!=login_id}
             if self.storage:self.storage.save_activity_data(SCOPE,updated)
             self.records=updated

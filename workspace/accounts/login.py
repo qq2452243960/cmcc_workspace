@@ -6,7 +6,7 @@ initialization, SMS, OTP login and Cookie-to-Lingxi exchange are live verified.
 from __future__ import annotations
 
 import base64
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -204,6 +204,18 @@ class AppLoginSession:
             value.update(appKey="00000159", baseFrameVersion="0.0.1", componentID="BI2021SA000055", componentVersion="2.0.0")
         return value
 
+    @contextmanager
+    def _scoped_transport(self):
+        if self.transport is not None:
+            yield self.transport
+            return
+        with requests.Session() as session:
+            self.transport = session
+            try:
+                yield session
+            finally:
+                self.transport = None
+
     def call(self, path: str, body: dict) -> tuple[int, dict, dict]:
         url = self.gateway_host + path
         data, headers = wire_request(url, self.envelope(body, login_component="/LN/" in path), xk=self.xk, cookie=self.cookie, version=self.request_version)
@@ -256,6 +268,10 @@ class AppLoginSession:
         finally:
             if authenticated_cookie:
                 self.cookie = authenticated_cookie
+            cookies = getattr(self.transport, "cookies", None)
+            clear = getattr(cookies, "clear", None)
+            if callable(clear):
+                clear()
         self.require_success(value, "初始化")
         body = value.get("rspBody") or {}
         if isinstance(body, str):
@@ -275,20 +291,25 @@ class AppLoginSession:
         """
         if not self.cookie or not self.phone:
             raise AppCredentialError('账号缺少 APP 凭据，请重新验证。', login_required=True)
-        if self.xk == 'null' or not self.xk:
-            self.initialize()
-        _, value, _ = self.call(REFRESH_PATH, {'cellNum':self.phone})
-        code = str(value.get('retCode','unknown'))
-        if code == '410000' or force_identity and code == '000000':
-            if not self.refresh_token:
-                message = '账号缺少身份续期凭据，请重新验证一次。' if force_identity and code == '000000' else '旧 APP 会话已超时，且旧版记录缺少续期凭据，请重新验证一次。'
-                raise AppCredentialError(message, code=code, login_required=True)
-            _, value, _ = self.call(AUTH_REFRESH_PATH, {
-                'cellNum':encrypt_phone(self.phone), 'imei':'', 'devToken':'', 'sendSmsFlag':'0',
-                'loginType':'80028' if 'sessiontype=' in self.cookie.lower() else '60028',
-                'refreshToken':self.refresh_token, 'pageUrl':'ZF10000', 'channelId':'1', 'reqSource':'appStart',
-            })
+        with self._scoped_transport() as client:
+            if self.xk == 'null' or not self.xk:
+                self.initialize()
+            _, value, _ = self.call(REFRESH_PATH, {'cellNum':self.phone})
             code = str(value.get('retCode','unknown'))
+            if code == '410000' or force_identity and code == '000000':
+                if not self.refresh_token:
+                    message = '账号缺少身份续期凭据，请重新验证一次。' if force_identity and code == '000000' else '旧 APP 会话已超时，且旧版记录缺少续期凭据，请重新验证一次。'
+                    raise AppCredentialError(message, code=code, login_required=True)
+                cookies = getattr(client, "cookies", None)
+                clear = getattr(cookies, "clear", None)
+                if callable(clear):
+                    clear()
+                _, value, _ = self.call(AUTH_REFRESH_PATH, {
+                    'cellNum':encrypt_phone(self.phone), 'imei':'', 'devToken':'', 'sendSmsFlag':'0',
+                    'loginType':'80028' if 'sessiontype=' in self.cookie.lower() else '60028',
+                    'refreshToken':self.refresh_token, 'pageUrl':'ZF10000', 'channelId':'1', 'reqSource':'appStart',
+                })
+                code = str(value.get('retCode','unknown'))
         if code != '000000':
             required = code in {'410000','420000','400007','220230','214265','214100','214101','214102'}
             safe_code = code if re.fullmatch(r'[A-Za-z0-9_-]{1,32}',code) else 'unknown'
@@ -348,9 +369,10 @@ class AppLoginSession:
         self.slider_required = False
         self.slider_challenge_id = ''
         self.slider_login_body = {}
-        if not self.initialized_at or time.monotonic() - self.initialized_at > 600:
-            self.initialize()
-        _, value, _ = self.call(SEND_SMS_PATH, {"cellNum": phone, "pageUrl": "LL0001", "channelId": "1"})
+        with self._scoped_transport():
+            if not self.initialized_at or time.monotonic() - self.initialized_at > 600:
+                self.initialize()
+            _, value, _ = self.call(SEND_SMS_PATH, {"cellNum": phone, "pageUrl": "LL0001", "channelId": "1"})
         self.require_success(value, "发送验证码")
         self.phone = phone
         self.sms_request_id = secrets.token_urlsafe(18)

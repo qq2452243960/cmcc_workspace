@@ -1,15 +1,15 @@
 from __future__ import annotations
 
+import hmac
 import json
-import os
+import logging
 import secrets
 import re
 import time
 from pathlib import Path
 from threading import Lock, RLock
-from urllib.parse import urlsplit
 
-from flask import Flask, Response, jsonify, render_template, request, session, stream_with_context, send_from_directory
+from flask import Flask, Response, jsonify, request, session, stream_with_context, send_from_directory
 from workspace.http_transport import RequestException
 
 from features.lingxi.client import Account, LingxiError, chat, exchange_cookie, verify_token
@@ -20,7 +20,7 @@ from features.information import register_information
 from features.mobile_rights import register_mobile_rights
 from features.member_benefits.service import register_member_benefits
 from features.net_age.service import register_net_age
-from recharge.cmcc import ActivityError
+from recharge.cmcc import ActivityError, forget_device_state
 from features.lingxi.scheduler import LingxiScheduler, TaskError
 from features.checkin.beans import CheckinBeans
 from features.checkin.client import CheckinError, CheckinClient
@@ -34,6 +34,7 @@ from features.star_day.scheduler import StarDayScheduler
 from workspace.accounts.credentials import CredentialCache
 from workspace.platform_manager import PACKAGE_UPLOAD_PATH, PlatformManager
 from workspace.feature_control import FeatureControl
+from workspace.feature_runtime import create_regular_executor, regular_executor_scope
 import activities
 from features.coupons.client import CouponError, SORTS as COUPON_SORTS
 from features.coupons.use import CouponUseManager
@@ -65,6 +66,9 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     lingxi_auth_locks = {}
     login_flows: dict[str, AppLoginSession] = {}
     database = DatabaseLoginStorage(database_path) if database_path is not None else None
+    app.extensions['database'] = database
+    regular_executor = create_regular_executor()
+    app.extensions['regular_executor'] = regular_executor
     features = FeatureControl(app, database)
     access_security = register_access(app, database)
     network = register_network(app, database)
@@ -76,6 +80,15 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     app.extensions["lingxi_accounts"] = accounts
     app.extensions['unified_logins'] = unified
     app.extensions['lingxi_chat_states'] = chat_states
+
+    class _AccountsView:
+        def __init__(self, provider):
+            self._provider = provider
+        @property
+        def load_error(self):
+            return unified.load_error
+        def __call__(self):
+            return self._provider()
 
     def shared_credentials(login_id):
         # Business consumers never acquire a phone lock while holding their
@@ -125,6 +138,7 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         return (app.extensions['services_queries'].cancellations.busy_login(login_id)
                 or app.extensions['net_age'].busy_login(login_id)
                 or app.extensions['member_benefits'].busy_login(login_id)
+                or app.extensions['mobile_rights'].verification_busy(login_id)
                 or coupon_uses.busy_login(login_id, discard_previews=relogin))
 
     def refresh_app_credentials(saved, *, force=False, expired_cookie=None):
@@ -262,17 +276,52 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
             accounts_seen[sid] = time.monotonic()
             return accounts[sid]
 
+    CSRF_EXEMPT_DESKTOP_PATHS = frozenset(('/_desktop/open', '/_desktop/quit'))
+    CSRF_EXEMPT_PREFIXES = ('/coupon-verification/', '/login-verification/')
+
+    def workspace_csrf_token():
+        token = session.get('workspace_csrf_token')
+        if not isinstance(token, str) or not token:
+            token = secrets.token_urlsafe(32)
+            session['workspace_csrf_token'] = token
+        return token
+
+    app.add_template_global(workspace_csrf_token, name='workspace_csrf_token')
+    app.add_template_global(workspace_csrf_token, name='csrf_token')
+
+    @app.get('/api/csrf')
+    def workspace_csrf():
+        response = jsonify(csrf_token=workspace_csrf_token())
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
     @app.before_request
     def local_network_access():
+        origin = request.headers.get("Origin")
+        expected_origin = request.host_url.rstrip("/")
+        if origin and origin.rstrip("/") != expected_origin:
+            return jsonify(error="请求来源不正确。"), 403
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            csrf_exempt = (
+                (request.method == "POST" and request.path in CSRF_EXEMPT_DESKTOP_PATHS)
+                or request.path.startswith(CSRF_EXEMPT_PREFIXES)
+            )
+            if not csrf_exempt:
+                expected_csrf = session.get("workspace_csrf_token", "")
+                provided_csrf = request.headers.get("X-CSRF-Token", "")
+                if (
+                    not isinstance(expected_csrf, str)
+                    or not expected_csrf
+                    or not provided_csrf
+                    or not hmac.compare_digest(expected_csrf, provided_csrf)
+                ):
+                    return jsonify(error="页面安全校验已过期，请重试。", code="CSRF_REJECTED"), 403
         if request.method == "POST":
-            origin = request.headers.get("Origin")
-            if origin and urlsplit(origin).netloc != request.host:
-                return jsonify(error="请求来源不正确。"), 403
             if request.path == PACKAGE_UPLOAD_PATH:
-                if not origin or origin != request.host_url.rstrip('/'):
+                if not origin or origin.rstrip("/") != expected_origin:
                     return jsonify(error="请求来源不正确。"), 403
                 return None  # The local package endpoint accepts a bounded ZIP body.
-            if request.path.startswith(('/coupon-verification/', '/login-verification/')):
+            if request.path.startswith(CSRF_EXEMPT_PREFIXES):
                 return None  # The fixed verification gateway validates its SDK form bodies.
             if not request.is_json:
                 return jsonify(error="请使用 JSON 请求。"), 415
@@ -288,10 +337,19 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
             "default-src 'self'; script-src 'self'; style-src 'self'; "
             "connect-src 'self'; img-src 'self' data: https:; frame-ancestors 'none'"
         )
-        if request.path in ('/static/coupon-captcha.html', '/static/login-captcha.html'):
+        if request.path.startswith(CSRF_EXEMPT_PREFIXES):
+            response.headers['Content-Security-Policy'] = (
+                "default-src 'none'; sandbox; frame-ancestors 'none'"
+            )
+        elif request.path in ('/static/coupon-captcha.html', '/static/login-captcha.html'):
             response.headers['Content-Security-Policy'] = (
                 "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                 "connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'self'"
+            )
+        elif request.path == '/static/coupon-risk.html':
+            response.headers['Content-Security-Policy'] = (
+                "default-src 'none'; script-src 'self' 'sha256-jaXSMZkH6ElxynB94tatvuV5ECHT5Cc1Pbwl6nn3qK8='; "
+                "connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; object-src 'none'"
             )
         apply_ui_response_headers(response)
         return response
@@ -771,6 +829,8 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     @app.post("/api/login/sms")
     @app.post('/api/logins/relogin/sms')
     def send_login_sms():
+        if unified.load_error:
+            raise LoginStorageError(unified.load_error)
         value = request.get_json(silent=True)
         relogin = request.path == '/api/logins/relogin/sms'
         target = unified.get_id(value.get('id')) if relogin else None
@@ -780,44 +840,62 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         if not relogin and (not isinstance(phone, str) or not re.fullmatch(r'1[3-9][0-9]{9}', phone)):
             return jsonify(error='请输入正确的 11 位手机号。'), 400
         manage = request.path.startswith('/api/logins/')
+        force = value.get('force') is True
+        request_id = value.get('sms_request_id')
+        want_resend = value.get('resend') is True
         current = account()
         flow = None
         held_lock = login_operation_lock(current, manage)
         if not held_lock.acquire(blocking=False):
             return jsonify(error="正在登录或接收回复，请稍候。"), 409
         try:
+            status_code = 200
             with unified.phone_lock(phone):
                 saved = unified.get(phone)
                 if relogin and saved is not target:
-                    return jsonify(error='账号已退出，请重新添加账号。'), 404
-                reauthenticate = saved and (saved.status == 'login_required' or relogin and value.get('force') is True)
-                if saved and app_verification_busy(saved.id, relogin=bool(relogin and reauthenticate)):
-                    return jsonify(error='该账号正在用券或业务退订验证中，请完成后再重新登录。', code='ACCOUNT_BUSY'), 409
-                if saved and not reauthenticate:
-                    try:
-                        current = reuse_login(current, saved, activate=not manage)
-                        return jsonify(reused=True, account=saved.public()) if manage else jsonify(reused=True, **current.status())
-                    except LingxiError as exc:
-                        raise
-                    except AppCredentialError as exc:
-                        if not exc.login_required:
-                            raise
-                with unified.lock:
-                    flow = unified.pending.get(phone)
-                if flow is None or time.monotonic() - flow.sms_sent_at >= SMS_VALID_SECONDS:
-                    device_id = flow.device_id if flow is not None else saved.app_context.get('device_id') if saved else None
-                    flow = AppLoginSession()
-                    if device_id:
-                        flow.device_id = device_id
-                    with unified.lock:
-                        unified.pending[phone] = flow
-                with accounts_lock:
-                    login_flows[session['sid']] = flow
-                request_id = value.get('sms_request_id')
-                resend = value.get('resend') is True and (request_id is None or request_id == flow.sms_request_id)
-                if flow.phone == phone and not resend:
-                    return jsonify(**flow.sms_status(reused=True))
-                return jsonify(**flow.send_sms(phone))
+                    response_payload, status_code = {'error': '账号已退出，请重新添加账号。'}, 404
+                else:
+                    reauthenticate = saved and (saved.status == 'login_required' or relogin and force)
+                    if saved and app_verification_busy(saved.id, relogin=bool(relogin and reauthenticate)):
+                        response_payload, status_code = {
+                            'error': '该账号正在用券或业务退订验证中，请完成后再重新登录。',
+                            'code': 'ACCOUNT_BUSY',
+                        }, 409
+                    else:
+                        reused_payload = None
+                        if saved and not reauthenticate:
+                            try:
+                                current = reuse_login(current, saved, activate=not manage)
+                                reused_payload = (
+                                    {'reused': True, 'account': saved.public()}
+                                    if manage
+                                    else {'reused': True, **current.status()}
+                                )
+                            except LingxiError as exc:
+                                raise
+                            except AppCredentialError as exc:
+                                if not exc.login_required:
+                                    raise
+                        if reused_payload is not None:
+                            response_payload = reused_payload
+                        else:
+                            with unified.lock:
+                                flow = unified.pending.get(phone)
+                            if flow is None or time.monotonic() - flow.sms_sent_at >= SMS_VALID_SECONDS:
+                                device_id = flow.device_id if flow is not None else saved.app_context.get('device_id') if saved else None
+                                flow = AppLoginSession()
+                                if device_id:
+                                    flow.device_id = device_id
+                                with unified.lock:
+                                    unified.pending[phone] = flow
+                            with accounts_lock:
+                                login_flows[session['sid']] = flow
+                            resend = want_resend and (request_id is None or request_id == flow.sms_request_id)
+                            if flow.phone == phone and not resend:
+                                response_payload = flow.sms_status(reused=True)
+                            else:
+                                response_payload = flow.send_sms(phone)
+            return jsonify(**response_payload), status_code
         except AppLoginError as exc:
             return jsonify(error=str(exc), code=exc.code, retry_after=exc.retry_after), 400
         except LingxiError as exc:
@@ -831,6 +909,8 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     @app.post("/api/login")
     @app.post('/api/logins/relogin')
     def login():
+        if unified.load_error:
+            raise LoginStorageError(unified.load_error)
         app_login_complete = False
         value = request.get_json(silent=True)
         relogin = request.path == '/api/logins/relogin'
@@ -843,53 +923,66 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         name = '' if relogin else value.get('name','')
         if not isinstance(name, str) or len(name.strip()) > 40:
             return jsonify(error="账号备注最多 40 个字。"), 400
+        stripped_name = name.strip()
         manage = request.path.startswith('/api/logins/')
+        force = value.get('force') is True
+        request_id = value.get('sms_request_id')
+        captcha = ({'risk_token': value.get('risk_token', ''), 'challenge_id': value.get('challenge_id', '')}
+                   if 'risk_token' in value or 'challenge_id' in value else {})
         current = account()
         held_lock = login_operation_lock(current, manage)
         if not held_lock.acquire(blocking=False):
             return jsonify(error="正在登录或接收回复，请稍候。"), 409
         try:
+            restored_id = None
+            error_result = None
             with unified.phone_lock(phone):
                 saved = unified.get(phone)
                 if relogin and saved is not target:
-                    return jsonify(error='账号已退出，请重新添加账号。'), 404
-                reauthenticate = saved and (saved.status == 'login_required' or relogin and value.get('force') is True)
-                if saved and app_verification_busy(saved.id, relogin=bool(relogin and reauthenticate)):
-                    return jsonify(error='该账号正在用券或业务退订验证中，请完成后再重新登录。', code='ACCOUNT_BUSY'), 409
-                if saved and not reauthenticate:
-                    current = reuse_login(current, saved, activate=not manage)
+                    error_result = ({'error': '账号已退出，请重新添加账号。'}, 404)
                 else:
-                    with unified.lock:
-                        pending = unified.pending.get(phone)
-                    request_id = value.get('sms_request_id')
-                    if request_id is not None and (pending is None or request_id != pending.sms_request_id):
-                        latest = (pending.sms_status(reused=True) if pending is not None and pending.phone == phone
-                                  and time.monotonic() - pending.sms_sent_at < SMS_VALID_SECONDS else None)
-                        message = '验证码已更新，请填写最近收到的验证码。' if latest else '本次验证码已失效，请重新获取。'
-                        return jsonify(error=message, code='SMS_FLOW_CHANGED', sms=latest), 409
-                    flow = pending if pending is not None else login_flow()
-                    captcha = ({'risk_token': value.get('risk_token', ''), 'challenge_id': value.get('challenge_id', '')}
-                               if 'risk_token' in value or 'challenge_id' in value else {})
-                    cookie = flow.login(phone, code, **captcha)
-                    app_login_complete = True
-                    token = ''
-                    if features.enabled('lingxi'):
-                        from workspace.feature_runtime import FeatureLease, feature_scope
-                        with feature_scope(FeatureLease(features, 'lingxi')):
-                            token = exchange_cookie(cookie)
-                            verify_token(token)
-                    profile = dict(flow.user_info) if isinstance(flow.user_info, dict) else {}
-                    context = flow.export_context()
-                    saved = unified.remember(phone, cookie, profile, token, name.strip(),
-                                             app_context=context if isinstance(context,dict) else None)
-                    app.extensions['session_maintenance'].due.pop(saved.id, None)
-                    platforms.login_restored(saved.id)
-                    if restored := app.extensions.get('net_age_surprise_login_restored'):
-                        restored(saved.id)
-                    if not manage:
-                        current = apply_login(current, saved)
+                    reauthenticate = saved and (saved.status == 'login_required' or relogin and force)
+                    if saved and app_verification_busy(saved.id, relogin=bool(relogin and reauthenticate)):
+                        error_result = ({
+                            'error': '该账号正在用券或业务退订验证中，请完成后再重新登录。',
+                            'code': 'ACCOUNT_BUSY',
+                        }, 409)
+                    elif saved and not reauthenticate:
+                        current = reuse_login(current, saved, activate=not manage)
+                    else:
+                        with unified.lock:
+                            pending = unified.pending.get(phone)
+                        if request_id is not None and (pending is None or request_id != pending.sms_request_id):
+                            latest = (pending.sms_status(reused=True) if pending is not None and pending.phone == phone
+                                      and time.monotonic() - pending.sms_sent_at < SMS_VALID_SECONDS else None)
+                            message = '验证码已更新，请填写最近收到的验证码。' if latest else '本次验证码已失效，请重新获取。'
+                            error_result = ({'error': message, 'code': 'SMS_FLOW_CHANGED', 'sms': latest}, 409)
+                        else:
+                            flow = pending if pending is not None else login_flow()
+                            cookie = flow.login(phone, code, **captcha)
+                            app_login_complete = True
+                            token = ''
+                            if features.enabled('lingxi'):
+                                from workspace.feature_runtime import FeatureLease, feature_scope
+                                with feature_scope(FeatureLease(features, 'lingxi')):
+                                    token = exchange_cookie(cookie)
+                                    verify_token(token)
+                            profile = dict(flow.user_info) if isinstance(flow.user_info, dict) else {}
+                            context = flow.export_context()
+                            saved = unified.remember(phone, cookie, profile, token, stripped_name,
+                                                     app_context=context if isinstance(context,dict) else None)
+                            app.extensions['session_maintenance'].due.pop(saved.id, None)
+                            restored_id = saved.id
+                            if not manage:
+                                current = apply_login(current, saved)
+            if error_result is not None:
+                return jsonify(**error_result[0]), error_result[1]
             with accounts_lock:
                 login_flows.pop(session["sid"], None)
+            if restored_id is not None:
+                platforms.login_restored(restored_id)
+                if restored := app.extensions.get('net_age_surprise_login_restored'):
+                    restored(restored_id)
             return jsonify(account=saved.public(), message='账号已重新登录，任务绑定和备注已保留' if relogin else '账号已加入共享账号池') if manage else jsonify(**current.status(), login_id=saved.id)
         except AppLoginError as exc:
             return jsonify(error=str(exc), code=exc.code, challenge=exc.challenge), 400
@@ -902,6 +995,8 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
 
     @app.post('/api/logins/rename')
     def rename_login():
+        if unified.load_error:
+            raise LoginStorageError(unified.load_error)
         data = request.get_json(silent=True) or {}
         saved = unified.get_id(data.get('id'))
         name = data.get('name', '')
@@ -919,11 +1014,10 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         if saved is None:
             return jsonify(error='账号已退出，请重新登录。'), 400
         try:
-            with unified.phone_lock(saved.phone):
-                if not features.enabled('lingxi'):
-                    refresh_app_credentials(saved,force=True)
-                ensure_token(saved,refresh=True)
-                restore_activity_sessions(saved)
+            if not features.enabled('lingxi'):
+                refresh_app_credentials(saved,force=True)
+            ensure_token(saved,refresh=True)
+            restore_activity_sessions(saved)
             return jsonify(account=saved.public(), message='登录态有效，关联活动会话已恢复')
         except (LingxiError,AppLoginError) as exc:
             return jsonify(error=str(exc)), 400
@@ -934,29 +1028,47 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
 
     def clear_login_states(phone):
         with unified.phone_lock(phone):
-            saved=unified.get(phone)
+            saved = unified.get(phone)
+            try:
+                if saved is not None:
+                    login_id = saved.id
+                    app.extensions['mobile_rights'].forget(login_id)
+                    app.extensions['member_benefits'].forget(login_id, phone=phone)
+                    app.extensions['net_age'].forget(login_id, phone=phone)
+                    app.extensions['net_age_surprise_scheduler'].forget(login_id)
+                    app.extensions['services_queries'].cancellations.forget(login_id)
+                    if 'partner_logins' in app.extensions:
+                        app.extensions['partner_logins'].forget(login_id)
+                    platforms.forget(login_id)
+                    star_scheduler.forget(login_id)
+                    monthly_scheduler.forget(login_id)
+                    checkin_scheduler.forget(login_id)
+                    checkin_beans.forget(login_id, phone=phone)
+                    lingxi_scheduler.cancel_login(login_id)
+                    coupon_uses.forget(login_id)
+                    if enable_recharge:
+                        continuous_checkin = recharge.extensions.get('continuous_checkin')
+                        if continuous_checkin is not None:
+                            continuous_checkin.forget(login_id)
+                    forget_device_state(database, phone, login_id=login_id)
+                    credential_cache.forget(login_id)
+                else:
+                    forget_device_state(database, phone)
+                unified.forget(phone)
+            except ActivityError:
+                raise
+            except LoginStorageError as exc:
+                raise ActivityError(str(exc), 'STORAGE_ERROR', 503) from exc
+            except Exception as exc:
+                if getattr(exc, 'status', None) == 409:
+                    code = getattr(exc, 'code', None)
+                    raise ActivityError(str(exc), code if isinstance(code, str) and code else 'ACCOUNT_BUSY', 409) from exc
+                raise
             if saved is not None:
-                login_id = saved.id
-                app.extensions['mobile_rights'].forget(login_id)
-                app.extensions['member_benefits'].forget(login_id)
-                app.extensions['net_age'].forget(login_id)
-                app.extensions['net_age_surprise_scheduler'].forget(login_id)
-                app.extensions['services_queries'].cancellations.forget(login_id)
-                if 'partner_logins' in app.extensions:
-                    app.extensions['partner_logins'].forget(login_id)
-                platforms.forget(login_id)
-                star_scheduler.forget(login_id)
-                monthly_scheduler.forget(login_id)
-                checkin_scheduler.forget(login_id)
-                checkin_beans.forget(login_id)
-                lingxi_scheduler.cancel_login(login_id)
-                coupon_uses.forget(login_id)
-                coupon_uses.reminders.forget(login_id)
-                coupon_uses.recharge_devices.forget(login_id)
-                credential_cache.forget(login_id)
                 with accounts_lock:
                     lingxi_auth_locks.pop(login_id, None)
-            unified.forget(phone)
+                    for key in [k for k in chat_states if k[1] == login_id]:
+                        chat_states.pop(key).clear()
         for logged in all_chat_accounts():
             if logged.app_phone == phone:
                 logged.clear()
@@ -976,29 +1088,77 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
             return '该账号正在执行每月话费券，请完成后退出。', 'ACCOUNT_BUSY'
         if checkin_scheduler.busy_login(saved.id):
             return '该账号正在签到或领取，请完成后退出。', 'ACCOUNT_BUSY'
+        if checkin_beans.busy_login(saved.id):
+            return '该账号正在执行 AI 豆任务，请完成后退出。', 'ACCOUNT_BUSY'
         if any(a.app_phone == saved.phone and a.lock.locked() for a in all_chat_accounts()):
             return '该账号正在接收回复，请稍后退出。', 'ACCOUNT_BUSY'
         return None
 
+    def forget_app_login(phone):
+        with unified.phone_lock(phone):
+            forget_locked_app_login(phone)
+
+    def forget_locked_app_login(phone):
+        saved = unified.get(phone)
+        if saved is not None:
+            busy = logout_busy_error(saved)
+            if busy is not None:
+                raise ActivityError(busy[0], busy[1], 409)
+        elif any(a.app_phone == phone and a.lock.locked() for a in all_chat_accounts()):
+            # The caller's own logout holds no account lock.
+            raise ActivityError('该账号正在接收回复或登录，请完成后退出。', 'ACCOUNT_BUSY', 409)
+        if not enable_recharge:
+            clear_login_states(phone)
+            return
+        manager = recharge.extensions['accounts']
+        scheduler = recharge.extensions['scheduler']
+        continuous_checkin = recharge.extensions.get('continuous_checkin')
+        linked = [a for a in manager.accounts.values() if saved and a.pool_login_id == saved.id
+                  or a.client.app_material and a.client.app_material.get('phone') == phone]
+        if any(scheduler.busy(a.id) for a in linked) or (
+                continuous_checkin is not None and saved is not None and saved.id in continuous_checkin.active):
+            raise ActivityError('请先停止该账号的活动任务，再退出统一登录。', 'JOB_RUNNING', 409)
+        held = []
+        try:
+            for linked_account in linked:
+                if not linked_account.client.operation_lock.acquire(blocking=False):
+                    raise ActivityError('该账号会话正在恢复或查询，请完成后退出。', 'ACCOUNT_BUSY', 409)
+                held.append(linked_account.client.operation_lock)
+            for linked_account in linked:
+                removing = linked_account.id != 'default' and len(manager.accounts) > 1
+                with scheduler.lock:
+                    managed_job = bool(scheduler.jobs.get(linked_account.id, {}).get('managed'))
+                if removing or managed_job:
+                    scheduler.remove(linked_account.id)
+                else:
+                    scheduler.cancel([linked_account.id])
+                linked_account.pool_login_id = ''
+                if removing:
+                    manager.remove(linked_account.id)
+                else:
+                    linked_account.client.logout()
+                    if linked_account.id == 'default':
+                        linked_account.name = '账号 1'
+                    manager.update(linked_account, {'authenticated': False, 'mode': 'none', 'phone': '', 'session_status': 'login_required'})
+            clear_login_states(phone)
+        except LoginStorageError as exc:
+            raise ActivityError(str(exc), 'STORAGE_ERROR', 503) from exc
+        finally:
+            for lock in reversed(held):
+                lock.release()
+
     @app.post('/api/logins/logout')
     def logout_managed_login():
+        if unified.load_error:
+            raise LoginStorageError(unified.load_error)
         data = request.get_json(silent=True) or {}
         saved = unified.get_id(data.get('id'))
         if saved is None:
             return jsonify(error='账号已退出。'), 400
-        if app.extensions['mobile_rights'].busy_login(saved.id):
-            return jsonify(error='该账号正在连接权益会话、领取权益或发送活动验证码，请完成后退出。'),409
-        if enable_recharge:
-            from recharge.cmcc import ActivityError
-            try:
-                forget_app_login(saved.phone)
-            except ActivityError as exc:
-                return jsonify(error=str(exc)), exc.status
-        else:
-            busy = logout_busy_error(saved)
-            if busy is not None:
-                return jsonify(error=busy[0], code=busy[1]), 409
-            clear_login_states(saved.phone)
+        try:
+            forget_app_login(saved.phone)
+        except ActivityError as exc:
+            return jsonify(error=str(exc), code=exc.code), exc.status
         return jsonify(accounts=unified.public())
 
     @app.post("/api/logout")
@@ -1007,24 +1167,12 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         if current.lock.locked():
             return jsonify(error="请先停止接收当前回复。"), 409
         if current.app_phone:
-            rights_saved=unified.get(current.app_phone)
-            if rights_saved is not None and app.extensions['mobile_rights'].busy_login(rights_saved.id):
-                return jsonify(error='该账号正在连接权益会话、领取权益或发送活动验证码，请完成后退出。'),409
-            if enable_recharge:
-                try:
-                    forget_app_login(current.app_phone)
-                except Exception as exc:
-                    from recharge.cmcc import ActivityError
-                    if isinstance(exc, ActivityError):
-                        return jsonify(error=str(exc)), exc.status
-                    raise
-            else:
-                saved = unified.get(current.app_phone)
-                if saved is not None:
-                    busy = logout_busy_error(saved)
-                    if busy is not None:
-                        return jsonify(error=busy[0], code=busy[1]), 409
-                clear_login_states(current.app_phone)
+            if unified.load_error:
+                raise LoginStorageError(unified.load_error)
+            try:
+                forget_app_login(current.app_phone)
+            except ActivityError as exc:
+                return jsonify(error=str(exc), code=exc.code), exc.status
         current.clear()
         with accounts_lock:
             login_flows.pop(session["sid"], None)
@@ -1047,9 +1195,11 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         if not isinstance(message, str) or not message.strip() or len(message) > 8000:
             return jsonify(error="请输入 1 到 8000 个字符的文字。"), 400
         current = request_chat_account()
-        if current is None or not current.auth_code and not unified.get(current.app_phone):
+        if current is None:
             return jsonify(error="请先输入手机号和验证码登录。"), 401
         saved = unified.get(current.app_phone) if current.app_phone else None
+        if not current.auth_code and saved is None:
+            return jsonify(error="请先输入手机号和验证码登录。"), 401
         if saved:
             try:
                 with unified.phone_lock(saved.phone):
@@ -1087,55 +1237,6 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         from werkzeug.middleware.dispatcher import DispatcherMiddleware
         from recharge.app import create_app as create_recharge_app
         from recharge.accounts import AccountManager
-        from recharge.cmcc import ROOT as RECHARGE_ROOT
-
-        def forget_app_login(phone):
-            with unified.phone_lock(phone):
-                forget_locked_app_login(phone)
-
-        def forget_locked_app_login(phone):
-            from recharge.cmcc import ActivityError
-            saved = unified.get(phone)
-            if saved is not None and app.extensions['mobile_rights'].busy_login(saved.id):
-                raise ActivityError('该账号正在连接权益会话、领取权益或发送活动验证码，请完成后退出。','ACCOUNT_BUSY',409)
-            if saved is not None and app_verification_busy(saved.id):
-                raise ActivityError('该账号正在用券或业务退订验证中，请完成后退出。', 'ACCOUNT_BUSY', 409)
-            if saved is not None and platforms.busy_login(saved.id):
-                raise ActivityError('该账号正在执行活动或短信验证，请完成后退出。', 'ACCOUNT_BUSY', 409)
-            if saved is not None and star_scheduler.busy_login(saved.id):
-                raise StarDayError('该账号正在执行星动日任务，请完成后退出。', 'ACCOUNT_BUSY', 409)
-            if saved is not None and monthly_scheduler.busy_login(saved.id):
-                raise MonthlyTaskError('该账号正在执行每月话费券，请完成后退出。', 409)
-            if saved is not None and checkin_scheduler.busy_login(saved.id):
-                raise CheckinTaskError('该账号正在签到或领取，请完成后退出。', 409)
-            if saved is not None and app.extensions['net_age_surprise_scheduler'].busy_login(saved.id):
-                raise ActivityError('该账号正在执行网龄惊喜盲盒任务，请完成后退出。', 'ACCOUNT_BUSY', 409)
-            with accounts_lock:
-                if any(a.app_phone == phone and a.lock.locked() for a in all_chat_accounts()):
-                    # The caller's own logout holds no account lock.
-                    raise ActivityError('该账号正在接收回复或登录，请完成后退出。', 'ACCOUNT_BUSY', 409)
-            manager = recharge.extensions['accounts']
-            scheduler = recharge.extensions['scheduler']
-            saved = unified.get(phone)
-            linked = [a for a in manager.accounts.values() if saved and a.pool_login_id == saved.id
-                      or a.client.app_material and a.client.app_material.get('phone') == phone]
-            if any(scheduler.busy(a.id) for a in linked):
-                raise ActivityError('请先停止该账号的活动任务，再退出统一登录。', 'JOB_RUNNING', 409)
-            held = []
-            try:
-                for linked_account in linked:
-                    if not linked_account.client.operation_lock.acquire(blocking=False):
-                        raise ActivityError('该账号会话正在恢复或查询，请完成后退出。', 'ACCOUNT_BUSY', 409)
-                    held.append(linked_account.client.operation_lock)
-                for linked_account in linked:
-                    scheduler.cancel([linked_account.id])
-                    linked_account.client.logout()
-                    linked_account.pool_login_id = ''
-                    manager.update(linked_account, {'authenticated': False, 'mode': 'none', 'phone': '', 'session_status':'login_required'})
-                clear_login_states(phone)
-            finally:
-                for lock in reversed(held):
-                    lock.release()
 
         def current_app_login(login_id=None):
             if login_id:
@@ -1174,8 +1275,9 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
 
         recharge = create_recharge_app(manager=recharge_manager, scheduler=recharge_scheduler,
                                       app_login_provider=current_app_login, app_logout_provider=forget_app_login,
-                                      app_accounts_provider=unified.public, app_credentials_provider=shared_credentials,credential_cache=credential_cache,
-                                      app_prepare_provider=prepare_recharge_account)
+                                      app_accounts_provider=_AccountsView(unified.public), app_credentials_provider=shared_credentials,credential_cache=credential_cache,
+                                      app_prepare_provider=prepare_recharge_account,
+                                      regular_executor=regular_executor)
         recharge.config.update(SESSION_COOKIE_NAME='recharge_session', SESSION_COOKIE_PATH='/recharge', WORKSPACE_ACCESS_GUARDED=True)
         app.extensions['recharge_app'] = recharge
         features.install_gate(recharge, fixed_id='recharge')
@@ -1186,7 +1288,6 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     def restore_activity_sessions(saved):
         if not enable_recharge or not features.enabled('recharge'):
             return
-        from recharge.cmcc import ActivityError
         manager, scheduler = recharge.extensions['accounts'], recharge.extensions['scheduler']
         for linked in list(manager.accounts.values()):
             if linked.pool_login_id != saved.id:
@@ -1218,7 +1319,6 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
                 linked.client.operation_lock.release()
 
     def maintain_login(saved):
-        from recharge.cmcc import ActivityError
         with unified.phone_lock(saved.phone):
             if unified.get(saved.phone) is not saved:
                 return True
@@ -1231,6 +1331,8 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
             if checkin_scheduler.busy_login(saved.id):
                 return False
             if monthly_scheduler.busy_login(saved.id):
+                return False
+            if app.extensions['mobile_rights'].busy_login(saved.id):
                 return False
             if app_verification_busy(saved.id):
                 return False
@@ -1341,15 +1443,6 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
                 raise CheckinError('APP 及签到活动均需要恢复登录，请在账号管理验证。', 'APP_LOGIN_REQUIRED', 401)
             return snapshot
 
-    class _AccountsView:
-        def __init__(self, provider):
-            self._provider = provider
-        @property
-        def load_error(self):
-            return unified.load_error
-        def __call__(self):
-            return self._provider()
-
     def _checkin_accounts():
         result = unified.public()
         for item in result:
@@ -1396,7 +1489,8 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
         migu_factory=lambda login_id: CheckinMigu(lambda:checkin_credentials(login_id), credential_cache),
         baidu_map_factory=lambda login_id: CheckinBaiduMap(lambda:checkin_credentials(login_id), credential_cache),
         taobao_factory=lambda login_id: CheckinTaobao(lambda:checkin_credentials(login_id), credential_cache),
-        cainiao_factory=lambda login_id: CheckinCainiao(lambda:checkin_credentials(login_id), credential_cache))
+        cainiao_factory=lambda login_id: CheckinCainiao(lambda:checkin_credentials(login_id), credential_cache),
+        executor=regular_executor)
     checkin_scheduler.beans = checkin_beans
     app.extensions['checkin_beans'] = checkin_beans
     from features.checkin.partner_logins import register_partner_logins
@@ -1429,7 +1523,8 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     monthly_accounts = _AccountsView(_monthly_accounts)
 
     monthly_scheduler = MonthlyCouponScheduler(monthly_credentials, monthly_accounts,
-        lambda provider,**kwargs:MonthlyCouponClient(provider,credential_cache=credential_cache,**kwargs),storage=database)
+        lambda provider,**kwargs:MonthlyCouponClient(provider,credential_cache=credential_cache,**kwargs),
+        storage=database, executor=regular_executor)
     app.extensions['monthly_coupon_scheduler'] = monthly_scheduler
     def star_credentials(login_id):
         with unified.lock:
@@ -1466,14 +1561,16 @@ def create_app(*, enable_recharge=False, recharge_manager=None, recharge_schedul
     register_information(app, unified.public, unified.credentials, recover=recover_activity_identity,
                          accept_credentials=accept_bill_credentials)
     register_member_benefits(app, unified.credentials, credential_cache, recover=recover_activity_identity)
-    register_net_age(app, lambda login_id:activity_credentials(login_id, allow_cached=True),
-                     unified.public, credential_cache, database, recover_activity_identity)
+    with regular_executor_scope(regular_executor):
+        register_net_age(app, lambda login_id:activity_credentials(login_id, allow_cached=True),
+                         unified.public, credential_cache, database, recover_activity_identity)
     register_mobile_rights(app, unified.public, unified.credentials, storage=database, cache=credential_cache,
                            recover=recover_activity_identity, accept_credentials=accept_bill_credentials)
 
     platforms = PlatformManager(app, root_dir=Path(activities.__file__).resolve().parent,
                                 package_dir=Path(database_path).resolve().parent/'activity-plugins' if database_path is not None else None,
-                                storage=database, credentials=activity_credentials, accounts=unified.public, features=features)
+                                storage=database, credentials=activity_credentials, accounts=_AccountsView(unified.public),
+                                features=features, regular_executor=regular_executor)
     app.extensions['platform_manager'] = platforms
     features.bind_scheduler('lingxi', lingxi_scheduler, background=('tick',), workers=('_worker','_send_one'))
     features.bind_scheduler('checkin', checkin_scheduler, background=('tick','check_startup','_enqueue'), workers=('_perform','_refresh'))
@@ -1552,13 +1649,22 @@ if __name__ == "__main__":
     try:
         server.run()
     finally:
-        application.extensions['update_checker'].shutdown()
-        application.extensions['session_maintenance'].stop()
-        application.extensions['lingxi_scheduler'].shutdown()
-        application.extensions['checkin_scheduler'].shutdown()
-        application.extensions['monthly_coupon_scheduler'].shutdown()
-        application.extensions['star_day_scheduler'].shutdown()
-        application.extensions['net_age_surprise_scheduler'].shutdown()
-        application.extensions['platform_manager'].shutdown()
-        application.extensions['recharge_app'].extensions['scheduler'].stop()
-        server.close()
+        logger = logging.getLogger(__name__)
+        for name, action in (
+            ('update_checker', lambda: application.extensions['update_checker'].shutdown()),
+            ('session_maintenance', lambda: application.extensions['session_maintenance'].stop()),
+            ('lingxi_scheduler', lambda: application.extensions['lingxi_scheduler'].shutdown()),
+            ('checkin_scheduler', lambda: application.extensions['checkin_scheduler'].shutdown()),
+            ('monthly_coupon_scheduler', lambda: application.extensions['monthly_coupon_scheduler'].shutdown()),
+            ('star_day_scheduler', lambda: application.extensions['star_day_scheduler'].shutdown()),
+            ('net_age_surprise_scheduler', lambda: application.extensions['net_age_surprise_scheduler'].shutdown()),
+            ('platform_manager', lambda: application.extensions['platform_manager'].shutdown()),
+            ('recharge_scheduler', lambda: application.extensions['recharge_app'].extensions['scheduler'].stop()),
+            ('regular_executor', lambda: application.extensions['regular_executor'].shutdown(wait=False, cancel_futures=True) if application.extensions.get('regular_executor') is not None else None),
+            ('server', server.close),
+            ('database', lambda: application.extensions['database'].close() if application.extensions.get('database') is not None else None),
+        ):
+            try:
+                action()
+            except Exception:
+                logger.exception('停止服务组件失败：%s', name)

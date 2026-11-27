@@ -208,8 +208,9 @@
     finally { saving = false; $('seven-settings-save').disabled = false; render(); }
   }
   function updateCodeButton() {
+    const requested = Boolean(claimAccount && smsExpires.has(claimAccount.id));
     const remaining = claimAccount ? Math.max(0, Math.ceil(((smsExpires.get(claimAccount.id) || 0)-Date.now())/1000)) : 0;
-    $('seven-send-code').textContent = sending ? '正在获取…' : remaining ? `${remaining} 秒后重新获取` : '重新获取验证码';
+    $('seven-send-code').textContent = sending ? '正在获取…' : remaining ? `${remaining} 秒后重新获取` : requested ? '重新获取验证码' : '获取验证码';
     $('seven-send-code').disabled = sending || claiming || remaining > 0 || !model.campaign.active;
   }
   function openClaim(account) {

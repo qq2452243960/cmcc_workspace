@@ -1,3 +1,6 @@
+{% if workspace_csrf_token is defined %}
+<meta name="workspace-csrf-token" content="{{ workspace_csrf_token() }}">
+{% endif %}
 {% if workspace_features %}
 <meta name="workspace-features" content="{{ workspace_features() | tojson | forceescape }}">
 {% if workspace_network is defined %}

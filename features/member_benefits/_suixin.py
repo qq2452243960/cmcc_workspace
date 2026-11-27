@@ -1,32 +1,38 @@
 """Suixin membership claim mixin."""
 from copy import copy
 import re
-from recharge.cmcc import APP_UA
-from datetime import datetime, timedelta, timezone
-import json
 import secrets
 import time
-from urllib.parse import parse_qsl, urlsplit
 
-from features.member_benefits.protocol import CampusProtocolError
-from workspace.accounts.login import AppLoginError
-from workspace.http_transport import RequestException
-
-def _s():
-    from . import service
-    return service
+from recharge.cmcc import APP_UA
+from ._common import (
+    ELIGIBILITY,
+    ORIGIN,
+    STARBUCKS_SMS_COOLDOWN,
+    SUIXIN_BUSINESS_TYPE,
+    SUIXIN_CLAIMS,
+    SUIXIN_ENTRY,
+    SUIXIN_ORDER,
+    SUIXIN_PORTAL,
+    SUIXIN_PUBLIC,
+    SUIXIN_VERIFICATION_SMS,
+    MemberBenefitsError,
+    _public_id,
+    _rights_ciphertext,
+    _starbucks_signed_headers,
+)
 
 
 class SuixinMixin:
     def _suixin_public_catalogue(self):
         # The official unauthenticated rightsbaw page provides general offers, not account eligibility.
-        params = {'businessType': _s().SUIXIN_BUSINESS_TYPE, 'channelId': '', 'from': ''}
+        params = {'businessType': SUIXIN_BUSINESS_TYPE, 'channelId': '', 'from': ''}
         with self.session_factory() as session:
-            session.headers.update({'Origin': _s().ORIGIN, 'Referer': _s().SUIXIN_PORTAL, 'Accept': 'application/json'})
-            activities = self._request(session, 'POST', _s().SUIXIN_PUBLIC + 'getActIdsNoLogin', json=params)
+            session.headers.update({'Origin': ORIGIN, 'Referer': SUIXIN_PORTAL, 'Accept': 'application/json'})
+            activities = self._request(session, 'POST', SUIXIN_PUBLIC + 'getActIdsNoLogin', json=params)
             options = []
             for activity in activities or []:
-                catalogue = self._request(session, 'POST', _s().SUIXIN_PUBLIC + 'geRightsListNoLogin',
+                catalogue = self._request(session, 'POST', SUIXIN_PUBLIC + 'geRightsListNoLogin',
                                           json={**params, 'actId': activity['actId']})
                 for floor in (catalogue or {}).get('floorInfoList') or []:
                     group = str(activity.get('actName') or floor.get('floorName') or '')
@@ -43,7 +49,7 @@ class SuixinMixin:
             products = self._products(session, include_source=True)
         product = next((row for row in products if row['key'] == product_key), None)
         if product is None:
-            raise _s().MemberBenefitsError('当前账号没有返回此权益，请刷新列表。', 'MEMBER_OFFER_NOT_FOUND', 404)
+            raise MemberBenefitsError('当前账号没有返回此权益，请刷新列表。', 'MEMBER_OFFER_NOT_FOUND', 404)
         return product
 
     @staticmethod
@@ -65,32 +71,32 @@ class SuixinMixin:
         else:
             records.pop(key, None)
         if self.claim_storage:
-            self.claim_storage.save_activity_data(_s().SUIXIN_CLAIMS, records)
+            self.claim_storage.save_activity_data(SUIXIN_CLAIMS, records)
         self.suixin_results = records
 
     def suixin_prepare(self, login_id, product_key, offer_id):
         product = self._suixin_product(login_id, product_key)
         if not product['_public_catalogue'] or product['claim_status'] != 'available':
-            raise _s().MemberBenefitsError('官方未确认本账号还有可领的随心系权益。', 'MEMBER_NOT_ELIGIBLE', 409)
+            raise MemberBenefitsError('官方未确认本账号还有可领的随心系权益。', 'MEMBER_NOT_ELIGIBLE', 409)
         period = self._starbucks_period()
-        with self._connected(login_id, rights_entry=_s().SUIXIN_PORTAL) as session:
-            options = self._read_account_rights(session, _s().SUIXIN_BUSINESS_TYPE, None)
+        with self._connected(login_id, rights_entry=SUIXIN_PORTAL) as session:
+            options = self._read_account_rights(session, SUIXIN_BUSINESS_TYPE, None)
             offer = next((item for item in options if item['id'] == offer_id), None)
             if not offer or not self._can_claim_suixin(offer):
-                raise _s().MemberBenefitsError('这项权益当前不支持在本地领取，请重新选择。', 'MEMBER_NOT_ELIGIBLE', 409)
+                raise MemberBenefitsError('这项权益当前不支持在本地领取，请重新选择。', 'MEMBER_NOT_ELIGIBLE', 409)
             phone = session._credential_binding[1]['phone']
         with self.claim_lock:
             self._check_suixin_pending(login_id, product_key, period)
             previous = self.suixin_operations.get(login_id, {})
             if (previous.get('state') in ('sending', 'submitting', 'sending_verification_sms') or
                     previous.get('state') in ('verification', 'verification_sms') and previous['period'] == period):
-                raise _s().MemberBenefitsError('请先完成当前账号的随心系领取。', 'MEMBER_CLAIM_BUSY', 409)
-            if previous.get('sent_at', 0) + _s().STARBUCKS_SMS_COOLDOWN > time.monotonic():
+                raise MemberBenefitsError('请先完成当前账号的随心系领取。', 'MEMBER_CLAIM_BUSY', 409)
+            if previous.get('sent_at', 0) + STARBUCKS_SMS_COOLDOWN > time.monotonic():
                 if (previous.get('state') == 'sent' and previous['product_key'] == product_key
                         and previous['offer'] == offer and previous['phone'] == phone and previous['period'] == period):
                     operation = previous
                 else:
-                    raise _s().MemberBenefitsError('验证码发送间隔为 60 秒，请稍后再试。', 'MEMBER_RATE_LIMIT', 429)
+                    raise MemberBenefitsError('验证码发送间隔为 60 秒，请稍后再试。', 'MEMBER_RATE_LIMIT', 429)
             else:
                 operation = {'id': secrets.token_urlsafe(24), 'state': 'prepared', 'period': period,
                              'phone': phone, 'product_key': product_key, 'offer': offer, 'remaining': product['remaining']}
@@ -100,7 +106,7 @@ class SuixinMixin:
     def _check_suixin_pending(self, login_id, product_key, period):
         record = self.suixin_results.get(login_id + '|' + product_key, {})
         if record.get('period') == period:
-            raise _s().MemberBenefitsError('已有随心系领取提交，请刷新核对官方记录。', 'MEMBER_CLAIM_PENDING', 409)
+            raise MemberBenefitsError('已有随心系领取提交，请刷新核对官方记录。', 'MEMBER_CLAIM_PENDING', 409)
 
     def suixin_sms(self, login_id, operation_id):
         snapshot = self.credentials(login_id)
@@ -109,30 +115,30 @@ class SuixinMixin:
             if (operation.get('id') != operation_id or operation.get('period') != self._starbucks_period()
                     or operation.get('state') not in ('prepared', 'sent') or not snapshot
                     or snapshot['phone'] != operation['phone']):
-                raise _s().MemberBenefitsError('请重新选择随心系权益并确认说明。', 'MEMBER_CLAIM_STALE', 409)
+                raise MemberBenefitsError('请重新选择随心系权益并确认说明。', 'MEMBER_CLAIM_STALE', 409)
             self._check_suixin_pending(login_id, operation['product_key'], operation['period'])
-            if operation.get('sent_at', 0) + _s().STARBUCKS_SMS_COOLDOWN > time.monotonic():
+            if operation.get('sent_at', 0) + STARBUCKS_SMS_COOLDOWN > time.monotonic():
                 return {'operation_id': operation_id, 'message': '请使用刚收到的随心系验证码。'}
             operation['state'] = 'sending'
         try:
-            with self._connected(login_id, rights_entry=_s().SUIXIN_PORTAL) as session:
+            with self._connected(login_id, rights_entry=SUIXIN_PORTAL) as session:
                 bound = operation['offer']
-                offer = next((item for item in self._read_account_rights(session, _s().SUIXIN_BUSINESS_TYPE, None)
+                offer = next((item for item in self._read_account_rights(session, SUIXIN_BUSINESS_TYPE, None)
                               if item['id'] == bound['id']), None)
                 if (not offer or not self._can_claim_suixin(offer) or offer['_order'] != bound['_order']
                         or offer['_agreement'] != bound['_agreement']
                         or session._credential_binding[1]['phone'] != operation['phone']):
-                    raise _s().MemberBenefitsError('领取资格或说明已更新，请重新选择权益。', 'MEMBER_CLAIM_STALE', 409)
+                    raise MemberBenefitsError('领取资格或说明已更新，请重新选择权益。', 'MEMBER_CLAIM_STALE', 409)
                 token = session.headers['innerToken']
                 operation['sent_at'] = time.monotonic()
                 try:
-                    self._request(session, 'POST', _s().SUIXIN_PUBLIC + 'sms/sendSmsCode',
-                                  headers=_s()._starbucks_signed_headers(token, nonce=f'{secrets.randbits(56)}&*'),
+                    self._request(session, 'POST', SUIXIN_PUBLIC + 'sms/sendSmsCode',
+                                  headers=_starbucks_signed_headers(token, nonce=f'{secrets.randbits(56)}&*'),
                                   json={key: offer['_order'][key] for key in ('businessType', 'goodsId', 'skuId')} | {
-                                      'sceneType': 'COMMON_ORDER', 'token': token, 'frontOrderUrl': _s().SUIXIN_ENTRY,
+                                      'sceneType': 'COMMON_ORDER', 'token': token, 'frontOrderUrl': SUIXIN_ENTRY,
                                       'channelId': '', 'from': '',
                                   })
-                except _s().MemberBenefitsError as error:
+                except MemberBenefitsError as error:
                     if error.code == 'MEMBER_SESSION_EXPIRED':
                         self.cache.invalidate(session)
                     raise
@@ -152,22 +158,22 @@ class SuixinMixin:
             if (operation.get('id') != operation_id or operation.get('state') != 'verification_sms'
                     or operation['period'] != self._starbucks_period() or not snapshot
                     or operation['phone'] != snapshot['phone']):
-                raise _s().MemberBenefitsError('本次随心系验证已失效，请重新选择权益。', 'MEMBER_CLAIM_STALE', 409)
-            if 'verification_sms_at' in operation and time.monotonic() - operation['verification_sms_at'] < _s().STARBUCKS_SMS_COOLDOWN:
-                raise _s().MemberBenefitsError('请等待 60 秒后再获取验证短信。', 'MEMBER_RATE_LIMIT', 429)
+                raise MemberBenefitsError('本次随心系验证已失效，请重新选择权益。', 'MEMBER_CLAIM_STALE', 409)
+            if 'verification_sms_at' in operation and time.monotonic() - operation['verification_sms_at'] < STARBUCKS_SMS_COOLDOWN:
+                raise MemberBenefitsError('请等待 60 秒后再获取验证短信。', 'MEMBER_RATE_LIMIT', 429)
             self._check_suixin_pending(login_id, operation['product_key'], operation['period'])
             operation.update(state='sending_verification_sms', verification_sms_at=time.monotonic(), verification_sms_sent=False)
         token = operation['token']
         try:
             with self.session_factory() as session:
-                session.headers.update({'User-Agent': APP_UA, 'Origin': _s().ORIGIN, 'Referer': _s().SUIXIN_PORTAL,
+                session.headers.update({'User-Agent': APP_UA, 'Origin': ORIGIN, 'Referer': SUIXIN_PORTAL,
                                         'Accept': 'application/json', 'innerToken': token})
                 for cookie in operation['cookies']:
                     session.cookies.jar.set_cookie(cookie)
-                self._request(session, 'POST', _s().SUIXIN_VERIFICATION_SMS,
-                              headers=_s()._starbucks_signed_headers(token, nonce=f'{secrets.randbits(56)}&*'),
-                              json={'businessType': _s().SUIXIN_BUSINESS_TYPE, 'token': token,
-                                    'frontOrderUrl': _s().SUIXIN_ENTRY, 'channelId': '', 'from': ''})
+                self._request(session, 'POST', SUIXIN_VERIFICATION_SMS,
+                              headers=_starbucks_signed_headers(token, nonce=f'{secrets.randbits(56)}&*'),
+                              json={'businessType': SUIXIN_BUSINESS_TYPE, 'token': token,
+                                    'frontOrderUrl': SUIXIN_ENTRY, 'channelId': '', 'from': ''})
                 operation.update(verification_sms_sent=True, cookies=tuple(copy(cookie) for cookie in session.cookies.jar))
         finally:
             with self.claim_lock:
@@ -177,7 +183,7 @@ class SuixinMixin:
     def suixin_claim(self, login_id, operation_id, sms_code, *, resume=False, verification_sms=False):
         digits = 6 if verification_sms else 4
         if not resume and not re.fullmatch(rf'[0-9]{{{digits}}}', sms_code):
-            raise _s().MemberBenefitsError(f'请输入短信里的 {digits} 位验证码。', 'MEMBER_SMS_FORMAT', 400)
+            raise MemberBenefitsError(f'请输入短信里的 {digits} 位验证码。', 'MEMBER_SMS_FORMAT', 400)
         expected_state = 'verification' if resume else 'verification_sms' if verification_sms else 'sent'
         snapshot = self.credentials(login_id)
         with self.claim_lock:
@@ -185,9 +191,9 @@ class SuixinMixin:
             if (operation.get('id') != operation_id or operation.get('state') != expected_state
                     or operation.get('period') != self._starbucks_period() or not snapshot
                     or operation['phone'] != snapshot['phone']):
-                raise _s().MemberBenefitsError('当前随心系验证码会话不可继续，请重新选择权益。', 'MEMBER_CLAIM_STALE', 409)
+                raise MemberBenefitsError('当前随心系验证码会话不可继续，请重新选择权益。', 'MEMBER_CLAIM_STALE', 409)
             if verification_sms and not operation['verification_sms_sent']:
-                raise _s().MemberBenefitsError('请先获取 6 位验证短信。', 'MEMBER_VERIFICATION', 409, verification_sms=True)
+                raise MemberBenefitsError('请先获取 6 位验证短信。', 'MEMBER_VERIFICATION', 409, verification_sms=True)
             period, product_key = operation['period'], operation['product_key']
             self._check_suixin_pending(login_id, product_key, period)
             operation['state'] = 'submitting'
@@ -197,11 +203,11 @@ class SuixinMixin:
         claimed = False
         try:
             with self.session_factory() as session:
-                session.headers.update({'User-Agent': APP_UA, 'Origin': _s().ORIGIN, 'Referer': _s().SUIXIN_PORTAL,
+                session.headers.update({'User-Agent': APP_UA, 'Origin': ORIGIN, 'Referer': SUIXIN_PORTAL,
                                         'Accept': 'application/json', 'innerToken': token})
                 for cookie in operation['cookies']:
                     session.cookies.jar.set_cookie(cookie)
-                options = self._fetch_account_rights(session, _s().SUIXIN_BUSINESS_TYPE, None)
+                options = self._fetch_account_rights(session, SUIXIN_BUSINESS_TYPE, None)
                 latest = next((item for item in options if item['id'] == offer['id']), None)
                 if latest and latest['claimed']:
                     claimed = True
@@ -209,22 +215,22 @@ class SuixinMixin:
                 else:
                     if (not latest or not self._can_claim_suixin(latest) or latest['_order'] != offer['_order']
                             or latest['_agreement'] != offer['_agreement']):
-                        raise _s().MemberBenefitsError('领取资格或说明已更新，请重新选择权益。', 'MEMBER_CLAIM_STALE', 409)
+                        raise MemberBenefitsError('领取资格或说明已更新，请重新选择权益。', 'MEMBER_CLAIM_STALE', 409)
                     if resume:
                         unique_id = operation['business_unique_id']
-                        status = self._request(session, 'POST', _s().SUIXIN_PUBLIC + 'risk/statusSync',
-                                               headers=_s()._starbucks_signed_headers(token, nonce=f'{secrets.randbits(56)}&*'),
+                        status = self._request(session, 'POST', SUIXIN_PUBLIC + 'risk/statusSync',
+                                               headers=_starbucks_signed_headers(token, nonce=f'{secrets.randbits(56)}&*'),
                                                json={'businessUniqueId': unique_id, 'token': token,
-                                                     'frontOrderUrl': _s().SUIXIN_ENTRY, 'channelId': '', 'from': ''})
+                                                     'frontOrderUrl': SUIXIN_ENTRY, 'channelId': '', 'from': ''})
                         if not isinstance(status, dict) or status.get('riskStatus') != 'PASS':
                             state = 'verification'
-                            raise _s().MemberBenefitsError('官方尚未确认验证通过，请完成验证后再继续。', 'MEMBER_VERIFICATION', 409,
+                            raise MemberBenefitsError('官方尚未确认验证通过，请完成验证后再继续。', 'MEMBER_VERIFICATION', 409,
                                                       verification_url=operation['verification_url'], resume_available=True)
                         payload = {**operation['payload'], 'uniqueId': unique_id}
                     else:
                         payload = {key: value for key, value in offer['_order'].items() if key != 'accountType'} | {
                             'price': offer['price'], 'userId': '', 'smsCode': sms_code, 'token': token,
-                            'frontOrderUrl': _s().SUIXIN_ENTRY, 'channelId': '', 'from': '', 'sellerId': '', 'sellerMobile': '',
+                            'frontOrderUrl': SUIXIN_ENTRY, 'channelId': '', 'from': '', 'sellerId': '', 'sellerMobile': '',
                             'operDfp': next((cookie.value for cookie in session.cookies.jar
                                              if cookie.name == 'BSFIT_DEVICEID' and cookie.domain.lstrip('.') in
                                              ('dev.coc.10086.cn', 'coc.10086.cn', '10086.cn')), ''),
@@ -234,20 +240,20 @@ class SuixinMixin:
                         posted = True
                         state = 'pending'
                     try:
-                        self._request(session, 'POST', _s().SUIXIN_ORDER,
-                                      headers=_s()._starbucks_signed_headers(token, nonce=f'{secrets.randbits(56)}&*'),
-                                      json={'ciphertext': _s()._rights_ciphertext(payload)})
+                        self._request(session, 'POST', SUIXIN_ORDER,
+                                      headers=_starbucks_signed_headers(token, nonce=f'{secrets.randbits(56)}&*'),
+                                      json={'ciphertext': _rights_ciphertext(payload)})
                     finally:
                         operation['cookies'] = tuple(copy(cookie) for cookie in session.cookies.jar)
                     state = 'submitted'
                     try:
-                        options = self._fetch_account_rights(session, _s().SUIXIN_BUSINESS_TYPE, None)
+                        options = self._fetch_account_rights(session, SUIXIN_BUSINESS_TYPE, None)
                         claimed = any(item['id'] == offer['id'] and item['claimed'] for item in options)
-                    except _s().MemberBenefitsError:
+                    except MemberBenefitsError:
                         pass  # Preserve the accepted submission until a later status read confirms it.
                     if claimed:
                         state = 'claimed'
-        except _s().MemberBenefitsError as error:
+        except MemberBenefitsError as error:
             if posted and error.verification_url and error.business_unique_id:
                 state = 'verification'
                 operation.update(payload=payload, business_unique_id=error.business_unique_id,
@@ -265,7 +271,7 @@ class SuixinMixin:
                 state = 'failed'
             elif posted:
                 state = 'pending'
-                raise _s().MemberBenefitsError('领取回执未确认，请刷新核对官方记录。', 'MEMBER_CLAIM_PENDING', 409) from error
+                raise MemberBenefitsError('领取回执未确认，请刷新核对官方记录。', 'MEMBER_CLAIM_PENDING', 409) from error
             elif error.code in ('MEMBER_SESSION_EXPIRED', 'MEMBER_CLAIM_STALE'):
                 state = 'failed'
             elif state == 'verification':
@@ -311,7 +317,7 @@ class SuixinMixin:
                                 'sms': True, 'sms_sent': operation['verification_sms_sent']}
         if status in ('available', 'claimed') and public_catalogue:
             try:
-                options = self._account_rights(login_id, _s().SUIXIN_BUSINESS_TYPE, entry=_s().SUIXIN_PORTAL)
+                options = self._account_rights(login_id, SUIXIN_BUSINESS_TYPE, entry=SUIXIN_PORTAL)
                 catalogue_kind = 'account'
                 for option in options:
                     option['can_claim'] = self._can_claim_suixin(option)
@@ -319,12 +325,12 @@ class SuixinMixin:
                 can_claim = status == 'available' and any(option['can_claim'] for option in options)
                 message = ('请选择一项权益领取。' if can_claim else
                            '官方显示本期已领取。' if status == 'claimed' else '当前商品暂不支持在工具台领取。')
-            except _s().MemberBenefitsError as error:
+            except MemberBenefitsError as error:
                 message = str(error)
                 if status == 'available' and error.code in ('MEMBER_SESSION_EXPIRED', 'MEMBER_UPSTREAM', 'MEMBER_FORMAT'):
                     try:
                         options = self._suixin_public_catalogue()
-                    except _s().MemberBenefitsError:
+                    except MemberBenefitsError:
                         pass
                     if options:
                         catalogue_kind = 'public'
@@ -350,14 +356,14 @@ class SuixinMixin:
                 'can_claim': can_claim, 'message': message}
 
     def _check_sku(self, session, activity_id, sku_id, *, recover=True, **params):
-        data = self._read(session, _s().ELIGIBILITY, recover=recover, activityId=activity_id, skuId=sku_id, **params)
-        row = next((item for item in data if isinstance(item, dict) and _s()._public_id(item.get('skuId')) == sku_id),
+        data = self._read(session, ELIGIBILITY, recover=recover, activityId=activity_id, skuId=sku_id, **params)
+        row = next((item for item in data if isinstance(item, dict) and _public_id(item.get('skuId')) == sku_id),
                    None) if isinstance(data, list) else None
         if (row is None and isinstance(data, list) and len(data) == 1
                 and isinstance(data[0], dict) and data[0].get('skuId') is None):
             row = data[0]
         if row is None or row.get('skuResultCode') is None:
-            raise _s().MemberBenefitsError('官方未确认领取资格。', 'MEMBER_FORMAT')
+            raise MemberBenefitsError('官方未确认领取资格。', 'MEMBER_FORMAT')
         eligible = str(row['skuResultCode']) == '0'
         message = '资格核对通过，请在官方页面完成确认。' if eligible else str(
             row.get('skuResultMsg') or '官方未允许领取。')[:160]

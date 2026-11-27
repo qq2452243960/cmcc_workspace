@@ -1,18 +1,21 @@
-import { ExportOutlined, GiftOutlined, ReloadOutlined } from '@ant-design/icons';
+import {
+  CheckOutlined,
+  ExportOutlined,
+  GiftOutlined,
+  ReloadOutlined,
+  SearchOutlined,
+} from '@ant-design/icons';
 import {
   Alert,
   Button,
   Card,
-  Col,
   Collapse,
   Drawer,
   Empty,
   Flex,
   Input,
-  Row,
-  Select,
+  Skeleton,
   Space,
-  Spin,
   Steps,
   Tag,
   Typography,
@@ -39,6 +42,7 @@ import { AccountRail } from '../../components/AccountRail';
 import { ApiError } from '../../core/http';
 import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../core/events';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
+import { MemberCardSection, formatOfferPrice } from './MemberCardSection';
 
 const { Paragraph, Text, Title } = Typography;
 
@@ -78,6 +82,7 @@ export function MemberBenefitsPage() {
   const [wizard, setWizard] = useState<WizardTarget | null>(null);
   const [wizardStep, setWizardStep] = useState(0);
   const [wizardBusy, setWizardBusy] = useState(false);
+  const [wizardQuery, setWizardQuery] = useState('');
   const [prepared, setPrepared] = useState<MemberPrepareResponse | null>(null);
   const [operationId, setOperationId] = useState('');
   const [smsCode, setSmsCode] = useState('');
@@ -101,11 +106,12 @@ export function MemberBenefitsPage() {
     typeof url === 'string' && /^https:\/\//i.test(url.trim()) ? url.trim() : undefined;
 
   const selectAccount = useCallback(async (id: string) => {
+    const sameAccount = id === currentIdRef.current;
     const version = ++requestIdRef.current;
     currentIdRef.current = id;
     eligibilityAttemptRef.current = {};
     setCurrentId(id);
-    setData(null);
+    if (!sameAccount) setData(null);
     setEligibilitySelection({});
     setEligibilityResult({});
     setLoading(true);
@@ -124,6 +130,7 @@ export function MemberBenefitsPage() {
       );
     } catch (error) {
       if (version !== requestIdRef.current) return;
+      setData(null);
       setMessage(error instanceof Error ? error.message : '查询未完成，请稍后刷新。');
       setErrorCode(error instanceof ApiError ? error.code : 'ERROR');
     } finally {
@@ -153,6 +160,7 @@ export function MemberBenefitsPage() {
       }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : '账号列表读取失败。');
+      setErrorCode('ERROR');
     }
   }, [selectAccount]);
 
@@ -175,6 +183,7 @@ export function MemberBenefitsPage() {
 
   const openWizard = (target: WizardTarget) => {
     setWizard(target);
+    setWizardQuery('');
     setPrepared(null);
     setSmsCode('');
     setExternalVerify(null);
@@ -345,6 +354,17 @@ export function MemberBenefitsPage() {
     }
   };
 
+  const handleSelectEligibilitySku = (checkKey: string, val: string) => {
+    eligibilityAttemptRef.current[checkKey] = (eligibilityAttemptRef.current[checkKey] ?? 0) + 1;
+    setEligibilitySelection((prev) => ({ ...prev, [checkKey]: val }));
+    setEligibilityResult((prev) => {
+      if (!(checkKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[checkKey];
+      return next;
+    });
+  };
+
   const handleCheckEligibility = async (
     member: MemberCard,
     benefit: MemberBenefit,
@@ -415,7 +435,9 @@ export function MemberBenefitsPage() {
     [accounts, availableCounts],
   );
 
+  const selectedAccount = accounts.find((a) => a.id === currentId);
   const needsRelogin = ['MEMBER_SESSION_EXPIRED', 'MEMBER_LOGIN_REQUIRED'].includes(errorCode);
+  const showBannerAlert = Boolean(errorCode || data?.product_note);
   const expectedCodeLen = wizard?.flow === 'suixin' && !verificationSms ? 4 : 6;
   const previewPrice = prepared?.purchase_preview
     ? formatPrice(prepared.purchase_preview.price_cents)
@@ -424,6 +446,18 @@ export function MemberBenefitsPage() {
     prepared?.purchase_preview?.agreement_name || prepared?.agreement_name || '领取说明与协议';
   const previewAgreementBody =
     prepared?.purchase_preview?.agreement || prepared?.agreement || '';
+
+  const filteredWizardOffers = useMemo(() => {
+    if (!wizard) return [];
+    const needle = wizardQuery.trim().toLocaleLowerCase();
+    if (!needle) return wizard.offers;
+    return wizard.offers.filter((o) => o.name.toLocaleLowerCase().includes(needle));
+  }, [wizard, wizardQuery]);
+
+  const selectedWizardOffer = useMemo(
+    () => wizard?.offers.find((o) => o.id === wizard.selectedOfferId),
+    [wizard],
+  );
 
   return (
     <WorkspaceShell title="会员领取" parentTitle="我的权益">
@@ -434,7 +468,9 @@ export function MemberBenefitsPage() {
               会员权益领取
             </Title>
             <Text type="secondary">
-              查询并领取全网随心系、星巴克礼包、校园福袋与五折购会员权益。
+              {selectedAccount
+                ? `${selectedAccount.name || selectedAccount.phone_masked} · ${selectedAccount.phone_masked}${message && !errorCode ? ` · ${message}` : ''}`
+                : '查询并领取全网随心系、星巴克礼包、校园福袋与五折购会员权益。'}
             </Text>
           </div>
           <Button
@@ -447,11 +483,11 @@ export function MemberBenefitsPage() {
           </Button>
         </Flex>
 
-        {message && (
+        {showBannerAlert && (
           <Alert
-            type={errorCode ? 'error' : 'info'}
+            type={errorCode ? 'error' : 'warning'}
             showIcon
-            title={message}
+            title={errorCode ? message : `全网随心系查询失败：${data?.product_note}`}
             action={
               needsRelogin && currentId ? (
                 <Button
@@ -476,10 +512,32 @@ export function MemberBenefitsPage() {
 
           <Flex vertical gap={14} style={{ minWidth: 0 }}>
             {loading && !data ? (
-              <Card size="small">
-                <Flex justify="center" style={{ padding: 36 }}>
-                  <Spin />
+              <Card size="small" aria-label="正在查询该账号的会员权益">
+                <Flex vertical gap={14}>
+                  <Skeleton active title={{ width: '32%' }} paragraph={{ rows: 2 }} />
+                  <Skeleton active title={{ width: '44%' }} paragraph={{ rows: 2 }} />
                 </Flex>
+              </Card>
+            ) : !data && errorCode ? (
+              <Card size="small">
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description={
+                    needsRelogin
+                      ? '该账号会员会话已失效，请点击上方「恢复登录」。'
+                      : '本次会员权益查询未完成，请稍后点击重试。'
+                  }
+                >
+                  {!needsRelogin && currentId && (
+                    <Button
+                      size="small"
+                      icon={<ReloadOutlined />}
+                      onClick={() => void selectAccount(currentId)}
+                    >
+                      重新查询
+                    </Button>
+                  )}
+                </Empty>
               </Card>
             ) : !data || (data.products.length === 0 && data.members.length === 0) ? (
               <Card size="small">
@@ -492,54 +550,56 @@ export function MemberBenefitsPage() {
               <>
                 {data.products.length > 0 && (
                   <Card size="small" title="全网随心系权益">
-                    <Row gutter={[12, 12]}>
+                    <div className="ws-member-products-grid">
                       {data.products.map((product: MemberProduct) => {
                         const options = product.options ?? [];
                         const claimable = options.filter((o) => o.can_claim);
                         const claimed = options.filter((o) => o.claimed);
                         const isClaimed = product.claim_status === 'claimed';
                         return (
-                          <Col key={product.key} xs={24} md={12}>
-                            <Card
-                              size="small"
-                              title={product.name}
-                              extra={
-                                <Tag
-                                  color={
-                                    isClaimed
-                                      ? 'success'
-                                      : product.can_claim || product.verification
-                                        ? 'processing'
-                                        : 'default'
-                                  }
-                                  variant="filled"
-                                >
-                                  {product.claim_label
-                                    || (isClaimed
-                                      ? '已领取'
-                                      : product.can_claim
-                                        ? '可领取'
-                                        : '状态待核实')}
-                                </Tag>
-                              }
-                            >
-                              <Flex vertical gap={8}>
-                                {product.detail && product.detail !== product.name && (
-                                  <Text type="secondary" style={{ fontSize: 12 }}>
-                                    {product.detail}
-                                  </Text>
-                                )}
-                                {isClaimed ? (
-                                  <Flex gap={6} wrap>
-                                    {(claimed.length ? claimed : [{ id: '0', name: '已领取权益' }]).map(
-                                      (item, idx) => (
-                                        <Tag key={idx} color="success" variant="filled">
-                                          {item.name}
-                                        </Tag>
-                                      ),
-                                    )}
-                                  </Flex>
-                                ) : product.can_claim || product.verification ? (
+                          <Card
+                            key={product.key}
+                            size="small"
+                            title={product.name}
+                            extra={
+                              <Tag
+                                color={
+                                  isClaimed
+                                    ? 'success'
+                                    : product.can_claim || product.verification
+                                      ? 'processing'
+                                      : 'default'
+                                }
+                                variant="filled"
+                                style={{ marginInlineEnd: 0 }}
+                              >
+                                {product.claim_label
+                                  || (isClaimed
+                                    ? '已领取'
+                                    : product.can_claim
+                                      ? '可领取'
+                                      : '状态待核实')}
+                              </Tag>
+                            }
+                          >
+                            <Flex vertical gap={8}>
+                              {product.detail && product.detail !== product.name && (
+                                <Text type="secondary" style={{ fontSize: 12 }}>
+                                  {product.detail}
+                                </Text>
+                              )}
+                              {isClaimed ? (
+                                <Flex gap={6} wrap>
+                                  {(claimed.length ? claimed : [{ id: '0', name: '已领取权益' }]).map(
+                                    (item, idx) => (
+                                      <Tag key={idx} color="success" variant="filled">
+                                        {item.name}
+                                      </Tag>
+                                    ),
+                                  )}
+                                </Flex>
+                              ) : product.can_claim || product.verification ? (
+                                <div>
                                   <Button
                                     size="small"
                                     type="primary"
@@ -558,259 +618,56 @@ export function MemberBenefitsPage() {
                                   >
                                     {product.verification ? '继续验证领取' : '选择并领取'}
                                   </Button>
-                                ) : options.length > 0 ? (
-                                  <Flex gap={6} wrap>
-                                    {options.map((opt, idx) => (
-                                      <Tag
-                                        key={idx}
-                                        color={
-                                          opt.claimed
-                                            ? 'success'
-                                            : opt.available
-                                              ? 'processing'
-                                              : 'default'
-                                        }
-                                        variant="filled"
-                                      >
-                                        {opt.name}
-                                      </Tag>
-                                    ))}
-                                  </Flex>
-                                ) : null}
-                                {product.message && (
-                                  <Text type="secondary" style={{ fontSize: 12 }}>
-                                    {product.message}
-                                  </Text>
-                                )}
-                              </Flex>
-                            </Card>
-                          </Col>
+                                </div>
+                              ) : options.length > 0 ? (
+                                <Flex gap={6} wrap>
+                                  {options.map((opt, idx) => (
+                                    <Tag
+                                      key={idx}
+                                      color={
+                                        opt.claimed
+                                          ? 'success'
+                                          : opt.available
+                                            ? 'processing'
+                                            : 'default'
+                                      }
+                                      variant="filled"
+                                    >
+                                      {opt.name}
+                                    </Tag>
+                                  ))}
+                                </Flex>
+                              ) : null}
+                              {product.message && (
+                                <Text type="secondary" style={{ fontSize: 12 }}>
+                                  {product.message}
+                                </Text>
+                              )}
+                            </Flex>
+                          </Card>
                         );
                       })}
-                    </Row>
+                    </div>
                   </Card>
                 )}
 
-                <Row gutter={[12, 12]}>
-                  {data.members.map((member) => {
-                    const benefits = [...member.benefits].sort(
-                      (a, b) => Number(a.kind === '五折购') - Number(b.kind === '五折购'),
-                    );
-                    return (
-                      <Col key={member.id} xs={24} lg={12}>
-                        <Card
-                          size="small"
-                          title={member.name}
-                          extra={
-                            safeHttpsUrl(member.url) ? (
-                              <Button
-                                size="small"
-                                type="link"
-                                icon={<ExportOutlined />}
-                                href={safeHttpsUrl(member.url)}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                              >
-                                官方详情
-                              </Button>
-                            ) : undefined
-                          }
-                        >
-                          <Flex vertical gap={10}>
-                            {benefits.length === 0 ? (
-                              <Text type="secondary">暂无可展示权益项，可点击上方查看官方详情。</Text>
-                            ) : (
-                              benefits.map((benefit) => {
-                                const isDiscount = benefit.kind === '五折购';
-                                const isCampus = benefit.claim_flow === 'campus';
-                                const isGift = benefit.kind === '礼包';
-                                const checkKey = `${member.id}:${benefit.key}`;
-                                const elig = eligibilityResult[checkKey];
-                                const offers = benefit.selection?.offers?.length
-                                  ? benefit.selection.offers
-                                  : benefit.offers ?? [];
-                                const checkableOffers = benefit.selection?.can_check
-                                  ? offers.filter((o) => o.id)
-                                  : [];
-                                const selectedSku =
-                                  eligibilitySelection[checkKey]
-                                  ?? (checkableOffers.length === 1 ? checkableOffers[0]?.id ?? '' : '');
-
-                                return (
-                                  <div
-                                    key={benefit.key}
-                                    style={{
-                                      padding: 10,
-                                      borderRadius: 6,
-                                      border: '1px solid var(--ws-line)',
-                                      background: 'var(--theme-raised)',
-                                    }}
-                                  >
-                                    <Flex align="center" justify="space-between" gap={8} wrap>
-                                      <Text strong>{benefit.name}</Text>
-                                      {benefit.claimed ? (
-                                        <Tag color="success" variant="filled">
-                                          已领取
-                                        </Tag>
-                                      ) : (
-                                        <Tag variant="filled">
-                                          {isGift
-                                            ? benefit.status_label || '状态待查'
-                                            : benefit.claim_pending
-                                              ? isDiscount
-                                                ? '订购状态待核对'
-                                                : '领取状态待核对'
-                                              : benefit.remaining === null || benefit.remaining === undefined
-                                                ? '剩余次数待核对'
-                                                : `本月剩余 ${benefit.remaining} 次`}
-                                        </Tag>
-                                      )}
-                                    </Flex>
-
-                                    {benefit.claimed && benefit.claimed_products && (
-                                      <Flex gap={6} wrap style={{ marginTop: 6 }}>
-                                        {benefit.claimed_products.map((p, idx) => (
-                                          <Tag key={idx} color="success" variant="filled">
-                                            {p}
-                                          </Tag>
-                                        ))}
-                                      </Flex>
-                                    )}
-
-                                    {!benefit.claimed && (
-                                      <Flex vertical gap={8} style={{ marginTop: 8 }}>
-                                        {benefit.local_order_notice && (
-                                          <Text type="warning" style={{ fontSize: 12 }}>
-                                            {benefit.local_order_notice}
-                                          </Text>
-                                        )}
-                                        {isGift && benefit.can_claim && (
-                                          <div>
-                                            <Button
-                                              size="small"
-                                              type="primary"
-                                              onClick={() =>
-                                                openWizard({
-                                                  flow: 'starbucks',
-                                                  title: `${member.name} · ${benefit.name}`,
-                                                  loginId: currentId,
-                                                  memberId: member.id,
-                                                  benefitKey: benefit.key,
-                                                  offers: [],
-                                                  selectedOfferId: '',
-                                                })
-                                              }
-                                            >
-                                              短信验证领取
-                                            </Button>
-                                          </div>
-                                        )}
-                                        {!benefit.claim_pending
-                                          && !benefit.local_order_notice
-                                          && Boolean(benefit.remaining)
-                                          && (isDiscount || isCampus) && (
-                                            <div>
-                                              <Button
-                                                size="small"
-                                                type="primary"
-                                                disabled={offers.length === 0}
-                                                onClick={() =>
-                                                  openWizard({
-                                                    flow: isDiscount ? 'discount' : 'campus',
-                                                    title: `${member.name} · ${benefit.name}`,
-                                                    loginId: currentId,
-                                                    memberId: member.id,
-                                                    benefitKey: benefit.key,
-                                                    offers,
-                                                    selectedOfferId:
-                                                      offers.find((o) =>
-                                                        isDiscount ? Boolean(o.id) : Boolean(o.can_claim),
-                                                      )?.id ?? '',
-                                                  })
-                                                }
-                                              >
-                                                {isDiscount ? '选择五折购商品' : '选择福袋商品'}
-                                              </Button>
-                                            </div>
-                                          )}
-
-                                        {!isGift && !isDiscount && !isCampus && checkableOffers.length > 0 && (
-                                          <Space wrap>
-                                            <Select
-                                              size="small"
-                                              style={{ width: 210 }}
-                                              placeholder={`选择商品（${offers.length} 项）`}
-                                              value={selectedSku || undefined}
-                                              options={checkableOffers.map((o) => ({
-                                                value: o.id,
-                                                label: [o.name, formatPrice(o.price_cents)]
-                                                  .filter(Boolean)
-                                                  .join(' · '),
-                                              }))}
-                                              onChange={(val) => {
-                                                eligibilityAttemptRef.current[checkKey] =
-                                                  (eligibilityAttemptRef.current[checkKey] ?? 0) + 1;
-                                                setEligibilitySelection((prev) => ({
-                                                  ...prev,
-                                                  [checkKey]: val,
-                                                }));
-                                                setEligibilityResult((prev) => {
-                                                  if (!(checkKey in prev)) return prev;
-                                                  const next = { ...prev };
-                                                  delete next[checkKey];
-                                                  return next;
-                                                });
-                                              }}
-                                            />
-                                            <Button
-                                              size="small"
-                                              loading={elig?.checking}
-                                              disabled={!selectedSku}
-                                              onClick={() =>
-                                                void handleCheckEligibility(member, benefit, selectedSku)
-                                              }
-                                            >
-                                              核对领取资格
-                                            </Button>
-                                            {elig && safeHttpsUrl(elig.url) && (
-                                              <Button
-                                                size="small"
-                                                type="link"
-                                                href={safeHttpsUrl(elig.url)}
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                              >
-                                                {elig.eligible ? '到官方确认' : '官方详情'}
-                                              </Button>
-                                            )}
-                                          </Space>
-                                        )}
-
-                                        {elig?.message && (
-                                          <Text
-                                            type={elig.eligible ? 'success' : 'danger'}
-                                            style={{ fontSize: 12 }}
-                                          >
-                                            {elig.message}
-                                          </Text>
-                                        )}
-                                        {(benefit.status_message || benefit.claim_hint || benefit.selection_error) && (
-                                          <Text type="secondary" style={{ fontSize: 12 }}>
-                                            {benefit.status_message || benefit.claim_hint || benefit.selection_error}
-                                          </Text>
-                                        )}
-                                      </Flex>
-                                    )}
-                                  </div>
-                                );
-                              })
-                            )}
-                          </Flex>
-                        </Card>
-                      </Col>
-                    );
-                  })}
-                </Row>
+                {data.members.length > 0 && (
+                  <div className="ws-member-grid">
+                    {data.members.map((member) => (
+                      <MemberCardSection
+                        key={member.id}
+                        member={member}
+                        currentId={currentId}
+                        eligibilitySelection={eligibilitySelection}
+                        eligibilityResult={eligibilityResult}
+                        safeHttpsUrl={safeHttpsUrl}
+                        onSelectEligibilitySku={handleSelectEligibilitySku}
+                        onCheckEligibility={(m, b, sku) => void handleCheckEligibility(m, b, sku)}
+                        onOpenWizard={openWizard}
+                      />
+                    ))}
+                  </div>
+                )}
               </>
             )}
           </Flex>
@@ -820,7 +677,7 @@ export function MemberBenefitsPage() {
       <Drawer
         open={wizard !== null}
         title={wizard?.title || '会员权益领取'}
-        size={520}
+        size={560}
         onClose={() => {
           if (!wizardBusy) setWizard(null);
         }}
@@ -840,28 +697,91 @@ export function MemberBenefitsPage() {
 
             {wizardStep === 0 && (
               <Flex vertical gap={12}>
-                <div>
-                  <Text strong style={{ display: 'block', marginBottom: 6 }}>
-                    选择要领取的商品
+                <Flex align="center" justify="space-between" wrap gap={8}>
+                  <Text strong>
+                    选择要领取的商品（{wizard.offers.length} 款）
                   </Text>
-                  <Select
-                    style={{ width: '100%' }}
+                  {selectedWizardOffer && (
+                    <Tag color="blue" variant="filled" style={{ marginInlineEnd: 0 }}>
+                      已选：{selectedWizardOffer.name}
+                    </Tag>
+                  )}
+                </Flex>
+
+                {wizard.offers.length > 6 && (
+                  <Input
+                    size="small"
+                    allowClear
+                    aria-label="在弹窗中搜索商品"
+                    prefix={<SearchOutlined />}
+                    placeholder="搜索商品名称…"
                     disabled={wizardBusy}
-                    value={wizard.selectedOfferId || undefined}
-                    placeholder="请选择商品"
-                    options={wizard.offers.map((o) => ({
-                      value: o.id,
-                      label:
-                        wizard.flow === 'discount'
-                          ? [o.name, formatPrice(o.price_cents)].filter(Boolean).join(' · ')
-                          : `${o.name}${o.can_claim === false ? ' · 暂不可领取' : ''}`,
-                      disabled: wizard.flow === 'discount' ? !o.id : o.can_claim === false,
-                    }))}
-                    onChange={(value) =>
-                      setWizard((prev) => (prev ? { ...prev, selectedOfferId: value } : null))
-                    }
+                    value={wizardQuery}
+                    onChange={(event) => setWizardQuery(event.target.value)}
                   />
-                </div>
+                )}
+
+                {filteredWizardOffers.length === 0 ? (
+                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的商品。" />
+                ) : (
+                  <div className="ws-member-choice-grid ws-scroll-area" role="radiogroup" aria-label="可选商品">
+                    {filteredWizardOffers.map((offer) => {
+                      const disabled =
+                        wizardBusy || (wizard.flow === 'discount' ? !offer.id : offer.can_claim === false);
+                      const checked = wizard.selectedOfferId === offer.id;
+                      const priceText =
+                        wizard.flow === 'discount'
+                          ? formatOfferPrice(offer.price_cents)
+                          : offer.price_cents === 0
+                            ? '免费'
+                            : formatOfferPrice(offer.price_cents);
+                      return (
+                        <label
+                          key={offer.id || offer.name}
+                          className="ws-member-choice"
+                          data-disabled={disabled ? 'true' : undefined}
+                        >
+                          <input
+                            type="radio"
+                            name="member-wizard-offer"
+                            className="ws-visually-hidden"
+                            value={offer.id}
+                            checked={checked}
+                            disabled={disabled}
+                            onChange={() =>
+                              setWizard((prev) => (prev ? { ...prev, selectedOfferId: offer.id } : null))
+                            }
+                          />
+                          <span className="ws-member-choice-top">
+                            <span className="ws-member-choice-name">{offer.name}</span>
+                            {checked && (
+                              <span className="ws-member-choice-check" aria-hidden="true">
+                                <CheckOutlined />
+                              </span>
+                            )}
+                          </span>
+                          {(priceText || offer.can_claim === false) && (
+                            <span className="ws-member-choice-meta tabular-nums">
+                              {offer.can_claim === false ? (
+                                <Text type="secondary" style={{ fontSize: 11.5 }}>
+                                  暂不可领取
+                                </Text>
+                              ) : (
+                                <span
+                                  className="ws-member-offer-price"
+                                  data-free={offer.price_cents === 0 ? 'true' : undefined}
+                                >
+                                  {priceText}
+                                </span>
+                              )}
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <Button
                   type="primary"
                   loading={wizardBusy}
@@ -875,6 +795,23 @@ export function MemberBenefitsPage() {
 
             {wizardStep === 1 && (
               <Flex vertical gap={12}>
+                {selectedWizardOffer && (
+                  <div className="ws-coupon-detail-box">
+                    <Flex align="center" justify="space-between" gap={8} wrap>
+                      <Text strong>{selectedWizardOffer.name}</Text>
+                      {formatOfferPrice(selectedWizardOffer.price_cents) && (
+                        <Tag
+                          color={selectedWizardOffer.price_cents === 0 ? 'success' : 'blue'}
+                          variant="filled"
+                          className="tabular-nums"
+                          style={{ marginInlineEnd: 0 }}
+                        >
+                          {formatOfferPrice(selectedWizardOffer.price_cents)}
+                        </Tag>
+                      )}
+                    </Flex>
+                  </div>
+                )}
                 {previewPrice && (
                   <Alert
                     type="info"

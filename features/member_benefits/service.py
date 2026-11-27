@@ -431,10 +431,16 @@ class MemberBenefits(StarbucksMixin, SuixinMixin, CampusMixin, DiscountMixin):
         with self.session_factory() as session:
             session.headers.update({'User-Agent': APP_UA, 'Origin': ORIGIN, 'Referer': entry,
                                     'Accept': 'application/json'})
-            self.cache.connect(scope, snapshot, session,
-                               lambda: self._login(session, snapshot, business_type=business_type,
-                                                   token_header=token_header, starbucks_claim=starbucks_claim),
-                               headers=(token_header,))
+            fresh = False
+
+            def initialize():
+                nonlocal fresh
+                fresh = True
+                return self._login(session, snapshot, business_type=business_type,
+                                   token_header=token_header, starbucks_claim=starbucks_claim)
+
+            self.cache.connect(scope, snapshot, session, initialize, headers=(token_header,))
+            session._member_session_fresh = fresh
             yield session
             self.cache.sync(session)
 
@@ -450,6 +456,10 @@ class MemberBenefits(StarbucksMixin, SuixinMixin, CampusMixin, DiscountMixin):
 
     def _catalog(self, session, *, recover=True):
         data = self._read(session, CATALOG, recover=recover, requestSource=1)
+        if (recover and not getattr(session, '_member_session_fresh', False)
+                and (not isinstance(data, dict) or not isinstance(data.get('vipInfoList'), list))
+                and self.cache.recover(session)):
+            data = self._read(session, CATALOG, recover=False, requestSource=1)
         if not isinstance(data, dict):
             raise MemberBenefitsError('未能读取官方会员清单。', 'MEMBER_FORMAT')
         return data
@@ -462,8 +472,16 @@ class MemberBenefits(StarbucksMixin, SuixinMixin, CampusMixin, DiscountMixin):
                 if error.code == 'MEMBER_SESSION_EXPIRED' or 'phone' not in session.headers:
                     raise
                 products, product_note = [], str(error)
+            recovered_before_catalog = getattr(session, '_credential_recovered', False)
             # An expired session can return a successful-looking guest catalogue.
             members = _list_members(self._catalog(session), include_source=True)
+            if not recovered_before_catalog and getattr(session, '_credential_recovered', False):
+                try:
+                    products, product_note = self._products(session, include_source=True), ''
+                except MemberBenefitsError as error:
+                    if error.code == 'MEMBER_SESSION_EXPIRED' or 'phone' not in session.headers:
+                        raise
+                    products, product_note = [], str(error)
             claimed_names = {}
             lookup_claimed_names = True
             for member in members:

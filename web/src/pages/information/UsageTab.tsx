@@ -1,25 +1,29 @@
-import { InfoCircleOutlined } from '@ant-design/icons';
+import {
+  CloudOutlined,
+  IdcardOutlined,
+  MessageOutlined,
+  PhoneOutlined,
+} from '@ant-design/icons';
 import {
   Alert,
   Button,
   Card,
-  Col,
   Collapse,
   Empty,
   Flex,
-  Popover,
-  Progress,
-  Row,
+  Segmented,
   Skeleton,
   Space,
   Tag,
   Tooltip,
   Typography,
 } from 'antd';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import type { UsageGroup, UsageItem, UsageResponse } from '../../api/information';
 import type { AccountPublic } from '../../api/types';
 import { openAccountManager } from '../../core/events';
+import { formatBeijingTime } from '../../core/format';
 
 const { Text } = Typography;
 
@@ -33,52 +37,11 @@ const LOGIN_REQUIRED_CODES = new Set([
   'SERVICES_LOGIN_REQUIRED',
 ]);
 
+type UsageTone = 'flow' | 'voice' | 'sms' | 'low' | 'exhausted' | 'empty';
+
 function formatAmount(value: string | number | null | undefined): string {
   if (value === null || value === undefined || value === '') return '—';
   return String(value);
-}
-
-function formatBeijingTime(iso?: string): string {
-  if (!iso) return '';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return new Intl.DateTimeFormat('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).format(date);
-}
-
-function renderQuantity(
-  item: UsageItem,
-  field: 'total' | 'used' | 'remaining',
-  raw = false,
-) {
-  const display = raw ? undefined : item.display?.[field];
-  const label =
-    item.unlimited && (field === 'total' || field === 'remaining')
-      ? '不限量'
-      : formatAmount(display?.value ?? item[field]);
-  const unit = label !== '不限量' && label !== '—' ? (display?.unit ?? item.unit ?? '') : '';
-  const node = (
-    <span className="tabular-nums">
-      <strong>{label}</strong>
-      {unit ? <Text type="secondary" style={{ fontSize: 12, marginInlineStart: 2 }}>{unit}</Text> : null}
-    </span>
-  );
-  if (display && label !== '不限量' && label !== '—') {
-    return (
-      <Tooltip title={`原始值：${formatAmount(item[field])} ${item.unit ?? ''}`.trim()}>
-        {node}
-      </Tooltip>
-    );
-  }
-  return node;
 }
 
 function hasAmounts(item: UsageItem): boolean {
@@ -90,119 +53,401 @@ function hasAmounts(item: UsageItem): boolean {
   );
 }
 
-function UsageDetailItem({
-  item,
-  inherited,
-}: {
-  item: UsageItem;
-  inherited: { scope?: string; start_at?: string; end_at?: string; description?: string };
-}) {
-  const [showRaw, setShowRaw] = useState(false);
+function resolveResource(item: UsageItem): { resource: UsageItem; collapsed: boolean } {
   const children = item.children ?? [];
   const onlyChild = children.length === 1 ? children[0] : undefined;
   const collapsed = Boolean(
     !hasAmounts(item) && onlyChild && !(onlyChild.children?.length) && hasAmounts(onlyChild),
   );
-  const resource: UsageItem = collapsed && onlyChild ? onlyChild : item;
-  const resourceName = resource !== item && resource.name !== item.name ? resource.name : '';
-  const showScope = item.scope && item.scope !== inherited.scope;
-  const showDates =
-    (item.start_at || item.end_at)
-    && (item.start_at !== inherited.start_at || item.end_at !== inherited.end_at);
-  const showDesc = item.description && item.description !== inherited.description;
+  return { resource: collapsed && onlyChild ? onlyChild : item, collapsed };
+}
 
+function hasDisplayUnitDiff(item: UsageItem): boolean {
+  const { resource } = resolveResource(item);
+  const display = resource.display;
+  if (display) {
+    for (const field of ['remaining', 'used', 'total'] as const) {
+      const shown = display[field];
+      const raw = resource[field];
+      if (!shown || raw === null || raw === undefined || raw === '') continue;
+      const shownUnit = shown.unit ?? resource.unit ?? '';
+      const rawUnit = resource.unit ?? '';
+      if (shownUnit !== rawUnit) return true;
+      if (Number(shown.value) !== Number(raw)) return true;
+    }
+  }
+  return (item.children ?? []).some(hasDisplayUnitDiff);
+}
+
+function formatCompactDate(value?: string | null): string {
+  if (!value) return '';
+  return value
+    .trim()
+    .replace(/^(\d{4}-\d{2}-\d{2})[T ]00:00:00$/, '$1')
+    .replace(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}):00$/, '$1 $2');
+}
+
+function formatDateRange(startAt?: string | null, endAt?: string | null): string {
+  const start = formatCompactDate(startAt);
+  const end = formatCompactDate(endAt);
+  if (start && end) return `${start} ~ ${end}`;
+  if (start) return `自 ${start} 起`;
+  if (end) return `至 ${end}`;
+  return '';
+}
+
+function compactScope(scope: string | undefined, groupName: string): string {
+  if (!scope) return '';
+  const trimmed = scope.trim();
+  if (!trimmed || trimmed === groupName) return '';
+  const prefix = `${groupName} / `;
+  return trimmed.startsWith(prefix) ? trimmed.slice(prefix.length).trim() : trimmed;
+}
+
+function splitPlanClauses(description: string): string[] {
+  const cleaned = description.replace(/^【套餐说明】\s*/, '').trim();
+  if (!cleaned) return [];
+  const parts = cleaned
+    .replace(/([。；;])\s*(?=[1-9]\d?、)/g, '$1\n')
+    .split('\n')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return parts.length > 1 ? parts : [cleaned];
+}
+
+function formatPercentLabel(pct: number | null, remaining: string | number | null | undefined): string {
+  if (pct === null) return '';
+  if (pct < 1 && Number(remaining) > 0) return '<1%';
+  return `${Math.floor(pct)}%`;
+}
+
+function resolveTone(
+  key: string | undefined,
+  pct: number | null,
+  exhausted: boolean,
+  empty: boolean,
+): UsageTone {
+  if (empty) return 'empty';
+  if (exhausted) return 'exhausted';
+  if (pct !== null && pct <= 15) return 'low';
+  if (key === 'voice') return 'voice';
+  if (key === 'sms') return 'sms';
+  return 'flow';
+}
+
+function kindIcon(key?: string): ReactNode {
+  if (key === 'voice') return <PhoneOutlined aria-hidden="true" />;
+  if (key === 'sms') return <MessageOutlined aria-hidden="true" />;
+  return <CloudOutlined aria-hidden="true" />;
+}
+
+function renderQuantity(
+  item: UsageItem,
+  field: 'total' | 'used' | 'remaining',
+  raw = false,
+  hero = false,
+) {
+  const display = raw ? undefined : item.display?.[field];
+  const label =
+    item.unlimited && (field === 'total' || field === 'remaining')
+      ? '不限量'
+      : formatAmount(display?.value ?? item[field]);
+  const unit = label !== '不限量' && label !== '—' ? (display?.unit ?? item.unit ?? '') : '';
+  const rawVal = formatAmount(item[field]);
+  const rawUnit = item.unit ?? '';
+  const differsFromRaw = Boolean(
+    display
+      && label !== '不限量'
+      && label !== '—'
+      && (unit !== rawUnit || Number(display.value) !== Number(item[field])),
+  );
+
+  const node = (
+    <span className={hero ? 'ws-usage-hero-qty tabular-nums' : 'tabular-nums'}>
+      <strong className={hero ? 'ws-usage-hero-num' : undefined}>{label}</strong>
+      {unit ? (
+        <span className={hero ? 'ws-usage-hero-unit' : 'ws-usage-inline-unit'}>{unit}</span>
+      ) : null}
+    </span>
+  );
+
+  if (differsFromRaw) {
+    return (
+      <Tooltip title={`原始值：${rawVal}${rawUnit ? ` ${rawUnit}` : ''}`}>
+        {node}
+      </Tooltip>
+    );
+  }
+  return node;
+}
+
+function UsageProgressRing({
+  label,
+  percent,
+  percentText,
+  tone,
+}: {
+  label: string;
+  percent: number;
+  percentText: string;
+  tone: UsageTone;
+}) {
+  const clamped = Math.max(0, Math.min(100, percent));
   return (
-    <div
-      style={{
-        padding: '8px 10px',
-        borderRadius: 6,
-        background: 'var(--theme-raised)',
-        border: '1px solid var(--ws-line)',
-      }}
-    >
-      <Flex align="center" justify="space-between" gap={8} wrap>
-        <Text strong style={{ fontSize: 13 }}>
-          {item.name}
-        </Text>
-        {resource.display && (
-          <Button
-            size="small"
-            type="link"
-            style={{ paddingInline: 0, height: 'auto', fontSize: 12 }}
-            onClick={() => setShowRaw((prev) => !prev)}
-          >
-            {showRaw ? '换算值' : '查看原始用量'}
-          </Button>
-        )}
-      </Flex>
-
-      {hasAmounts(resource) && (
-        <Flex gap={16} wrap style={{ marginTop: 4, fontSize: 12 }}>
-          <span>
-            <Text type="secondary">已用 </Text>
-            {renderQuantity(resource, 'used', showRaw)}
-          </span>
-          {!resource.used_only && (
-            <>
-              <span>
-                <Text type="secondary">剩余 </Text>
-                {renderQuantity(resource, 'remaining', showRaw)}
-              </span>
-              <span>
-                <Text type="secondary">总量 </Text>
-                {renderQuantity(resource, 'total', showRaw)}
-              </span>
-            </>
-          )}
-        </Flex>
-      )}
-
-      {resource.remaining_percent !== null && resource.remaining_percent !== undefined && (
-        <Progress
-          percent={Number(resource.remaining_percent)}
-          size="small"
-          showInfo={false}
-          style={{ marginTop: 4, marginBottom: 0 }}
-        />
-      )}
-
-      {(showScope || showDates || resourceName || showDesc) && (
-        <Flex vertical gap={2} style={{ marginTop: 4, fontSize: 12 }}>
-          {showScope && <Text type="secondary">适用范围：{item.scope}</Text>}
-          {showDates && (
-            <Text type="secondary">
-              有效期：{item.start_at || '—'} 至 {item.end_at || '—'}
-            </Text>
-          )}
-          {resourceName && <Text type="secondary">资源名称：{resourceName}</Text>}
-          {showDesc && <Text type="secondary">{item.description}</Text>}
-        </Flex>
-      )}
-
-      {!collapsed && children.length > 0 && (
-        <Flex vertical gap={6} style={{ marginTop: 8 }}>
-          {children.map((child, idx) => (
-            <UsageDetailItem
-              key={`${child.name}-${idx}`}
-              item={child}
-              inherited={{ ...inherited, ...item }}
-            />
-          ))}
-        </Flex>
-      )}
+    <div className="ws-usage-ring-wrap" data-tone={tone}>
+      <progress
+        className="ws-usage-ring"
+        value={clamped}
+        max={100}
+        aria-label={`${label}剩余比例`}
+        aria-valuetext={`剩余 ${percentText}`}
+        style={{ '--ring-value': clamped } as CSSProperties}
+      />
+      <div className="ws-usage-ring-center" aria-hidden="true">
+        <span className="ws-usage-ring-pct tabular-nums">{percentText}</span>
+        <span className="ws-usage-ring-sub">剩余</span>
+      </div>
     </div>
   );
 }
 
-function UsageGroupBody({ group }: { group: UsageGroup }) {
-  const shared: { scope?: string; start_at?: string; end_at?: string } = {};
+function UsageOverviewCard({
+  item,
+  showRaw,
+}: {
+  item: UsageItem;
+  showRaw: boolean;
+}) {
+  const quantified = hasAmounts(item);
+  const pct =
+    item.remaining_percent !== null && item.remaining_percent !== undefined
+      ? Number(item.remaining_percent)
+      : null;
+  const exhausted =
+    pct !== null
+    && item.remaining !== null
+    && item.remaining !== undefined
+    && Number(item.remaining) === 0;
+  const low = !exhausted && pct !== null && pct <= 15;
+  const pctText = formatPercentLabel(pct, item.remaining);
+  const tone = resolveTone(item.key, pct, exhausted, !quantified);
+
+  const statusTag = !quantified
+    ? { color: 'default', label: '无套餐余量' }
+    : exhausted
+      ? { color: 'error', label: '已用尽' }
+      : low
+        ? { color: 'warning', label: '余量偏低' }
+        : pct !== null
+          ? { color: 'success', label: '使用中' }
+          : null;
+
+  return (
+    <article className="ws-usage-overview-card" data-tone={tone}>
+      <header className="ws-usage-overview-head">
+        <div className="ws-usage-overview-title-wrap">
+          <span className="ws-usage-kind-icon" data-tone={tone}>
+            {kindIcon(item.key)}
+          </span>
+          <h4 className="ws-usage-overview-title">{item.name}</h4>
+        </div>
+        {statusTag && (
+          <Tag color={statusTag.color} variant="filled" style={{ marginInlineEnd: 0 }}>
+            {statusTag.label}
+          </Tag>
+        )}
+      </header>
+
+      {!quantified ? (
+        <div className="ws-usage-overview-empty">
+          <Text type="secondary" style={{ fontSize: 12.5 }}>
+            当前套餐未包含实时{item.name}余量
+          </Text>
+        </div>
+      ) : (
+        <div className="ws-usage-overview-body">
+          <div className="ws-usage-overview-metrics">
+            <div>
+              <span className="ws-usage-metric-label">
+                {item.used_only ? '已用用量' : '可用余量'}
+              </span>
+              {renderQuantity(item, item.used_only ? 'used' : 'remaining', showRaw, true)}
+            </div>
+            {!item.used_only && (
+              <div className="ws-usage-submetrics">
+                <span>
+                  <Text type="secondary">已用 </Text>
+                  {renderQuantity(item, 'used', showRaw)}
+                </span>
+                <span className="ws-usage-dot" aria-hidden="true">·</span>
+                <span>
+                  <Text type="secondary">总量 </Text>
+                  {renderQuantity(item, 'total', showRaw)}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {pct !== null && (
+            <UsageProgressRing
+              label={item.name}
+              percent={pct}
+              percentText={pctText}
+              tone={tone}
+            />
+          )}
+        </div>
+      )}
+    </article>
+  );
+}
+
+function UsageDetailItem({
+  item,
+  groupKey,
+  groupName,
+  inherited,
+  showRaw,
+}: {
+  item: UsageItem;
+  groupKey?: string;
+  groupName: string;
+  inherited: { scope?: string; start_at?: string | null; end_at?: string | null; description?: string };
+  showRaw: boolean;
+}) {
+  const children = item.children ?? [];
+  const { resource, collapsed } = resolveResource(item);
+  const resourceName = resource !== item && resource.name !== item.name ? resource.name : '';
+  const showScope = item.scope && item.scope !== inherited.scope ? compactScope(item.scope, groupName) : '';
+  const dateRange =
+    (item.start_at || item.end_at)
+    && (item.start_at !== inherited.start_at || item.end_at !== inherited.end_at)
+      ? formatDateRange(item.start_at, item.end_at)
+      : '';
+  const showDesc = item.description && item.description !== inherited.description;
+
+  const pct =
+    resource.remaining_percent !== null && resource.remaining_percent !== undefined
+      ? Number(resource.remaining_percent)
+      : null;
+  const exhausted =
+    pct !== null
+    && resource.remaining !== null
+    && resource.remaining !== undefined
+    && Number(resource.remaining) === 0;
+  const pctText = formatPercentLabel(pct, resource.remaining);
+  const barTone = resolveTone(groupKey, pct, exhausted, false);
+
+  return (
+    <article
+      className="ws-usage-detail-card"
+      data-exhausted={exhausted ? 'true' : undefined}
+    >
+      <header className="ws-usage-detail-head">
+        <h5 className="ws-usage-detail-title" title={item.name}>
+          {item.name}
+        </h5>
+        <div className="ws-usage-detail-badges">
+          {exhausted ? (
+            <Tag color="error" variant="filled" style={{ marginInlineEnd: 0 }}>
+              已用尽
+            </Tag>
+          ) : pct !== null ? (
+            <Tag
+              color={pct <= 15 ? 'warning' : groupKey === 'voice' ? 'success' : 'blue'}
+              variant="filled"
+              className="tabular-nums"
+              style={{ marginInlineEnd: 0 }}
+            >
+              余 {pctText}
+            </Tag>
+          ) : null}
+        </div>
+      </header>
+
+      {hasAmounts(resource) && (
+        <div className="ws-usage-detail-metrics">
+          <div className="ws-usage-detail-nums">
+            {!resource.used_only && (
+              <span>
+                <Text type="secondary">剩余 </Text>
+                {renderQuantity(resource, 'remaining', showRaw)}
+              </span>
+            )}
+            <span>
+              <Text type="secondary">已用 </Text>
+              {renderQuantity(resource, 'used', showRaw)}
+            </span>
+            {!resource.used_only && (
+              <span>
+                <Text type="secondary">总量 </Text>
+                {renderQuantity(resource, 'total', showRaw)}
+              </span>
+            )}
+          </div>
+
+          {pct !== null && (
+            <progress
+              className="ws-usage-bar"
+              data-tone={barTone}
+              value={Math.max(0, Math.min(100, pct))}
+              max={100}
+              aria-label={`${item.name}剩余比例`}
+              aria-valuetext={exhausted ? '已用尽 0%' : `剩余 ${pctText}`}
+            />
+          )}
+        </div>
+      )}
+
+      {(dateRange || showScope || resourceName || showDesc) && (
+        <footer className="ws-usage-detail-meta">
+          {dateRange && (
+            <span className="ws-usage-meta-pill tabular-nums">有效期 {dateRange}</span>
+          )}
+          {resourceName && <span className="ws-usage-meta-pill">{resourceName}</span>}
+          {showScope && <span className="ws-usage-meta-pill">{showScope}</span>}
+          {showDesc && (
+            <Text type="secondary" style={{ fontSize: 12, flexBasis: '100%' }}>
+              {item.description}
+            </Text>
+          )}
+        </footer>
+      )}
+
+      {!collapsed && children.length > 0 && (
+        <div className="ws-usage-children-list">
+          {children.map((child, idx) => (
+            <UsageDetailItem
+              key={`${child.name}-${idx}`}
+              item={child}
+              groupKey={groupKey}
+              groupName={groupName}
+              inherited={{ ...inherited, ...item }}
+              showRaw={showRaw}
+            />
+          ))}
+        </div>
+      )}
+    </article>
+  );
+}
+
+function UsageGroupSection({
+  group,
+  showRaw,
+}: {
+  group: UsageGroup;
+  showRaw: boolean;
+}) {
+  const shared: { scope?: string; start_at?: string | null; end_at?: string | null } = {};
   const first = group.items[0];
-  if (group.items.length > 1 && first) {
+  if (group.items.length > 0 && first) {
     if (first.scope && group.items.every((item) => item.scope === first.scope)) {
       shared.scope = first.scope;
     }
     if (
-      (first.start_at || first.end_at)
+      group.items.length > 1
+      && (first.start_at || first.end_at)
       && group.items.every(
         (item) => item.start_at === first.start_at && item.end_at === first.end_at,
       )
@@ -212,51 +457,134 @@ function UsageGroupBody({ group }: { group: UsageGroup }) {
     }
   }
 
+  const sharedScopeLabel = compactScope(shared.scope, group.name);
+  const sharedDates = formatDateRange(shared.start_at, shared.end_at);
+  const exhaustedCount = group.items.filter((item) => {
+    const { resource } = resolveResource(item);
+    return (
+      resource.remaining_percent !== null
+      && resource.remaining_percent !== undefined
+      && resource.remaining !== null
+      && resource.remaining !== undefined
+      && Number(resource.remaining) === 0
+    );
+  }).length;
+
   return (
-    <Flex vertical gap={8}>
-      {(shared.scope && shared.scope !== group.name) || shared.start_at || shared.end_at ? (
-        <Flex gap={12} wrap style={{ fontSize: 12 }}>
-          {shared.scope && shared.scope !== group.name && (
-            <Text type="secondary">适用范围：{shared.scope}</Text>
+    <section aria-label={group.name}>
+      <details className="ws-coupon-disclosure" open>
+        <summary className="ws-coupon-disclosure-summary">
+          <span className="ws-coupon-disclosure-title">{group.name}</span>
+          <Tag variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
+            {group.items.length} 项
+          </Tag>
+          {exhaustedCount > 0 && (
+            <Tag color="error" variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
+              {exhaustedCount} 项已用尽
+            </Tag>
           )}
-          {(shared.start_at || shared.end_at) && (
-            <Text type="secondary">
-              有效期：{shared.start_at || '—'} 至 {shared.end_at || '—'}
-            </Text>
+          {(sharedScopeLabel || sharedDates) && (
+            <span className="ws-coupon-disclosure-note tabular-nums">
+              {[sharedScopeLabel, sharedDates ? `有效期 ${sharedDates}` : '']
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
           )}
-        </Flex>
-      ) : null}
-      {group.items.map((item, idx) => (
-        <UsageDetailItem key={`${item.name}-${idx}`} item={item} inherited={shared} />
-      ))}
-    </Flex>
+        </summary>
+        <div className="ws-coupon-disclosure-body">
+          <div className="ws-usage-detail-grid">
+            {group.items.map((item, idx) => (
+              <UsageDetailItem
+                key={`${item.name}-${idx}`}
+                item={item}
+                groupKey={group.key}
+                groupName={group.name}
+                inherited={shared}
+                showRaw={showRaw}
+              />
+            ))}
+          </div>
+        </div>
+      </details>
+    </section>
   );
 }
 
-function PlanPopoverContent({ items }: { items: UsageItem[] }) {
-  const renderPlanNode = (item: UsageItem, idx: number) => (
-    <div key={`${item.name}-${idx}`} style={{ marginBottom: 8 }}>
-      <Flex justify="space-between" gap={12}>
-        <Text strong style={{ fontSize: 13 }}>
-          {item.name}
-        </Text>
-        {(item.unlimited || (item.total !== null && item.total !== undefined && item.total !== '')) &&
-          renderQuantity(item, 'total')}
-      </Flex>
-      {item.description && item.description !== item.name && (
-        <Text type="secondary" style={{ fontSize: 12, display: 'block' }}>
-          {item.description}
-        </Text>
-      )}
-      {item.children && item.children.length > 0 && (
-        <div style={{ paddingInlineStart: 12, marginTop: 4 }}>
-          {item.children.map((child, childIdx) => renderPlanNode(child, childIdx))}
-        </div>
-      )}
-    </div>
-  );
+function PlanBanner({ planItems }: { planItems: UsageItem[] }) {
+  if (planItems.length === 0) return null;
+  const primary = planItems[0]!;
+  const included = primary.children ?? [];
+  const clauses = primary.description ? splitPlanClauses(primary.description) : [];
+  const extraPlans = planItems.slice(1);
 
-  return <div style={{ maxWidth: 360, maxHeight: 360, overflowY: 'auto' }}>{items.map(renderPlanNode)}</div>;
+  return (
+    <section className="ws-usage-plan-card" aria-label="当前套餐信息">
+      <div className="ws-usage-plan-head">
+        <div className="ws-usage-plan-title-row">
+          <span className="ws-usage-plan-icon" aria-hidden="true">
+            <IdcardOutlined />
+          </span>
+          <div className="ws-usage-plan-titles">
+            <span className="ws-usage-plan-kicker">当前套餐</span>
+            <strong className="ws-usage-plan-name">{primary.name}</strong>
+          </div>
+        </div>
+
+        {included.length > 0 && (
+          <div className="ws-usage-plan-chips">
+            {included.map((child, idx) => {
+              const isReserve = child.scope === '预约套餐';
+              const hasTotal =
+                child.unlimited
+                || (child.total !== null && child.total !== undefined && child.total !== '');
+              return (
+                <Tag
+                  key={`${child.name}-${idx}`}
+                  color={isReserve ? 'warning' : 'blue'}
+                  variant="filled"
+                  className="tabular-nums"
+                  style={{ marginInlineEnd: 0 }}
+                >
+                  {isReserve ? `预约：${child.name}` : child.name}
+                  {hasTotal ? (
+                    <>
+                      {' '}
+                      {child.unlimited
+                        ? '不限量'
+                        : `${child.display?.total?.value ?? child.total}${child.display?.total?.unit ?? child.unit ?? ''}`}
+                    </>
+                  ) : null}
+                </Tag>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {(clauses.length > 0 || extraPlans.length > 0) && (
+        <details className="ws-usage-plan-details">
+          <summary className="ws-usage-plan-summary">
+            查看套餐资费与规则说明
+          </summary>
+          <div className="ws-usage-plan-clauses">
+            {clauses.map((clause, idx) => (
+              <p key={idx} className="ws-usage-plan-clause">
+                {clause}
+              </p>
+            ))}
+            {extraPlans.map((plan, idx) => (
+              <div key={`${plan.name}-${idx}`} className="ws-usage-plan-extra">
+                <Text strong style={{ fontSize: 12.5 }}>{plan.name}</Text>
+                {plan.description && (
+                  <p className="ws-usage-plan-clause">{plan.description}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+    </section>
+  );
 }
 
 export interface UsageTabProps {
@@ -276,40 +604,47 @@ export function UsageTab({
   errorMessage,
   errorCode,
 }: UsageTabProps) {
+  const [unitMode, setUnitMode] = useState<'display' | 'raw'>('display');
+  const showRaw = unitMode === 'raw';
+
   const needsLogin = Boolean(
     selectedAccount
       && (LOGIN_REQUIRED_CODES.has(errorCode)
         || (!usage && selectedAccount.status === 'login_required')),
   );
 
-  const planItems = (usage?.groups ?? [])
-    .filter((group) => group.name === '套餐信息')
-    .flatMap((group) => group.items);
-  const allGroups = (usage?.groups ?? []).filter(
-    (group) => group.name !== '其他资源' && group.name !== '套餐信息',
+  const planItems = useMemo(
+    () =>
+      (usage?.groups ?? [])
+        .filter((group) => group.name === '套餐信息')
+        .flatMap((group) => group.items),
+    [usage],
   );
 
-  const rank = (item: UsageItem) => {
-    if (item.key !== 'flow') return FLOW_ORDER.length + 1;
-    const idx = FLOW_ORDER.indexOf(item.name);
-    return idx === -1 ? FLOW_ORDER.length : idx;
-  };
-  const overviewItems = [...(usage?.overview ?? [])].sort((a, b) => rank(a) - rank(b));
-  const smsCount = overviewItems.filter((item) => item.key === 'sms').length;
-  const attachedIndices = new Set<number>();
+  const detailGroups = useMemo(
+    () =>
+      (usage?.groups ?? []).filter(
+        (group) => group.name !== '其他资源' && group.name !== '套餐信息' && group.items.length > 0,
+      ),
+    [usage],
+  );
 
-  const cardEntries = overviewItems.map((item) => {
-    const detailIdx = allGroups.findIndex(
-      (group, idx) =>
-        group.key === item.key
-        && !attachedIndices.has(idx)
-        && (group.name === item.name || (item.key === 'sms' && smsCount === 1)),
-    );
-    if (detailIdx !== -1) attachedIndices.add(detailIdx);
-    return { item, attachedGroup: detailIdx !== -1 ? allGroups[detailIdx] : null };
-  });
+  const overviewItems = useMemo(() => {
+    const rank = (item: UsageItem) => {
+      if (item.key !== 'flow') return FLOW_ORDER.length + 1;
+      const idx = FLOW_ORDER.indexOf(item.name);
+      return idx === -1 ? FLOW_ORDER.length : idx;
+    };
+    return [...(usage?.overview ?? [])].sort((a, b) => rank(a) - rank(b));
+  }, [usage]);
 
-  const extraGroups = allGroups.filter((_, idx) => !attachedIndices.has(idx));
+  const supportsRawToggle = useMemo(
+    () =>
+      overviewItems.some(hasDisplayUnitDiff)
+      || detailGroups.some((group) => group.items.some(hasDisplayUnitDiff)),
+    [overviewItems, detailGroups],
+  );
+
   const notes = usage?.notes ?? [];
 
   const syncText = loading
@@ -317,7 +652,7 @@ export function UsageTab({
       ? '正在刷新，显示上次查询结果…'
       : '正在查询官方套餐余量…'
     : usage?.queried_at
-      ? `北京时间 · 最近查询 ${formatBeijingTime(usage.queried_at)}`
+      ? `北京时间 · 最近查询 ${formatBeijingTime(usage.queried_at, 'dateTimeSeconds')}`
       : errorMessage
         ? '查询未完成'
         : refreshingAccounts
@@ -328,17 +663,20 @@ export function UsageTab({
     <Flex vertical gap={12}>
       <Flex align="center" justify="space-between" wrap gap={8}>
         <Space size={8} wrap>
-          <Text strong>{selectedAccount?.phone_masked ?? '尚未选择账号'}</Text>
-          {planItems[0] && (
-            <Popover
-              title="套餐包含信息"
-              trigger="click"
-              content={<PlanPopoverContent items={planItems} />}
-            >
-              <Button size="small" icon={<InfoCircleOutlined />}>
-                {planItems[0].name}
-              </Button>
-            </Popover>
+          <Text strong className="tabular-nums">
+            {selectedAccount?.phone_masked ?? '尚未选择账号'}
+          </Text>
+          {supportsRawToggle && (
+            <Segmented
+              size="small"
+              aria-label="用量单位显示方式"
+              value={unitMode}
+              onChange={(value) => setUnitMode(value as 'display' | 'raw')}
+              options={[
+                { value: 'display', label: '换算单位' },
+                { value: 'raw', label: '原始单位' },
+              ]}
+            />
           )}
         </Space>
         <Text type="secondary" style={{ fontSize: 12 }} className="tabular-nums">
@@ -366,16 +704,14 @@ export function UsageTab({
       )}
 
       {loading && !usage ? (
-        <Row gutter={[12, 12]}>
+        <div className="ws-usage-overview-grid">
           {[1, 2, 3].map((idx) => (
-            <Col key={idx} xs={24} md={12} xl={8}>
-              <Card size="small">
-                <Skeleton active paragraph={{ rows: 3 }} />
-              </Card>
-            </Col>
+            <Card key={idx} size="small">
+              <Skeleton active paragraph={{ rows: 2 }} />
+            </Card>
           ))}
-        </Row>
-      ) : cardEntries.length === 0 && extraGroups.length === 0 ? (
+        </div>
+      ) : overviewItems.length === 0 && detailGroups.length === 0 && planItems.length === 0 ? (
         <Card size="small">
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}
@@ -392,110 +728,30 @@ export function UsageTab({
         </Card>
       ) : (
         <>
-          <Row gutter={[12, 12]}>
-            {cardEntries.map(({ item, attachedGroup }, idx) => {
-              const exhausted =
-                item.remaining_percent !== null
-                && item.remaining_percent !== undefined
-                && item.remaining !== null
-                && item.remaining !== undefined
-                && Number(item.remaining) === 0;
-              const pct =
-                item.remaining_percent !== null && item.remaining_percent !== undefined
-                  ? Number(item.remaining_percent)
-                  : null;
-              const tiny = pct !== null && pct < 1 && Number(item.remaining) > 0;
-              const pctText =
-                pct === null ? '' : tiny ? '<1%' : `${Math.floor(pct)}%`;
+          <PlanBanner planItems={planItems} />
 
-              return (
-                <Col key={`${item.name}-${idx}`} xs={24} md={12} xl={8}>
-                  <Card
-                    size="small"
-                    title={item.name}
-                    extra={
-                      pct !== null ? (
-                        <Tag color={exhausted ? 'error' : 'success'} variant="filled">
-                          {exhausted ? '已用尽' : '使用中'}
-                        </Tag>
-                      ) : undefined
-                    }
-                  >
-                    <Flex align="center" justify="space-between" gap={12}>
-                      <Flex vertical gap={6} style={{ minWidth: 0 }}>
-                        <div>
-                          <Text type="secondary" style={{ fontSize: 12, display: 'block' }}>
-                            {item.used_only ? '已用流量' : '可用余量'}
-                          </Text>
-                          <div style={{ fontSize: 22, lineHeight: 1.25 }}>
-                            {renderQuantity(item, item.used_only ? 'used' : 'remaining')}
-                          </div>
-                        </div>
-                        {!item.used_only && (
-                          <Space size={12} wrap style={{ fontSize: 12 }}>
-                            <span>
-                              <Text type="secondary">已用 </Text>
-                              {renderQuantity(item, 'used')}
-                            </span>
-                            <span>
-                              <Text type="secondary">总量 </Text>
-                              {renderQuantity(item, 'total')}
-                            </span>
-                          </Space>
-                        )}
-                      </Flex>
+          {overviewItems.length > 0 && (
+            <div className="ws-usage-overview-grid">
+              {overviewItems.map((item, idx) => (
+                <UsageOverviewCard
+                  key={`${item.key ?? 'item'}-${item.name}-${idx}`}
+                  item={item}
+                  showRaw={showRaw}
+                />
+              ))}
+            </div>
+          )}
 
-                      {pct !== null && (
-                        <Progress
-                          type="dashboard"
-                          size={76}
-                          percent={Math.max(0, Math.min(100, pct))}
-                          status={exhausted ? 'exception' : 'normal'}
-                          format={() => (
-                            <span style={{ fontSize: 12 }} className="tabular-nums">
-                              {pctText}
-                            </span>
-                          )}
-                        />
-                      )}
-                    </Flex>
-
-                    {attachedGroup && (
-                      <Collapse
-                        ghost
-                        size="small"
-                        style={{ marginTop: 8 }}
-                        items={[
-                          {
-                            key: 'detail',
-                            label: `展开详细信息（${attachedGroup.items.length} 项）`,
-                            children: <UsageGroupBody group={attachedGroup} />,
-                          },
-                        ]}
-                      />
-                    )}
-                  </Card>
-                </Col>
-              );
-            })}
-          </Row>
-
-          {extraGroups.length > 0 && (
-            <Collapse
-              size="small"
-              items={extraGroups.map((group, idx) => ({
-                key: `${group.name}-${idx}`,
-                label: (
-                  <Flex align="center" justify="space-between" style={{ width: '100%' }}>
-                    <span>{group.name}</span>
-                    <Tag variant="filled" className="tabular-nums">
-                      {group.items.length} 项
-                    </Tag>
-                  </Flex>
-                ),
-                children: <UsageGroupBody group={group} />,
-              }))}
-            />
+          {detailGroups.length > 0 && (
+            <Flex vertical gap={10}>
+              {detailGroups.map((group, idx) => (
+                <UsageGroupSection
+                  key={`${group.key ?? 'group'}-${group.name}-${idx}`}
+                  group={group}
+                  showRaw={showRaw}
+                />
+              ))}
+            </Flex>
           )}
         </>
       )}

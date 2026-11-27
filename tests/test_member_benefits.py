@@ -411,6 +411,86 @@ class MemberBenefitsTests(unittest.TestCase):
         self.assertEqual(self.auth_count, 2)
         self.assertFalse(any(url.endswith(CATALOG) for _, url in self.calls))
 
+    def test_cached_session_recovers_once_when_catalog_returns_missing_vip_list(self):
+        first = self.service.query('login-a')
+        self.assertEqual(self.auth_count, 1)
+        self.assertEqual([row['id'] for row in first['members']], ['1297', '1055'])
+
+        stale_token = 'private-token-1'
+        original_factory = self.service.session_factory
+
+        def stale_session_factory():
+            session = original_factory()
+            original_request = session.request
+
+            def wrapped(method, url, **kwargs):
+                if url.endswith(CATALOG) and session.headers.get('phone') == stale_token:
+                    self.calls.append((method, url))
+                    return Mock(status_code=200, json=lambda: {'code': 0, 'data': {'vipInfoList': None}})
+                if url.endswith(PRODUCTS + 'bizInfo/get') and kwargs['json']['token'] == stale_token:
+                    self.calls.append((method, url))
+                    return Mock(status_code=200, json=lambda: {'code': '-1', 'message': 'upstream'})
+                return original_request(method, url, **kwargs)
+
+            session.request = wrapped
+            return session
+
+        self.service.session_factory = stale_session_factory
+        self.calls.clear()
+        second = self.service.query('login-a')
+        self.assertEqual(self.auth_count, 2)
+        self.assertEqual([row['id'] for row in second['members']], ['1297', '1055'])
+        self.assertEqual(second['products'][0]['key'], 's1')
+        self.assertEqual(second['product_note'], '')
+        self.assertEqual(sum(url.endswith(CATALOG) for _, url in self.calls), 2)
+        self.assertEqual(sum(url.endswith(PRODUCTS + 'bizInfo/get') for _, url in self.calls), 2)
+
+    def test_cached_session_catalog_recovery_is_bounded_when_vip_list_stays_invalid(self):
+        self.service.query('login-a')
+        self.assertEqual(self.auth_count, 1)
+        self.calls.clear()
+        self.catalog = {'vipInfoList': None}
+        with self.assertRaises(MemberBenefitsError) as raised:
+            self.service.query('login-a')
+        self.assertEqual((raised.exception.status, raised.exception.code), (502, 'MEMBER_FORMAT'))
+        self.assertEqual(self.auth_count, 2)
+        self.assertEqual(sum(url.endswith(CATALOG) for _, url in self.calls), 2)
+
+    def test_fresh_session_does_not_relogin_when_catalog_returns_missing_vip_list(self):
+        self.catalog = {'vipInfoList': None}
+        with self.assertRaises(MemberBenefitsError) as raised:
+            self.service.query('login-a')
+        self.assertEqual((raised.exception.status, raised.exception.code), (502, 'MEMBER_FORMAT'))
+        self.assertEqual(self.auth_count, 1)
+        self.assertEqual(sum(url.endswith(CATALOG) for _, url in self.calls), 1)
+
+    def test_offers_recovers_cached_session_when_catalog_returns_missing_vip_list(self):
+        self.catalog['vipInfoList'][1]['activityInfoList'][0].update(
+            activityId=227, folderId=9172, markType=1, orderSkuList=[89])
+        key = self.service.query('login-a')['members'][1]['benefits'][0]['key']
+        self.assertEqual(self.auth_count, 1)
+
+        stale_token = 'private-token-1'
+        original_factory = self.service.session_factory
+
+        def stale_session_factory():
+            session = original_factory()
+            original_request = session.request
+
+            def wrapped(method, url, **kwargs):
+                if url.endswith(CATALOG) and session.headers.get('phone') == stale_token:
+                    self.calls.append((method, url))
+                    return Mock(status_code=200, json=lambda: {'code': 0, 'data': {}})
+                return original_request(method, url, **kwargs)
+
+            session.request = wrapped
+            return session
+
+        self.service.session_factory = stale_session_factory
+        data = self.service.offers('login-a', '1055', key, '88')
+        self.assertEqual(self.auth_count, 2)
+        self.assertEqual(data['offers'], [{'id': '88', 'name': '样例权益', 'price_cents': 0}])
+
     def test_duplicate_member_products_keep_their_own_quota_and_price(self):
         members = _list_members({'vipInfoList': [
             {'memberId': 1447, 'vipCode': 'CS81180102', 'vipName': '黔心选铂金会员',

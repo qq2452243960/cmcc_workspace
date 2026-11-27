@@ -8,17 +8,15 @@ import {
   Descriptions,
   Empty,
   Flex,
-  Grid,
   Input,
   Modal,
   Segmented,
   Select,
+  Skeleton,
   Space,
-  Table,
   Tag,
   Typography,
 } from 'antd';
-import type { TableColumnsType } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   fetchCouponNotices,
@@ -38,32 +36,37 @@ import { ApiError } from '../../core/http';
 import { WORKSPACE_EVENTS, openAccountManager, subscribeWindowEvents } from '../../core/events';
 import { useRefreshQueue } from '../../shell/hooks/useRefreshQueue';
 import { WorkspaceShell } from '../../shell/WorkspaceShell';
+import { CATEGORIES, LOGIN_REQUIRED_CODES } from './couponConstants';
 import {
-  CATEGORIES,
-  COUPON_STATES,
-  LOGIN_REQUIRED_CODES,
-  USE_NAMES,
-} from './couponConstants';
+  CouponSection,
+  amountText,
+  buildCouponView,
+  cleanCouponMultiline,
+  cleanCouponText,
+} from './CouponSection';
+import type { CouponViewModel } from './CouponSection';
 import { CouponUseModal } from './CouponUseModal';
 import type { CouponModalMode } from './CouponUseModal';
 
 const { Paragraph, Text, Title } = Typography;
 
-function amountText(item: CouponItem): string {
-  return item.amount ? `${item.amount}${item.unit || ''}` : '—';
-}
+const SORT_OPTIONS = [
+  { value: 'default', label: '综合排序' },
+  { value: 'expiring', label: '即将过期优先' },
+  { value: 'recent', label: '最近领取' },
+  { value: 'oldest', label: '最早领取' },
+];
 
 export function CouponsPage() {
   const { message } = App.useApp();
-  const screens = Grid.useBreakpoint();
-  const isCompact = screens.md === false;
   const [accounts, setAccounts] = useState<AccountPublic[]>([]);
   const [reminderCounts, setReminderCounts] = useState<Record<string, CouponReminderAccount>>({});
   const [loginId, setLoginId] = useState('');
   const [couponState, setCouponState] = useState<'available' | 'history'>('available');
   const [sort, setSort] = useState('default');
   const [availableSort, setAvailableSort] = useState('default');
-  const [category, setCategory] = useState('all');
+  const [category, setCategory] = useState<'all' | 'fee' | 'flow' | 'other'>('all');
+  const [onlyActionable, setOnlyActionable] = useState(false);
   const [search, setSearch] = useState('');
 
   const [items, setItems] = useState<CouponItem[]>([]);
@@ -383,6 +386,7 @@ export function CouponsPage() {
     if (next === couponState) return;
     setCouponState(next);
     stateRef.current = next;
+    if (next === 'history') setOnlyActionable(false);
     const nextSort = next === 'history' ? 'default' : availableSort;
     setSort(nextSort);
     sortRef.current = nextSort;
@@ -431,147 +435,71 @@ export function CouponsPage() {
     });
   }, []);
 
+  const handleCouponAction = useCallback((view: CouponViewModel) => {
+    if (view.pending) setModalMode({ kind: 'payment', order: view.pending, item: view.item });
+    else if (view.lockedFee) setModalMode({ kind: 'locked', item: view.item });
+    else if (view.useLabel) setModalMode({ kind: 'use', item: view.item });
+    else setDetailItem(view.item);
+  }, []);
+
   const selectedAccount = accounts.find((a) => a.id === loginId);
 
-  const shownItems = useMemo(() => {
+  const nowMs = useMemo(() => Date.now(), [items, couponState, pendingOrders]);
+
+  const allViews = useMemo(
+    () => items.map((item) => buildCouponView(item, couponState, pendingOrders, nowMs)),
+    [items, couponState, pendingOrders, nowMs],
+  );
+
+  const summaryCounts = useMemo(() => {
+    const counts = { fee: 0, flow: 0, other: 0, actionable: 0 };
+    for (const view of allViews) {
+      const key = view.item.category;
+      if (key === 'fee') counts.fee += 1;
+      else if (key === 'flow') counts.flow += 1;
+      else counts.other += 1;
+      if (view.isActionable) counts.actionable += 1;
+    }
+    return counts;
+  }, [allViews]);
+
+  const shownViews = useMemo(() => {
     const needle = search.trim().toLocaleLowerCase();
-    return items.filter(
-      (item) =>
-        (category === 'all' || item.category === category)
-        && (!needle || item.name.toLocaleLowerCase().includes(needle)),
-    );
-  }, [items, category, search]);
+    return allViews.filter((view) => {
+      const catKey =
+        view.item.category === 'fee' || view.item.category === 'flow'
+          ? view.item.category
+          : 'other';
+      if (category !== 'all' && catKey !== category) return false;
+      if (onlyActionable && !view.isActionable) return false;
+      if (!needle) return true;
+      const haystack = `${view.name} ${view.description} ${view.source} ${view.amount}${view.unit}`.toLocaleLowerCase();
+      return haystack.includes(needle);
+    });
+  }, [allViews, category, onlyActionable, search]);
 
   const grouped = useMemo(() => {
-    const buckets: Record<string, CouponItem[]> = { fee: [], flow: [], other: [] };
-    for (const item of shownItems) {
-      const key = item.category in buckets ? item.category : 'other';
-      buckets[key]!.push(item);
+    const buckets: Record<'fee' | 'flow' | 'other', CouponViewModel[]> = {
+      fee: [],
+      flow: [],
+      other: [],
+    };
+    for (const view of shownViews) {
+      const key =
+        view.item.category === 'fee' || view.item.category === 'flow'
+          ? view.item.category
+          : 'other';
+      buckets[key].push(view);
     }
     return buckets;
-  }, [shownItems]);
+  }, [shownViews]);
 
-  const describeCoupon = (item: CouponItem) => {
-    const remainingMs = item.expires_at ? Date.parse(item.expires_at) - Date.now() : NaN;
-    const usable = item.status === 'available' && !(remainingMs <= 0);
-    const worth = usable && item.worth_recharging;
-    const expiring =
-      couponState === 'available'
-      && (item.use_kind !== 'recharge' || worth)
-      && remainingMs > 0
-      && remainingMs <= 3 * 24 * 60 * 60 * 1000;
-    const statusLabel =
-      COUPON_STATES[item.status ?? '']
-      || item.status
-      || (couponState === 'available' ? '可使用' : '历史记录');
-    const statusColor =
-      item.status === 'available' || (!item.status && couponState === 'available')
-        ? 'success'
-        : item.status === '官方状态 9'
-          ? 'warning'
-          : 'default';
-    const pending = pendingOrders.find((o) => o.coupon_id === item.id);
-    const lockedFee =
-      !pending
-      && couponState === 'available'
-      && item.category === 'fee'
-      && item.status === '官方状态 9';
-    const useLabel = pending
-      ? pending.status_message
-        ? '核对订单'
-        : '继续支付'
-      : lockedFee
-        ? '核对原订单'
-        : item.use_kind
-          ? USE_NAMES[item.use_kind]
-          : '';
-    const onAction = () => {
-      if (pending) setModalMode({ kind: 'payment', order: pending, item });
-      else if (lockedFee) setModalMode({ kind: 'locked', item });
-      else if (useLabel) setModalMode({ kind: 'use', item });
-      else setDetailItem(item);
-    };
-    return { usable, worth, expiring, statusLabel, statusColor, useLabel, onAction };
-  };
+  const isFiltered = Boolean(search.trim()) || category !== 'all' || onlyActionable;
 
-  const columns: TableColumnsType<CouponItem> = [
-    {
-      title: '卡券名称 / 来源',
-      key: 'name',
-      render: (_, item) => {
-        const { usable, worth, expiring } = describeCoupon(item);
-        return (
-          <Flex vertical gap={2} style={{ minWidth: 0 }}>
-            <Space size={6} wrap>
-              <Text strong>{item.name}</Text>
-              {couponState === 'available' && usable && item.category === 'fee' && item.use_kind === 'exchange' && (
-                <Tag color="success" variant="filled">值得兑</Tag>
-              )}
-              {couponState === 'available' && worth && item.recharge_discount && (
-                <Tag color="blue" variant="filled">{item.recharge_discount}</Tag>
-              )}
-              {expiring && <Tag color="warning" variant="filled">快过期</Tag>}
-            </Space>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              {item.source || '来源未提供'}
-            </Text>
-          </Flex>
-        );
-      },
-    },
-    {
-      title: '面额',
-      key: 'amount',
-      width: 90,
-      render: (_, item) => (
-        <Text strong className="tabular-nums ws-nowrap">
-          {amountText(item)}
-        </Text>
-      ),
-    },
-    {
-      title: '有效期至',
-      dataIndex: 'expires_at',
-      key: 'expires_at',
-      width: 148,
-      render: (v?: string) => (
-        <Text type="secondary" className="tabular-nums ws-nowrap" style={{ fontSize: 12 }}>
-          {formatBeijingTime(v, 'dateTimeMinutes')}
-        </Text>
-      ),
-    },
-    {
-      title: '状态',
-      key: 'status',
-      width: 100,
-      render: (_, item) => {
-        const { statusLabel, statusColor } = describeCoupon(item);
-        return (
-          <Tag color={statusColor} variant="filled" style={{ marginInlineEnd: 0 }}>
-            {statusLabel}
-          </Tag>
-        );
-      },
-    },
-    {
-      title: '操作',
-      key: 'action',
-      width: 112,
-      align: 'right',
-      render: (_, item) => {
-        const { useLabel, onAction } = describeCoupon(item);
-        return (
-          <Button
-            size="small"
-            type={useLabel ? 'primary' : 'default'}
-            onClick={onAction}
-          >
-            {useLabel || '详情'}
-          </Button>
-        );
-      },
-    },
-  ];
+  const detailView = useMemo(
+    () => (detailItem ? buildCouponView(detailItem, couponState, pendingOrders, nowMs) : null),
+    [detailItem, couponState, pendingOrders, nowMs],
+  );
 
   const railItems = useMemo(
     () =>
@@ -585,6 +513,17 @@ export function CouponsPage() {
       })),
     [accounts, reminderCounts],
   );
+
+  const resetFilters = () => {
+    setCategory('all');
+    setOnlyActionable(false);
+    setSearch('');
+  };
+
+  const showActionableToggle =
+    couponState === 'available'
+    && summaryCounts.actionable > 0
+    && summaryCounts.actionable < allViews.length;
 
   return (
     <WorkspaceShell title="我的卡券">
@@ -679,7 +618,7 @@ export function CouponsPage() {
                       }}
                     >
                       <Flex vertical gap={2}>
-                        <Text strong>{order.coupon_name || '充值订单'}</Text>
+                        <Text strong>{cleanCouponText(order.coupon_name) || '充值订单'}</Text>
                         <Text type="secondary" style={{ fontSize: 12 }} className="tabular-nums">
                           订单 {order.order_id}
                           {order.amount ? ` · 实付 ¥${order.amount}` : ''}
@@ -706,63 +645,9 @@ export function CouponsPage() {
             )}
 
             <Card size="small">
-              {isCompact ? (
-                <Flex vertical gap={8}>
-                  <Flex align="center" justify="space-between" gap={8}>
-                    <Segmented
-                      size="small"
-                      value={couponState}
-                      onChange={(v) => handleStateChange(v as 'available' | 'history')}
-                      options={[
-                        { value: 'available', label: '可使用' },
-                        { value: 'history', label: '卡券历史' },
-                      ]}
-                    />
-                    <Text type="secondary" style={{ fontSize: 12 }} className="tabular-nums">
-                      {items.length > 0
-                        ? `已加载 ${items.length}${total !== null ? ` / ${total}` : ''} 张`
-                        : syncText}
-                    </Text>
-                  </Flex>
-                  <Flex gap={8}>
-                    <Select
-                      size="small"
-                      style={{ flex: 1, minWidth: 0 }}
-                      value={category}
-                      onChange={setCategory}
-                      options={[
-                        { value: 'all', label: '全部分类' },
-                        { value: 'fee', label: '话费券' },
-                        { value: 'flow', label: '流量券' },
-                        { value: 'other', label: '其他卡券' },
-                      ]}
-                    />
-                    <Select
-                      size="small"
-                      style={{ flex: 1, minWidth: 0 }}
-                      disabled={couponState === 'history'}
-                      value={sort}
-                      onChange={handleSortChange}
-                      options={[
-                        { value: 'default', label: '默认排序' },
-                        { value: 'expiring', label: '即将过期优先' },
-                        { value: 'amount', label: '面额从大到小' },
-                      ]}
-                    />
-                  </Flex>
-                  <Input
-                    size="small"
-                    allowClear
-                    prefix={<SearchOutlined />}
-                    placeholder="搜索卡券名称"
-                    style={{ width: '100%' }}
-                    value={search}
-                    onChange={(event) => setSearch(event.target.value)}
-                  />
-                </Flex>
-              ) : (
-                <Flex align="center" justify="space-between" wrap gap={8}>
-                  <Space wrap>
+              <Flex vertical gap={10}>
+                <div className="ws-coupon-toolbar-row">
+                  <div className="ws-coupon-toolbar-controls">
                     <Segmented
                       size="small"
                       value={couponState}
@@ -774,171 +659,126 @@ export function CouponsPage() {
                     />
                     <Select
                       size="small"
-                      style={{ width: 120 }}
-                      value={category}
-                      onChange={setCategory}
-                      options={[
-                        { value: 'all', label: '全部分类' },
-                        { value: 'fee', label: '话费券' },
-                        { value: 'flow', label: '流量券' },
-                        { value: 'other', label: '其他卡券' },
-                      ]}
-                    />
-                    <Select
-                      size="small"
-                      style={{ width: 145 }}
+                      aria-label="卡券排序"
+                      style={{ minWidth: 132 }}
                       disabled={couponState === 'history'}
                       value={sort}
                       onChange={handleSortChange}
-                      options={[
-                        { value: 'default', label: '默认排序' },
-                        { value: 'expiring', label: '即将过期优先' },
-                        { value: 'amount', label: '面额从大到小' },
-                      ]}
+                      options={SORT_OPTIONS}
                     />
                     <Input
                       size="small"
                       allowClear
+                      aria-label="搜索卡券名称、说明或来源"
                       prefix={<SearchOutlined />}
-                      placeholder="搜索卡券名称"
-                      style={{ width: 180 }}
+                      placeholder="搜索名称、说明或来源"
+                      className="ws-coupon-search-input"
                       value={search}
                       onChange={(event) => setSearch(event.target.value)}
                     />
-                  </Space>
-                  <Text type="secondary" style={{ fontSize: 12 }} className="tabular-nums">
+                  </div>
+                  <Text type="secondary" style={{ fontSize: 12 }} className="tabular-nums ws-nowrap">
                     {items.length > 0
-                      ? `已加载 ${items.length}${total !== null ? ` / ${total}` : ''} 张`
+                      ? isFiltered
+                        ? `匹配 ${shownViews.length} / ${items.length}${total !== null && total !== items.length ? `（共 ${total}）` : ''} 张`
+                        : `已加载 ${items.length}${total !== null ? ` / ${total}` : ''} 张`
                       : syncText}
                   </Text>
-                </Flex>
-              )}
+                </div>
+
+                {items.length > 0 && (
+                  <div className="ws-coupon-filter-bar" role="group" aria-label="按卡券分类筛选">
+                    {(
+                      [
+                        { key: 'all', label: '全部', count: allViews.length },
+                        { key: 'fee', label: CATEGORIES.fee, count: summaryCounts.fee },
+                        { key: 'flow', label: CATEGORIES.flow, count: summaryCounts.flow },
+                        { key: 'other', label: CATEGORIES.other, count: summaryCounts.other },
+                      ] as const
+                    ).map((chip) => {
+                      const active = category === chip.key;
+                      return (
+                        <button
+                          key={chip.key}
+                          type="button"
+                          className="ws-coupon-filter-pill"
+                          data-active={active ? 'true' : undefined}
+                          data-empty={chip.key !== 'all' && chip.count === 0 ? 'true' : undefined}
+                          aria-pressed={active}
+                          onClick={() => setCategory(chip.key)}
+                        >
+                          <span>{chip.label}</span>
+                          <span className="ws-coupon-filter-count tabular-nums">{chip.count}</span>
+                        </button>
+                      );
+                    })}
+
+                    {showActionableToggle && (
+                      <button
+                        type="button"
+                        className="ws-coupon-filter-pill ws-coupon-filter-pill-actionable"
+                        data-active={onlyActionable ? 'true' : undefined}
+                        aria-pressed={onlyActionable}
+                        onClick={() => setOnlyActionable((prev) => !prev)}
+                      >
+                        <span>仅看可直接用</span>
+                        <span className="ws-coupon-filter-count tabular-nums">
+                          {summaryCounts.actionable}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </Flex>
             </Card>
 
-            {shownItems.length === 0 ? (
+            {loading && items.length === 0 ? (
+              <Card size="small" aria-label="正在查询该账号卡券">
+                <Flex vertical gap={14}>
+                  <Skeleton active title={{ width: '28%' }} paragraph={{ rows: 2 }} />
+                  <Skeleton active title={{ width: '36%' }} paragraph={{ rows: 2 }} />
+                </Flex>
+              </Card>
+            ) : shownViews.length === 0 ? (
               <Card size="small">
                 <Empty
                   image={Empty.PRESENTED_IMAGE_SIMPLE}
                   description={
-                    loading
-                      ? '正在查询该账号卡券…'
-                      : !selectedAccount
-                        ? '请先通过账号管理登录账号。'
-                        : selectedAccount.status !== 'active'
-                          ? '此账号暂不可用，请恢复登录。'
-                          : queryFailed
-                            ? '本次查询未完成，请点击“刷新卡券”重试。'
-                            : '暂无匹配的卡券。'
+                    !selectedAccount
+                      ? '请先通过账号管理登录账号。'
+                      : selectedAccount.status !== 'active'
+                        ? '此账号暂不可用，请恢复登录。'
+                        : queryFailed
+                          ? '本次查询未完成，请点击“刷新卡券”重试。'
+                          : isFiltered
+                            ? '当前筛选条件下暂无匹配的卡券。'
+                            : couponState === 'available'
+                              ? '此账号暂无可用卡券。'
+                              : '此账号暂无卡券历史。'
                   }
-                />
+                >
+                  {isFiltered && items.length > 0 && (
+                    <Button size="small" onClick={resetFilters}>
+                      重置筛选
+                    </Button>
+                  )}
+                </Empty>
               </Card>
             ) : (
               <Flex vertical gap={12}>
                 {(['fee', 'flow', 'other'] as const).map((key) => {
-                  const list = grouped[key] ?? [];
+                  const list = grouped[key];
                   if (category !== 'all' && category !== key) return null;
-                  if (key === 'other' && list.length === 0) return null;
-                  if (category === 'all' && list.length === 0) return null;
+                  if (list.length === 0) return null;
                   return (
-                    <Card
+                    <CouponSection
                       key={key}
-                      size="small"
-                      styles={{ body: { padding: 0 } }}
-                      title={
-                        <Space size={8}>
-                          <span>{CATEGORIES[key]}</span>
-                          <Tag variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
-                            {list.length} 张
-                          </Tag>
-                        </Space>
-                      }
-                    >
-                      {isCompact ? (
-                        <div>
-                          {list.map((item) => {
-                            const {
-                              usable,
-                              worth,
-                              expiring,
-                              statusLabel,
-                              statusColor,
-                              useLabel,
-                              onAction,
-                            } = describeCoupon(item);
-                            return (
-                              <div key={item.id} className="ws-coupon-mobile-item">
-                                <Flex vertical gap={6}>
-                                  <Flex align="flex-start" justify="space-between" gap={10}>
-                                    <Flex vertical gap={2} style={{ minWidth: 0, flex: 1 }}>
-                                      <Space size={4} wrap>
-                                        <Text strong style={{ wordBreak: 'break-word' }}>
-                                          {item.name}
-                                        </Text>
-                                        {couponState === 'available'
-                                          && usable
-                                          && item.category === 'fee'
-                                          && item.use_kind === 'exchange' && (
-                                            <Tag color="success" variant="filled" style={{ marginInlineEnd: 0 }}>
-                                              值得兑
-                                            </Tag>
-                                          )}
-                                        {couponState === 'available' && worth && item.recharge_discount && (
-                                          <Tag color="blue" variant="filled" style={{ marginInlineEnd: 0 }}>
-                                            {item.recharge_discount}
-                                          </Tag>
-                                        )}
-                                        {expiring && (
-                                          <Tag color="warning" variant="filled" style={{ marginInlineEnd: 0 }}>
-                                            快过期
-                                          </Tag>
-                                        )}
-                                      </Space>
-                                      <Text type="secondary" style={{ fontSize: 12 }}>
-                                        {item.source || '来源未提供'}
-                                      </Text>
-                                    </Flex>
-                                    <Text
-                                      strong
-                                      className="tabular-nums ws-nowrap"
-                                      style={{ fontSize: 15, flexShrink: 0 }}
-                                    >
-                                      {amountText(item)}
-                                    </Text>
-                                  </Flex>
-                                  <Flex align="center" justify="space-between" gap={8} wrap>
-                                    <Space size={6} wrap>
-                                      <Text type="secondary" className="tabular-nums" style={{ fontSize: 12 }}>
-                                        至 {formatBeijingTime(item.expires_at, 'dateTimeMinutes')}
-                                      </Text>
-                                      <Tag color={statusColor} variant="filled" style={{ marginInlineEnd: 0 }}>
-                                        {statusLabel}
-                                      </Tag>
-                                    </Space>
-                                    <Button
-                                      size="small"
-                                      type={useLabel ? 'primary' : 'default'}
-                                      onClick={onAction}
-                                    >
-                                      {useLabel || '详情'}
-                                    </Button>
-                                  </Flex>
-                                </Flex>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      ) : (
-                        <Table
-                          rowKey="id"
-                          size="small"
-                          tableLayout="fixed"
-                          columns={columns}
-                          dataSource={list}
-                          pagination={false}
-                          scroll={{ x: 660 }}
-                        />
-                      )}
-                    </Card>
+                      categoryKey={key}
+                      views={list}
+                      collapsible={key === 'other' && category === 'all'}
+                      onAction={handleCouponAction}
+                      onDetail={setDetailItem}
+                    />
                   );
                 })}
               </Flex>
@@ -964,12 +804,28 @@ export function CouponsPage() {
 
       <Modal
         open={detailItem !== null}
-        title={detailItem?.name || '卡券详情'}
-        footer={<Button onClick={() => setDetailItem(null)}>关闭</Button>}
+        title={detailView?.name || '卡券详情'}
+        footer={
+          <Space>
+            <Button onClick={() => setDetailItem(null)}>关闭</Button>
+            {detailView?.useLabel && (
+              <Button
+                type="primary"
+                onClick={() => {
+                  const current = detailView;
+                  setDetailItem(null);
+                  handleCouponAction(current);
+                }}
+              >
+                {detailView.useLabel}
+              </Button>
+            )}
+          </Space>
+        }
         onCancel={() => setDetailItem(null)}
         destroyOnHidden
       >
-        {detailItem && (
+        {detailItem && detailView && (
           <Flex vertical gap={12}>
             <Descriptions size="small" column={1} bordered>
               <Descriptions.Item label="分类">
@@ -977,19 +833,30 @@ export function CouponsPage() {
               </Descriptions.Item>
               <Descriptions.Item label="面额">{amountText(detailItem)}</Descriptions.Item>
               <Descriptions.Item label="状态">
-                {COUPON_STATES[detailItem.status ?? ''] || detailItem.status || '—'}
+                <Tag color={detailView.statusColor} variant="filled" style={{ marginInlineEnd: 0 }}>
+                  {detailView.statusLabel}
+                </Tag>
               </Descriptions.Item>
               <Descriptions.Item label="所属账号">
                 {selectedAccount?.phone_masked || '—'}
               </Descriptions.Item>
-              <Descriptions.Item label="来源">{detailItem.source || '—'}</Descriptions.Item>
+              <Descriptions.Item label="来源">{detailView.source || '—'}</Descriptions.Item>
               <Descriptions.Item label="有效期至">
-                {formatBeijingTime(detailItem.expires_at, 'dateTimeMinutes')}
+                <span className="tabular-nums">
+                  {detailView.expiry.formatted}
+                  {detailView.expiry.relativeLabel ? ` · ${detailView.expiry.relativeLabel}` : ''}
+                </span>
               </Descriptions.Item>
             </Descriptions>
-            <Paragraph type="secondary" style={{ marginBottom: 0 }}>
-              {detailItem.description || '官方暂未提供详细使用说明，请在中国移动 APP 中查看。'}
-            </Paragraph>
+            <div className="ws-coupon-detail-box">
+              <Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>
+                使用说明
+              </Text>
+              <Paragraph style={{ marginBottom: 0, whiteSpace: 'pre-wrap' }}>
+                {cleanCouponMultiline(detailItem.description)
+                  || '官方暂未提供详细使用说明，请在中国移动 APP 中查看。'}
+              </Paragraph>
+            </div>
           </Flex>
         )}
       </Modal>

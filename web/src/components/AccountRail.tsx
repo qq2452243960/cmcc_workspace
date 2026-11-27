@@ -4,7 +4,7 @@ import {
   MobileOutlined,
   SearchOutlined,
 } from '@ant-design/icons';
-import { Badge, Button, Card, Empty, Flex, Grid, Input, Select, Tag, Typography, theme as antdTheme } from 'antd';
+import { Badge, Button, Flex, Grid, Input, Select, Tag, Typography, theme as antdTheme } from 'antd';
 import { useMemo, useState } from 'react';
 import { buildAccountManagerUrl } from '../core/events';
 import { AccountStatusTag } from './StatusBadge';
@@ -52,7 +52,7 @@ export function AccountRail({
 }: AccountRailProps) {
   const { token } = antdTheme.useToken();
   const screens = useBreakpoint();
-  const isCompact = screens.lg === false;
+  const isCompact = screens.sm === false;
   const [query, setQuery] = useState('');
 
   const filtered = useMemo(() => {
@@ -76,65 +76,50 @@ export function AccountRail({
       })),
     ];
     return (
-      <Card size="small">
-        <Flex align="center" gap={8} wrap>
-          <Text strong style={{ flexShrink: 0 }}>
-            {title}
-          </Text>
-          <Select
-            aria-label={title}
-            style={{ flex: 1, minWidth: 110 }}
-            value={selectedId}
-            onChange={onSelect}
-            options={options}
-            showSearch={{ optionFilterProp: 'label' }}
-            placeholder={emptyText}
-          />
-          <Button size="small" href={buildAccountManagerUrl()}>
-            管理
-          </Button>
-        </Flex>
-      </Card>
+      <div className="ws-account-bar-sticky">
+        <div className="ws-account-bar-card ws-account-bar-card-compact">
+          <Flex align="center" gap={8} wrap>
+            <Text strong style={{ flexShrink: 0 }}>
+              {title}
+            </Text>
+            <Select
+              aria-label={title}
+              style={{ flex: 1, minWidth: 110 }}
+              value={selectedId}
+              onChange={onSelect}
+              options={options}
+              showSearch={{ optionFilterProp: 'label' }}
+              placeholder={emptyText}
+            />
+            <Button size="small" href={buildAccountManagerUrl()}>
+              管理
+            </Button>
+          </Flex>
+        </div>
+      </div>
     );
   }
 
   return (
-    <Card
-      size="small"
-      className="ws-account-rail-card"
-      title={
-        <Flex align="center" justify="space-between" gap={8}>
-          <Flex align="center" gap={6}>
-            <span>{title}</span>
+    <div className="ws-account-bar-sticky">
+      <div className="ws-account-bar-card">
+        <div className="ws-account-bar">
+          <div className="ws-account-bar-lead">
+            <Text strong style={{ fontSize: 13 }} className="ws-nowrap">
+              {title}
+            </Text>
             <Tag variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
               {items.length}
             </Tag>
-          </Flex>
-          <Button size="small" type="link" href={buildAccountManagerUrl()} style={{ paddingInline: 0 }}>
-            管理
-          </Button>
-        </Flex>
-      }
-      styles={{ body: { padding: 10 } }}
-    >
-      <Flex vertical gap={8}>
-        {searchable && items.length > 4 && (
-          <Input
-            size="small"
-            allowClear
-            prefix={<SearchOutlined style={{ color: token.colorTextTertiary }} />}
-            placeholder="搜索账号或尾号"
-            aria-label="搜索账号或尾号"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-        )}
+          </div>
 
-        <div
-          className="ws-scroll-area ws-scroll-shadows"
-          style={{ maxHeight: 'calc(100dvh - 220px)', overflowY: 'auto' }}
-        >
-          <Flex vertical gap={4}>
+          <span className="ws-account-bar-sep" aria-hidden="true" />
+
+          <div
+            className="ws-account-strip ws-scroll-area"
+            role="group"
+            aria-label={title}
+          >
             {allowAll && (
               <button
                 type="button"
@@ -143,23 +128,19 @@ export function AccountRail({
                 aria-current={selectedId === '' ? 'true' : undefined}
                 onClick={() => onSelect('')}
               >
-                <Flex align="center" gap={8} style={{ minWidth: 0, flex: 1 }}>
-                  <span
-                    aria-hidden="true"
-                    className="ws-rail-avatar"
-                    style={{
-                      background:
-                        selectedId === '' ? token.colorPrimaryBg : token.colorFillTertiary,
-                      color:
-                        selectedId === '' ? token.colorPrimary : token.colorTextSecondary,
-                    }}
-                  >
-                    <AppstoreOutlined />
-                  </span>
-                  <Text strong={selectedId === ''} style={{ fontSize: 13 }}>
-                    {allLabel}
-                  </Text>
-                </Flex>
+                <span
+                  aria-hidden="true"
+                  className="ws-rail-avatar"
+                  style={{
+                    background:
+                      selectedId === '' ? token.colorPrimaryBg : token.colorFillTertiary,
+                    color:
+                      selectedId === '' ? token.colorPrimary : token.colorTextSecondary,
+                  }}
+                >
+                  <AppstoreOutlined />
+                </span>
+                <span className="ws-rail-name">{allLabel}</span>
                 {allCount !== undefined && (
                   <Tag variant="filled" className="tabular-nums" style={{ marginInlineEnd: 0 }}>
                     {allCount}
@@ -169,7 +150,9 @@ export function AccountRail({
             )}
 
             {filtered.length === 0 ? (
-              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={emptyText} />
+              <Text type="secondary" style={{ fontSize: 12, paddingInline: 4 }}>
+                {emptyText}
+              </Text>
             ) : (
               filtered.map((item) => {
                 const selected = selectedId === item.id;
@@ -185,49 +168,35 @@ export function AccountRail({
                     aria-current={selected ? 'true' : undefined}
                     onClick={() => onSelect(item.id)}
                   >
-                    <Flex align="center" gap={8} style={{ minWidth: 0, flex: 1 }}>
-                      <span
-                        aria-hidden="true"
-                        className="ws-rail-avatar tabular-nums"
-                        style={{
-                          background: needsLogin
-                            ? token.colorErrorBg
-                            : selected
-                              ? token.colorPrimaryBg
-                              : isActive
-                                ? token.colorSuccessBg
-                                : token.colorWarningBg,
-                          color: needsLogin
-                            ? token.colorError
-                            : selected
-                              ? token.colorPrimary
-                              : isActive
-                                ? token.colorSuccess
-                                : token.colorWarning,
-                        }}
-                      >
-                        {needsLogin ? <ExclamationCircleOutlined /> : tail || <MobileOutlined />}
-                      </span>
-                      <Flex vertical style={{ minWidth: 0, flex: 1 }}>
-                        <Text strong={selected} className="ws-clamp-1" style={{ fontSize: 13, lineHeight: 1.35 }}>
-                          {item.name}
-                        </Text>
-                        {item.phoneMasked && item.phoneMasked !== item.name && (
-                          <Text
-                            type="secondary"
-                            className="tabular-nums"
-                            style={{ fontSize: 11, lineHeight: 1.35 }}
-                          >
-                            {item.phoneMasked}
-                          </Text>
-                        )}
-                        {needsLogin && (
-                          <div style={{ marginTop: 3 }}>
-                            <AccountStatusTag status={item.status} />
-                          </div>
-                        )}
-                      </Flex>
-                    </Flex>
+                    <span
+                      aria-hidden="true"
+                      className="ws-rail-avatar tabular-nums"
+                      style={{
+                        background: needsLogin
+                          ? token.colorErrorBg
+                          : selected
+                            ? token.colorPrimaryBg
+                            : isActive
+                              ? token.colorSuccessBg
+                              : token.colorWarningBg,
+                        color: needsLogin
+                          ? token.colorError
+                          : selected
+                            ? token.colorPrimary
+                            : isActive
+                              ? token.colorSuccess
+                              : token.colorWarning,
+                      }}
+                    >
+                      {needsLogin ? <ExclamationCircleOutlined /> : tail || <MobileOutlined />}
+                    </span>
+                    <span className="ws-rail-text">
+                      <span className="ws-rail-name">{item.name}</span>
+                      {item.phoneMasked && item.phoneMasked !== item.name && (
+                        <span className="ws-rail-phone tabular-nums">{item.phoneMasked}</span>
+                      )}
+                    </span>
+                    {needsLogin && <AccountStatusTag status={item.status} />}
                     {item.badgeCount !== undefined && item.badgeCount > 0 && (
                       <Badge
                         count={item.badgeCount}
@@ -246,9 +215,27 @@ export function AccountRail({
                 );
               })
             )}
-          </Flex>
+          </div>
+
+          <div className="ws-account-bar-tools">
+            {searchable && items.length > 5 && (
+              <Input
+                size="small"
+                allowClear
+                prefix={<SearchOutlined style={{ color: token.colorTextTertiary }} />}
+                placeholder="搜索账号"
+                aria-label="搜索账号或尾号"
+                style={{ width: 140 }}
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+              />
+            )}
+            <Button size="small" type="link" href={buildAccountManagerUrl()} style={{ paddingInline: 4 }}>
+              管理
+            </Button>
+          </div>
         </div>
-      </Flex>
-    </Card>
+      </div>
+    </div>
   );
 }

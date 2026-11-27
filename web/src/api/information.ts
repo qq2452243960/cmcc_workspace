@@ -24,8 +24,8 @@ export interface UsageItem {
   used_only?: boolean;
   remaining_percent?: string | number | null;
   used_percent?: string | number | null;
-  start_at?: string;
-  end_at?: string;
+  start_at?: string | null;
+  end_at?: string | null;
   description?: string;
   display?: {
     total?: UsageDisplayValue;
@@ -41,10 +41,17 @@ export interface UsageGroup {
   items: UsageItem[];
 }
 
+export interface UsageUnavailableQuery {
+  name: string;
+  code?: string;
+  message?: string;
+}
+
 export interface UsageResponse {
   overview: UsageItem[];
   groups: UsageGroup[];
   notes: string[];
+  unavailable_queries?: UsageUnavailableQuery[];
   message?: string;
   queried_at?: string;
   account?: AccountPublic;

@@ -1,6 +1,6 @@
 import { Alert, Card, Collapse, Descriptions, Drawer, Empty, Flex, Spin, Tag, Typography } from 'antd';
 import type { LingxiAttempt, LingxiTask } from '../api/lingxi';
-import { formatBeijingTime } from '../pages/lingxi-tasks/taskModel';
+import { formatBeijingTime } from '../core/format';
 import { TaskStateTag } from './StatusBadge';
 
 const { Paragraph, Text } = Typography;
@@ -44,14 +44,18 @@ function AttemptCard({ attempt }: { attempt: LingxiAttempt }) {
               key: 'planned',
               label: '计划时间',
               children: (
-                <Text className="tabular-nums">{formatBeijingTime(attempt.planned_at, true)}</Text>
+                <Text className="tabular-nums">
+                  {formatBeijingTime(attempt.planned_at, 'dateTimeMillis', { invalidFallback: '—' })}
+                </Text>
               ),
             },
             {
               key: 'sent',
               label: '实际发起',
               children: (
-                <Text className="tabular-nums">{formatBeijingTime(attempt.sent_at, true)}</Text>
+                <Text className="tabular-nums">
+                  {formatBeijingTime(attempt.sent_at, 'dateTimeMillis', { invalidFallback: '—' })}
+                </Text>
               ),
             },
             ...(attempt.queued_at
@@ -61,7 +65,7 @@ function AttemptCard({ attempt }: { attempt: LingxiAttempt }) {
                     label: '排队信息',
                     children: (
                       <Text className="tabular-nums">
-                        入队 {formatBeijingTime(attempt.queued_at, true)} · 等待{' '}
+                        入队 {formatBeijingTime(attempt.queued_at, 'dateTimeMillis', { invalidFallback: '—' })} · 等待{' '}
                         {attempt.queue_wait_seconds === undefined
                           ? '中'
                           : `${attempt.queue_wait_seconds} 秒`}
@@ -208,7 +212,7 @@ export function ExecutionDrawer({ open, loading, task, error, onClose }: Executi
                       {[...task.history].reverse().map((run, runIndex) => (
                         <Flex vertical gap={8} key={`${run.run_at}-${runIndex}`}>
                           <Text type="secondary" className="tabular-nums">
-                            执行轮次：{formatBeijingTime(run.run_at)}
+                            执行轮次：{formatBeijingTime(run.run_at, 'dateTimeSeconds', { invalidFallback: '—' })}
                           </Text>
                           {run.attempts.map((attempt) => (
                             <AttemptCard

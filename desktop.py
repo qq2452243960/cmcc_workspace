@@ -194,6 +194,7 @@ def main():
     from app import app
     app.config['SESSION_COOKIE_NAME']='lingxi_desktop_session'
     app.extensions['recharge_app'].config['SESSION_COOKIE_NAME']='lingxi_desktop_recharge_session'
+    from workspace.lifecycle import start_runtime_services, stop_runtime_services
     from workspace.network_access import create_http_server
     from workspace.clients.desktop_browser import DefaultBrowserWindow,wait_for_page
     quit_event=threading.Event();token=secrets.token_urlsafe(32);icon=None
@@ -228,15 +229,7 @@ def main():
     write_control(instance)
     threading.Thread(target=server.run,daemon=True,name='desktop-http').start()
     wait_for_page(url)
-    app.extensions['update_checker'].start()
-    app.extensions['session_maintenance'].start()
-    app.extensions['lingxi_scheduler'].start()
-    app.extensions['checkin_scheduler'].start()
-    app.extensions['monthly_coupon_scheduler'].start()
-    app.extensions['star_day_scheduler'].start()
-    app.extensions['net_age_surprise_scheduler'].start()
-    app.extensions['platform_manager'].start()
-    app.extensions['recharge_app'].extensions['scheduler'].start()
+    start_runtime_services(app)
     try:
         if options.headless:quit_event.wait()
         else:
@@ -254,27 +247,16 @@ def main():
             icon.run()
     finally:
         signal_quit(quit_event,window)
-        logger=logging.getLogger(__name__)
-        for name,action in (
-            ('update_checker',lambda:app.extensions['update_checker'].shutdown()),
-            ('session_maintenance',lambda:app.extensions['session_maintenance'].stop()),
-            ('lingxi_scheduler',lambda:app.extensions['lingxi_scheduler'].shutdown()),
-            ('checkin_scheduler',lambda:app.extensions['checkin_scheduler'].shutdown()),
-            ('monthly_coupon_scheduler',lambda:app.extensions['monthly_coupon_scheduler'].shutdown()),
-            ('star_day_scheduler',lambda:app.extensions['star_day_scheduler'].shutdown()),
-            ('net_age_surprise_scheduler',lambda:app.extensions['net_age_surprise_scheduler'].shutdown()),
-            ('platform_manager',lambda:app.extensions['platform_manager'].shutdown()),
-            ('recharge_scheduler',lambda:app.extensions['recharge_app'].extensions['scheduler'].stop()),
-            ('regular_executor',lambda:app.extensions['regular_executor'].shutdown(wait=False,cancel_futures=True) if app.extensions.get('regular_executor') is not None else None),
-            ('server',server.close),
-            ('database',lambda:app.extensions['database'].close() if app.extensions.get('database') is not None else None),
-            ('control_file',lambda:control_file.unlink(missing_ok=True)),
-            ('lock',lock.close),
-        ):
-            try:
-                action()
-            except Exception:
-                logger.exception('停止桌面组件失败：%s',name)
+        stop_runtime_services(
+            app,
+            server=server,
+            extra_steps=(
+                ('control_file', lambda: control_file.unlink(missing_ok=True)),
+                ('lock', lock.close),
+            ),
+            label='桌面',
+            logger=logging.getLogger(__name__),
+        )
 
 
 if __name__=='__main__':

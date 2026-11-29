@@ -112,9 +112,11 @@ class CouponRedemptionMixin:
                     raise CouponUseError('官方未返回完整短信认证信息，请重新查询此券。', 'RULE_MISSING', 409)
             else:
                 operation.rule = self._rule(operation, row)
-                requires_sms = str(row.get('smsCheck')) == '1' or kind == 'exchange' and _money(row.get('valueFormat') or row.get('couponValue')) > 3
+                requires_sms = str(row.get('smsCheck')) == '1'
             raw_amount = row.get('valueFormat') or row.get('couponValue')
             amount = _money(raw_amount) if kind in ('exchange','recharge') else None
+            if kind == 'exchange' and amount > 3:
+                requires_sms = True
             if operation.kind == 'recharge':
                 if requires_sms:
                     raise CouponUseError('此充值券需要 APP 二次验证，请前往 APP 使用。', 'VERIFICATION_REQUIRED', 409)
@@ -130,6 +132,8 @@ class CouponRedemptionMixin:
                 'choices': [{'value': choice['value'], 'label': choice['label']} for choice in operation.choices],
                 'message': '确认后提交兑换申请，无需支付费用。' if operation.kind != 'recharge' else
                     '确认后生成待支付充值订单，并显示官方支付入口。请在 30 分钟内支付；未付且未取消时，原券会占用 48 小时。'}
+            if requires_sms:
+                operation.preview['message'] = '本次兑换需要短信验证。请获取并填写当前账号的 6 位验证码，再确认兑换。'
             if retry_of:
                 operation.preview['message'] = '官方当前显示此券可用，上次结果仍未确认。点击“确认兑换”才会重新提交；本次不会自动重试。'
             with self.lock:

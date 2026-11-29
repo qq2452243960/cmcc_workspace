@@ -366,7 +366,7 @@ describe('Audit regression coverage (S-04, B-03, B-04, B-15)', () => {
 
     // 1. payment mode
     fireEvent.click(screen.getByText('继续支付').closest('button')!);
-    expect(await screen.findByText('需要恢复共享账号登录')).toBeInTheDocument();
+    expect(await screen.findByText('暂未取得支付链接')).toBeInTheDocument();
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 60));
     });

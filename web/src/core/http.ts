@@ -176,15 +176,26 @@ export async function copyToClipboard(text: string): Promise<boolean> {
       // Fall through to legacy textarea selection on non-HTTPS LAN origins.
     }
   }
+  if (typeof document.execCommand !== 'function') return false;
+  const previousFocus = document.activeElement;
   const field = document.createElement('textarea');
   field.value = text;
   field.readOnly = true;
   field.className = 'sr-copy-buffer';
-  document.body.append(field);
-  field.select();
-  const copied = document.execCommand('copy');
-  field.remove();
-  return copied;
+  const container = previousFocus?.closest('dialog[open], [role="dialog"]') ?? document.body;
+  container.append(field);
+  try {
+    field.focus({ preventScroll: true });
+    field.select();
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
+      previousFocus.focus({ preventScroll: true });
+    }
+  }
 }
 
 export function resetHttpStateForTest(): void {

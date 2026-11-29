@@ -370,6 +370,11 @@
     getPayment.disabled=useBusy||(captchaRequired&&!captchaToken);
     getPayment.hidden=!showPayment||!orderPayable;
     $('coupons-use-relogin').hidden=!needsLogin;
+    const paymentRetry=needsLogin&&relogin.resume==='payment';
+    $('coupons-relogin-open').hidden=paymentRetry;
+    $('coupons-payment-resume').hidden=!paymentRetry;
+    $('coupons-payment-resume').disabled=useBusy;
+    $('coupons-payment-account').hidden=!paymentRetry;
     $('coupons-relogin-open').disabled=Boolean(relogin?.busy);
   }
 
@@ -591,7 +596,7 @@
     }catch(error){
       if(generation!==useGeneration)return;
       captchaRequired=false;captchaToken='';$('coupons-use-verification').hidden=true;$('coupons-use-captcha').replaceChildren();
-      if(loginRequiredCodes.includes(error.code)){requireSharedLogin('payment');return;}
+      if(loginRequiredCodes.includes(error.code)){requireSharedLogin('payment',error);return;}
       $('coupons-use-error').textContent=error.message;$('coupons-use-error').hidden=false;
       $('coupons-use-message').textContent=$('coupons-payment-url').value?'本次未更新链接，已保留之前取得的网页入口，请以官方收银台的订单状态为准。':'订单已保留，获取链接不会重新下单。';
     }finally{if(generation===useGeneration){useBusy=false;renderUseControls();}}
@@ -632,7 +637,7 @@
     }finally{if(generation===useGeneration){useBusy=false;renderUseControls();}}
   }
 
-  function requireSharedLogin(resume){
+  function requireSharedLogin(resume,error){
     const first=!relogin;
     if(first)relogin={accountId:loginId,generation:useGeneration,busy:false};
     relogin.required=true;relogin.resume=resume;
@@ -642,11 +647,13 @@
     }
     captchaRequired=false;captchaToken='';$('coupons-use-verification').hidden=true;$('coupons-use-captcha').replaceChildren();
     $('coupons-use-error').hidden=true;clearPaymentLink();
-    $('coupons-use-message').textContent=paymentOrder?(resume==='payment'?'订单已保留。登录成功后自动获取这笔订单的支付宝链接。':'订单已保留。登录成功后继续当前操作。'):'登录成功后重新读取此券，核对后再确认用券。';
+    $('coupons-use-message').textContent=paymentOrder?(resume==='payment'?'订单已保留，可用当前账号重新获取这笔订单的支付宝链接。':'订单已保留。登录成功后继续当前操作。'):'登录成功后重新读取此券，核对后再确认用券。';
     $('coupons-use-message').hidden=false;
-    $('coupons-relogin-message').textContent=first?'请在账号管理恢复当前账号登录。':'官方仍要求验证，请在官方 APP 核对账号状态。';
+    $('coupons-relogin-title').textContent=resume==='payment'?'暂未取得支付链接':'重新登录当前账号';
+    $('coupons-relogin-message').textContent=error?.message||(first?'请在账号管理恢复当前账号登录。':'官方仍要求验证，请在官方 APP 核对账号状态。');
+    if(resume==='payment')$('coupons-payment-account').href='/accounts?relogin='+encodeURIComponent(loginId);
     renderUseControls();
-    if(first)void openSharedLogin();
+    if(first&&resume!=='payment')void openSharedLogin();
   }
 
   async function openSharedLogin(){
@@ -676,6 +683,11 @@
     }finally{if(context===relogin){context.busy=false;renderUseControls();}}
   }
   $('coupons-relogin-open').addEventListener('click',openSharedLogin);
+  $('coupons-payment-resume').addEventListener('click',()=>{
+    if(useBusy||!relogin?.required||relogin.resume!=='payment')return;
+    relogin=null;
+    return loadPayment(useGeneration,true);
+  });
 
   function enterPaymentView(orderId,couponName,item,description){
     paymentOrder=orderId;useSubmitted=true;
@@ -779,13 +791,20 @@
     const field=$('coupons-payment-url');
     const url=field.value,generation=useGeneration;
     if(!url)return;
-    let copied=true;
-    try{await navigator.clipboard.writeText(url);}
-    catch{copied=false;}
+    let copied=false;
+    if(navigator.clipboard?.writeText){
+      try{await navigator.clipboard.writeText(url);copied=true;}
+      catch{/* The selected link below also works on plain HTTP. */}
+    }
     if(generation!==useGeneration||field.value!==url)return;
+    if(!copied){
+      $('coupons-payment-copy-fallback').hidden=false;
+      field.focus();field.select();
+      try{copied=document.execCommand?.('copy')===true;}catch{/* Leave the link selected. */}
+      if(copied)$('coupons-copy-payment').focus();
+    }
     $('coupons-payment-copy-status').textContent=copied?'已复制支付链接':'请手动复制下方链接';
     $('coupons-payment-copy-fallback').hidden=copied;
-    if(!copied){field.focus();field.select();}
   });
 
   const riskServerRe=/^\/coupon-verification\/wallet\/udid\/c1(?:\?[^#\s]*)?$/;

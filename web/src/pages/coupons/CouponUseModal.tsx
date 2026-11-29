@@ -2,6 +2,7 @@ import { Alert, Button, Collapse, Descriptions, Flex, Modal, Space, Typography }
 import type { AccountPublic } from '../../api/types';
 import { CouponCaptchaFrame } from '../../components/CouponCaptchaFrame';
 import type { CouponModalMode } from './couponConstants';
+import { CouponCopyButton } from './CouponCopyButton';
 import { CouponPaymentPanel } from './CouponPaymentPanel';
 import { CouponPreparePanel } from './CouponPreparePanel';
 import { useCouponUseFlow } from './useCouponUseFlow';
@@ -96,6 +97,7 @@ export function CouponUseModal({
                 disabled={
                   flow.busy
                   || flow.captchaRequired
+                  || (flow.operation.requires_sms && flow.smsCode.length !== 6)
                   || (flow.operation.kind === 'recharge' && !(flow.operation.choices?.length))
                 }
                 onClick={() => void flow.handleConfirmSubmit()}
@@ -120,9 +122,10 @@ export function CouponUseModal({
             )}
             {flow.paymentOrderId && (
               <Descriptions.Item label="订单号">
-                <Text copyable className="tabular-nums">
-                  {flow.paymentOrderId}
-                </Text>
+                <Space wrap size={4}>
+                  <Text className="tabular-nums">{flow.paymentOrderId}</Text>
+                  <CouponCopyButton key={flow.paymentOrderId} value={flow.paymentOrderId} label="订单号" compact />
+                </Space>
               </Descriptions.Item>
             )}
             {flow.lockedMeta.map(([k, v]) => (
@@ -142,7 +145,7 @@ export function CouponUseModal({
             smsCode={flow.smsCode}
             smsSent={flow.smsSent}
             reloginResume={flow.reloginResume}
-            reloginBusy={flow.reloginBusy}
+            reloginReason={flow.reloginReason}
             onChargeAmountChange={flow.setChargeAmount}
             onSmsCodeChange={flow.setSmsCode}
             onSendSms={() => void flow.handleSendSms()}
@@ -168,9 +171,8 @@ export function CouponUseModal({
             reloginResume={flow.reloginResume}
             orderPayable={flow.orderPayable}
             paymentData={flow.paymentData}
-            copyStatus={flow.copyStatus}
+            captchaRequired={flow.captchaRequired}
             confirmCancelOpen={flow.confirmCancelOpen}
-            onCopyStatus={flow.setCopyStatus}
             onRefreshPaymentLink={flow.handleRefreshPaymentLink}
             onDismissCancel={() => flow.setConfirmCancelOpen(false)}
             onConfirmCancelOrder={() => void flow.handleCancelOrder()}

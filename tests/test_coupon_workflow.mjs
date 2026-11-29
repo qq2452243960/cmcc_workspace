@@ -25,6 +25,7 @@ class Element {
   querySelector(tag) { return this.children.find(node=>node.tag===tag)||null; }
   reset() {}
   focus() {}
+  select() { this.selected=true; }
   showModal() { this.open=true; }
   close() { this.open=false; }
   requestSubmit() { return this.handlers.submit({preventDefault(){}}); }
@@ -139,7 +140,8 @@ async function fixture(mode,options={}) {
     }
   };
   vm.runInNewContext(fs.readFileSync(new URL('../static/coupons.js',import.meta.url),'utf8'),{
-    document:{cookie:'session=private; _zw_kvani5r=real-sdk-lid',getElementById:get,createElement:tag=>new Element(tag),querySelectorAll:()=>[],body,head:{append(script){headScripts.push(script);script.onload?.();}}},
+    navigator:options.navigator||{},
+    document:{execCommand:options.execCommand,cookie:'session=private; _zw_kvani5r=real-sdk-lid',getElementById:get,createElement:tag=>new Element(tag),querySelectorAll:()=>[],body,head:{append(script){headScripts.push(script);script.onload?.();}}},
     window:parentWindow,fetch:http,location:{origin:'http://localhost:5500'},Intl,URLSearchParams,Date:class extends Date{static now(){return options.now??Date.now();}},
     CustomEvent:class{constructor(type,options={}){this.type=type;this.detail=options.detail;}},
     clearInterval(){},setInterval(){return 1;},clearTimeout(id){timers.delete(id);},
@@ -295,12 +297,16 @@ for(const code of ['OPERATION_MISSING','OPERATION_EXPIRED'])test(`${code} offers
   assert.equal(env.calls.filter(call=>call.url==='/api/coupons/use/confirm').length,1);
 });
 
-for(const code of ['ALIPAY_RELOGIN_REQUIRED','APP_LOGIN_REQUIRED','APP_SESSION_EXPIRED','COUPON_LOGIN_REQUIRED','500003'])test(`${code}: shared account login resumes original order`,async()=>{
-  const env=await fixture('payment',{errorCode:code}),{get,calls}=env;
+for(const code of ['ALIPAY_RELOGIN_REQUIRED','APP_LOGIN_REQUIRED','APP_SESSION_EXPIRED','COUPON_LOGIN_REQUIRED','500003'])test(`${code}: current account can retry the original payment link without leaving the order`,async()=>{
+  const options={errorCode:code,readyPayment:true};
+  const env=await fixture('payment',options),{get,calls}=env;
   assert.equal(get('coupons-use').open,true);
   assert.equal(get('coupons-use-relogin').hidden,false);
-  assert.deepEqual(env.reloginRequests,['account']);
-  await env.completeLogin();
+  assert.deepEqual(env.reloginRequests,[]);
+  assert.equal(get('coupons-payment-account').href,'/accounts?relogin=account');
+  assert.equal(get('coupons-payment-resume').hidden,false);
+  options.errorCode='';
+  await get('coupons-payment-resume').click();
   assert.equal(calls.some(call=>call.url.startsWith('/api/logins/')),false);
   const payments=calls.filter(call=>call.url==='/api/coupons/use/payment');
   assert.equal(payments.length,2);assert.equal(payments[1].body.order_id,'existing-order');
@@ -311,24 +317,50 @@ for(const code of ['ALIPAY_RELOGIN_REQUIRED','APP_LOGIN_REQUIRED','APP_SESSION_E
   assert.match(get('coupons-payment-url').value,/^https:\/\/mclient.alipay.com\//);
 });
 
-test('cancelled shared login preserves the order and can be reopened manually',async()=>{
-  const env=await fixture('payment',{errorCode:'ALIPAY_RELOGIN_REQUIRED'}),{get,calls}=env;
+test('cancelled shared login during preparation preserves the coupon and can be reopened manually',async()=>{
+  const env=await fixture('submission',{prepareAuth:true}),{get,calls}=env;
   await env.completeLogin(false);
   assert.equal(get('coupons-use').open,true);
   assert.equal(get('coupons-use-relogin').hidden,false);
-  assert.equal(calls.filter(call=>call.url==='/api/coupons/use/payment').length,1);
+  assert.equal(calls.filter(call=>call.url==='/api/coupons/use/confirm').length,0);
   const reopen=get('coupons-relogin-open').click();
   assert.deepEqual(env.reloginRequests,['account','account']);
   await env.completeLogin();await reopen;
   assert.equal(get('coupons-use-relogin').hidden,true);
 });
 
-test('CV3 after successful login offers manual retry without an SMS or login loop',async()=>{
+test('clipboard unavailable leaves the full original payment link selected for manual copying',async()=>{
+  const {get,calls}=await fixture('payment',{readyPayment:true});
+  const count=calls.length;
+  await get('coupons-copy-payment').click();
+  assert.equal(get('coupons-payment-copy-fallback').hidden,false);
+  const field=get('coupons-payment-url');
+  assert.equal(field.selected,true);
+  assert.equal(field.value,get('coupons-use-payment').href);
+  assert.equal(calls.length,count);
+});
+
+test('denied clipboard writes use the selected link for the browser copy command',async()=>{
+  const attempts=[];
+  const {get}=await fixture('payment',{
+    readyPayment:true,
+    navigator:{clipboard:{async writeText(){throw new Error('denied');}}},
+    execCommand:command=>{attempts.push(command);return true;},
+  });
+  await get('coupons-copy-payment').click();
+  assert.deepEqual(attempts,['copy']);
+  assert.equal(get('coupons-payment-url').selected,true);
+  assert.equal(get('coupons-payment-copy-status').textContent,'已复制支付链接');
+  assert.equal(get('coupons-payment-copy-fallback').hidden,true);
+});
+
+test('repeated CV3 displays the payment error and waits for another user action',async()=>{
   const env=await fixture('payment',{errorCode:'ALIPAY_RELOGIN_REQUIRED',repeatError:true}),{get,calls}=env;
-  await env.completeLogin();
+  await get('coupons-payment-resume').click();
   assert.equal(get('coupons-use-relogin').hidden,false);
-  assert.match(get('coupons-relogin-message').textContent,/官方仍要求验证/);
-  assert.deepEqual(env.reloginRequests,['account']);
+  assert.equal(get('coupons-relogin-title').textContent,'暂未取得支付链接');
+  assert.equal(get('coupons-relogin-message').textContent,'需要验证');
+  assert.deepEqual(env.reloginRequests,[]);
   assert.equal(calls.filter(call=>call.url==='/api/coupons/use/payment').length,2);
 });
 

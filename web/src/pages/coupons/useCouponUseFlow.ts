@@ -70,38 +70,17 @@ export function useCouponUseFlow(params: UseCouponUseFlowParams) {
     [patchFlow],
   );
 
-  const triggerRelogin = useCallback(
-    async (resume: ReloginResumeStep, gen: number, autoOpen: boolean) => {
-      reloginResumeRef.current = resume;
-      patchFlow(helpers.buildReloginPatch(resume, Boolean(paymentOrderRef.current)));
-      if (!autoOpen || !window.requestSharedRelogin) return;
-      patchFlow({ reloginBusy: true });
-      try {
-        const restored = await window.requestSharedRelogin(loginIdRef.current);
-        if (!restored || gen !== generationRef.current) return;
-        callbacksRef.current.onApplyAccount(restored, loginIdRef.current);
-        reloginResumeRef.current = null;
-        patchFlow({ reloginResume: null });
-        await resumeStep(resume, gen, '登录已恢复，请再次确认是否取消此订单。');
-      } catch (err) {
-        if (gen === generationRef.current) patchFlow({ errorMessage: helpers.errMsg(err, '恢复登录失败。') });
-      } finally {
-        if (gen === generationRef.current) patchFlow({ reloginBusy: false });
-      }
-    },
-    [patchFlow, resumeStep],
-  );
-
   const handleApiRelogin = useCallback(
-    (error: unknown, resume: ReloginResumeStep, gen: number, beforeRelogin?: () => void): boolean => {
+    (error: unknown, resume: ReloginResumeStep, beforeRelogin?: () => void): boolean => {
       if (!(error instanceof ApiError)) return false;
       callbacksRef.current.onApplyAccount(error.data.account as AccountPublic | undefined, loginIdRef.current);
       if (!LOGIN_REQUIRED_CODES.has(error.code)) return false;
       beforeRelogin?.();
-      void triggerRelogin(resume, gen, !reloginResumeRef.current);
+      reloginResumeRef.current = resume;
+      patchFlow(helpers.buildReloginPatch(resume, Boolean(paymentOrderRef.current), error.message));
       return true;
     },
-    [triggerRelogin],
+    [patchFlow],
   );
 
   const runFlowRequest = useCallback(
@@ -115,7 +94,7 @@ export function useCouponUseFlow(params: UseCouponUseFlowParams) {
       } catch (error) {
         if (cfg.gen !== generationRef.current) return;
         if (cfg.beforeCatch) patchFlow(cfg.beforeCatch);
-        if (handleApiRelogin(error, cfg.resume, cfg.gen)) return;
+        if (handleApiRelogin(error, cfg.resume)) return;
         patchFlow({ ...cfg.errorPatch, errorMessage: helpers.errMsg(error, cfg.errorFallback) });
       } finally {
         if (cfg.gen === generationRef.current) patchFlow({ busy: false });
@@ -146,7 +125,7 @@ export function useCouponUseFlow(params: UseCouponUseFlowParams) {
       await runFlowRequest({
         gen,
         resume: 'payment',
-        start: { copyStatus: '', ...(refreshLink ? {} : { paymentData: null }), infoMessage: '正在核对订单并获取官方支付链接…' },
+        start: { ...(refreshLink ? {} : { paymentData: null }), infoMessage: '正在核对订单并获取官方支付链接…' },
         request: () => couponsApi.fetchCouponPayment({ login_id: loginIdRef.current, order_id: orderId, refresh: refreshLink, captcha_token: captchaToken }),
         onSuccess: (res) => {
           if (res.state === 'verification_required') {
@@ -320,7 +299,7 @@ export function useCouponUseFlow(params: UseCouponUseFlowParams) {
       patchFlow({ infoMessage: `${result.state === 'unknown' ? '结果待核实 · ' : ''}${result.message || ''}` });
     } catch (error) {
       if (gen !== generationRef.current) return;
-      if (handleApiRelogin(error, 'prepare', gen, () => patchFlow({ confirming: false, submitted: false }))) return;
+      if (handleApiRelogin(error, 'prepare', () => patchFlow({ confirming: false, submitted: false }))) return;
       patchFlow(helpers.buildConfirmErrorPatch(error));
     } finally {
       if (gen === generationRef.current) patchFlow({ busy: false, confirming: false });
@@ -361,10 +340,10 @@ export function useCouponUseFlow(params: UseCouponUseFlowParams) {
   };
 
   const handleResumeRelogin = () => {
-    if (!flow.reloginResume) return;
-    const step = flow.reloginResume;
+    const step = reloginResumeRef.current;
+    if (!step || flow.busy) return;
     reloginResumeRef.current = null;
-    patchFlow({ reloginResume: null });
+    patchFlow({ reloginResume: null, reloginReason: '' });
     void resumeStep(step, generationRef.current, '请再次确认是否取消此订单。');
   };
 
@@ -374,7 +353,6 @@ export function useCouponUseFlow(params: UseCouponUseFlowParams) {
     terminal: flow.submitted && !flow.confirming,
     setChargeAmount: (chargeAmount: string) => patchFlow({ chargeAmount }),
     setSmsCode: (smsCode: string) => patchFlow({ smsCode }),
-    setCopyStatus: (copyStatus: string) => patchFlow({ copyStatus }),
     setConfirmCancelOpen: (confirmCancelOpen: boolean) => patchFlow({ confirmCancelOpen }),
     handleSendSms,
     handleConfirmSubmit,

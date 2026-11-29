@@ -687,7 +687,10 @@ class CouponUseTests(unittest.TestCase):
         self.assertEqual([next(iter(data.values()))['state'] for data in self.storage.writes], ['submitted', 'accepted'])
 
     def test_sms_is_explicit_and_required_code_cannot_be_skipped(self):
+        self.env.row.update(couponValue='0.5', valueFormat='0.5', stallName='0.5元话费兑换券')
         preview = self.prepare()
+        self.assertTrue(preview['requires_sms'])
+        self.assertIn('本次兑换需要短信验证', preview['message'])
         with self.assertRaises(CouponUseError) as error:
             self.confirm(preview['operation_id'], sms_code='123456')
         self.assertEqual(error.exception.code, 'SMS_REQUIRED')
@@ -1069,7 +1072,7 @@ class CouponUseTests(unittest.TestCase):
         self.assertEqual((body['amount'], body['newAmount'], body['jkCardFee']), ('20.00', '18.00', '2.00'))
 
     def test_small_exchange_without_sms_uses_official_no_sms_branch(self):
-        self.env.row['smsCheck'] = '0'
+        self.env.row.update(couponValue='0.5', valueFormat='0.5', smsCheck='0')
         preview = self.prepare()
         self.assertFalse(preview['requires_sms'])
         self.assertEqual(self.confirm(preview['operation_id'])['state'], 'accepted')

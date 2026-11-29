@@ -45,12 +45,11 @@ export const INITIAL_FLOW = {
   paymentOrderId: '',
   orderPayable: true,
   paymentData: null as CouponPaymentData | null,
-  copyStatus: '',
   lockedOrderId: '',
   lockedMeta: [] as Array<[string, string]>,
   confirmCancelOpen: false,
   reloginResume: null as ReloginResumeStep | null,
-  reloginBusy: false,
+  reloginReason: '',
   infoMessage: '',
   errorMessage: '',
 };
@@ -119,9 +118,11 @@ export function buildModeInitState(mode: CouponModalMode): CouponFlowState {
 export function buildReloginPatch(
   resume: ReloginResumeStep,
   hasPaymentOrder: boolean,
+  reason: string,
 ): Partial<CouponFlowState> {
   return {
     reloginResume: resume,
+    reloginReason: reason,
     captchaRequired: false,
     captchaChallenge: null,
     errorMessage: '',
@@ -129,7 +130,7 @@ export function buildReloginPatch(
     ...(resume === 'prepare' ? { operation: null, smsCode: '', smsSent: false } : {}),
     infoMessage: hasPaymentOrder
       ? resume === 'payment'
-        ? '订单已保留。恢复登录后自动获取这笔订单的支付宝链接。'
+        ? '订单已保留，可用当前账号重新获取这笔订单的支付宝链接。'
         : '订单已保留。恢复登录后继续当前操作。'
       : '恢复登录后重新读取此券，核对后再确认用券。',
   };

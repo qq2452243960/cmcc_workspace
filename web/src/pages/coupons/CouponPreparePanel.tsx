@@ -15,7 +15,7 @@ export interface CouponPreparePanelProps {
   smsCode: string;
   smsSent: boolean;
   reloginResume: ReloginResumeStep | null;
-  reloginBusy: boolean;
+  reloginReason: string;
   onChargeAmountChange: (value: string) => void;
   onSmsCodeChange: (value: string) => void;
   onSendSms: () => void;
@@ -32,7 +32,7 @@ export function CouponPreparePanel({
   smsCode,
   smsSent,
   reloginResume,
-  reloginBusy,
+  reloginReason,
   onChargeAmountChange,
   onSmsCodeChange,
   onSendSms,
@@ -50,21 +50,20 @@ export function CouponPreparePanel({
         <Alert
           type="warning"
           showIcon
-          title="需要恢复共享账号登录"
-          description="请在新标签页完成账号重新登录，完成后返回点击「已恢复，继续」。"
+          title={reloginResume === 'payment' ? '暂未取得支付链接' : '需要恢复共享账号登录'}
+          description={reloginReason}
           action={
             <Space size={6} wrap>
+              <Button size="small" type="primary" disabled={busy} onClick={onResumeRelogin}>
+                {reloginResume === 'payment' ? '用当前账号重取链接' : '已恢复，继续'}
+              </Button>
               <Button
                 size="small"
-                type="primary"
                 href={buildAccountManagerUrl({ reloginId: loginId })}
                 target="_blank"
                 rel="noopener noreferrer"
               >
                 前往账号管理
-              </Button>
-              <Button size="small" loading={reloginBusy} onClick={onResumeRelogin}>
-                已恢复，继续
               </Button>
             </Space>
           }

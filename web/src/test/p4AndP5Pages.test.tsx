@@ -58,6 +58,7 @@ describe('P4 & P5: Star Day, Coupons, Mobile Rights, Recharge, and Access', () =
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('F-02 & F-03: StarDayPage calls /open only on mount/explicit refresh, /status on focus, and never auto-sends SMS', async () => {
@@ -128,10 +129,16 @@ describe('P4 & P5: Star Day, Coupons, Mobile Rights, Recharge, and Access', () =
     expect(smsCalls).toBe(1);
   });
 
-  it('F-07: CouponsPage recharge prepare renders selectable tiers and opens payment flow', async () => {
+  it('F-07: recharge retries the original payment link without logging in or creating another order', async () => {
     const confirmedPayloads: Array<Record<string, unknown>> = [];
+    const linkRequests: Array<Record<string, unknown>> = [];
+    const loginRequests: string[] = [];
+    const openLogin = vi.fn();
+    vi.stubGlobal('requestSharedRelogin', openLogin);
+    const paymentUrl = 'https://mclient.alipay.com/cashier?order=ord-123';
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith('/api/logins')) loginRequests.push(url);
       const shell = commonShellMocks(url);
       if (shell) return shell;
       if (url === '/api/coupons/accounts') {
@@ -192,10 +199,14 @@ describe('P4 & P5: Star Day, Coupons, Mobile Rights, Recharge, and Access', () =
         return jsonResponse({ state: 'payment_required', order_id: 'ord-123' });
       }
       if (url === '/api/coupons/use/payment') {
+        linkRequests.push(JSON.parse(String(init?.body)));
+        if (linkRequests.length === 1) {
+          return jsonResponse({ code: 'ALIPAY_RELOGIN_REQUIRED', error: '官方支付网关提示重新登录（CV3）' }, 409);
+        }
         return jsonResponse({
           amount: '45.00',
           credit_amount: '50.00',
-          payment_url: 'https://mclient.alipay.com/cashier?order=ord-123',
+          payment_url: paymentUrl,
           qr_image: 'data:image/png;base64,AAAA',
         });
       }
@@ -212,8 +223,21 @@ describe('P4 & P5: Star Day, Coupons, Mobile Rights, Recharge, and Access', () =
     fireEvent.click(screen.getByText('充值使用').closest('button')!);
     expect(await screen.findByText('充值档位方案')).toBeInTheDocument();
     fireEvent.click(screen.getByText('生成支付订单').closest('button')!);
+    expect(await screen.findByText('官方支付网关提示重新登录（CV3）')).toBeInTheDocument();
+    expect(linkRequests).toHaveLength(1);
+    expect(openLogin).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '用当前账号重取链接' }));
     expect(await screen.findByText('打开支付宝付款')).toBeInTheDocument();
-    expect(confirmedPayloads[0]).toMatchObject({ operation_id: 'op-r1', charge_amount: '50' });
+    expect(linkRequests).toEqual([false, true].map((refresh) => ({
+      login_id: 'acc-1', order_id: 'ord-123', refresh, captcha_token: '',
+    })));
+    expect(confirmedPayloads).toMatchObject([{ operation_id: 'op-r1', charge_amount: '50' }]);
+    expect(loginRequests).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: '复制支付链接' }));
+    const field = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: '手动复制支付链接' });
+    expect(field).toHaveValue(paymentUrl);
+    expect(field.readOnly).toBe(true);
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, paymentUrl.length]);
   });
 
   it('F-08: MobileRightsPage displays a single eligibility alert for non-Guizhou accounts without triple queries', async () => {

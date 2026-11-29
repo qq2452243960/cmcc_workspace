@@ -1,6 +1,6 @@
-import { CopyOutlined, ExportOutlined } from '@ant-design/icons';
+import { ExportOutlined } from '@ant-design/icons';
 import { Alert, Button, Flex, Space, Typography } from 'antd';
-import { copyToClipboard } from '../../core/http';
+import { CouponCopyButton } from './CouponCopyButton';
 import type { CouponFlowView, CouponPaymentData, ReloginResumeStep } from './useCouponUseFlow';
 
 const { Text } = Typography;
@@ -11,9 +11,8 @@ export interface CouponPaymentPanelProps {
   reloginResume: ReloginResumeStep | null;
   orderPayable: boolean;
   paymentData: CouponPaymentData | null;
-  copyStatus: string;
+  captchaRequired: boolean;
   confirmCancelOpen: boolean;
-  onCopyStatus: (status: string) => void;
   onRefreshPaymentLink: () => void;
   onDismissCancel: () => void;
   onConfirmCancelOrder: () => void;
@@ -25,9 +24,8 @@ export function CouponPaymentPanel({
   reloginResume,
   orderPayable,
   paymentData,
-  copyStatus,
+  captchaRequired,
   confirmCancelOpen,
-  onCopyStatus,
   onRefreshPaymentLink,
   onDismissCancel,
   onConfirmCancelOrder,
@@ -74,16 +72,7 @@ export function CouponPaymentPanel({
                 >
                   打开支付宝付款
                 </Button>
-                <Button
-                  icon={<CopyOutlined />}
-                  onClick={() =>
-                    void copyToClipboard(paymentData.paymentUrl!).then((ok) =>
-                      onCopyStatus(ok ? '已复制支付链接' : '请手动复制下方链接'),
-                    )
-                  }
-                >
-                  复制链接
-                </Button>
+                <CouponCopyButton key={paymentData.paymentUrl} value={paymentData.paymentUrl} label="支付链接" />
               </>
             )}
             {orderPayable && (
@@ -92,8 +81,11 @@ export function CouponPaymentPanel({
               </Button>
             )}
           </Space>
-          {copyStatus && <Text type="success">{copyStatus}</Text>}
         </Flex>
+      )}
+
+      {view === 'payment' && orderPayable && !busy && !paymentData && !reloginResume && !captchaRequired && (
+        <Button onClick={onRefreshPaymentLink}>重新获取支付链接</Button>
       )}
 
       {confirmCancelOpen && (

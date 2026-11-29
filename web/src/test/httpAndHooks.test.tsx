@@ -1,17 +1,53 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, apiRequest, resetHttpStateForTest } from '../core/http';
+import { ApiError, apiRequest, copyToClipboard, resetHttpStateForTest } from '../core/http';
 import { useAccountEpoch } from '../shell/hooks/useAccountEpoch';
 import { useRefreshQueue } from '../shell/hooks/useRefreshQueue';
 import { useSubmitGuard } from '../shell/hooks/useSubmitGuard';
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   resetHttpStateForTest();
   document.head.innerHTML = '';
 });
 
 describe('core http and safety hooks', () => {
+  it('copies through writeText without reading the clipboard', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    expect(await copyToClipboard('test link')).toBe(true);
+    expect(writeText).toHaveBeenCalledWith('test link');
+  });
+
+  it('copies the selected text inside a dialog and restores focus when clipboard access is denied', async () => {
+    vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn().mockRejectedValue(new Error('denied')) } });
+    const dialog = document.createElement('dialog');
+    dialog.open = true;
+    const button = document.createElement('button');
+    dialog.append(button);
+    document.body.append(dialog);
+    button.focus();
+    const exec = vi.fn(() => {
+      const field = dialog.querySelector('textarea')!;
+      expect(document.activeElement).toBe(field);
+      expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe('test link');
+      return true;
+    });
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: exec });
+    try {
+      expect(await copyToClipboard('test link')).toBe(true);
+      expect(exec).toHaveBeenCalledWith('copy');
+      exec.mockImplementation(() => { throw new Error('disabled'); });
+      expect(await copyToClipboard('test link')).toBe(false);
+      expect(document.activeElement).toBe(button);
+      expect(dialog.querySelector('textarea')).toBeNull();
+    } finally {
+      Reflect.deleteProperty(document, 'execCommand');
+      dialog.remove();
+    }
+  });
+
   it('returns friendly ApiError instead of SyntaxError on HTML 500 response', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response('<!doctype html><html>500</html>', {

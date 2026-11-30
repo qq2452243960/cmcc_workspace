@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>灵犀口令红包 · 本地工具台</title><link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/portal.css"><link rel="stylesheet" href="/static/workspace.css">
+  <link rel="stylesheet" href="/activities/lingxi-kouling/static/lingxi-kouling.css">
+  <script src="/static/account-window.js" defer></script><script src="/static/workspace.js" defer></script>
+  <script src="/activities/lingxi-kouling/static/lingxi-kouling.js" defer></script>
+  <link rel="stylesheet" href="/static/mobile.css?v=mobile-1"><script src="/static/mobile.js?v=mobile-1" defer></script>
+  {% include 'theme_head.html' %}
+</head>
+<body class="workspace-app" data-workspace="lingxi-kouling">
+<main class="portal-shell kouling-shell">
+  <header class="kouling-heading">
+    <div>
+      <span class="kouling-eyebrow">长期活动 · 提前取词保存 · 定时多次参与与双重官方复查</span>
+      <h1>灵犀口令红包</h1>
+      <p id="kouling-subtitle">默认 09:00:00 提前查询并保存口令与凭据，09:59:50 按设定轮次自动参与，并以官方获奖记录为准复查记奖。</p>
+    </div>
+    <div class="kouling-actions">
+      <button id="kouling-refresh" class="secondary" type="button">刷新取词</button>
+      <button id="kouling-settings-open" class="secondary" type="button">自动设置</button>
+      <button id="kouling-all" class="primary" type="button">全部账号参与</button>
+    </div>
+  </header>
+
+  <p id="kouling-warning" class="kouling-notice" hidden></p>
+  <p id="kouling-feedback" class="kouling-feedback" role="status" aria-live="polite" hidden></p>
+
+  <label class="kouling-mobile-account" for="kouling-account-select">共享账号
+    <select id="kouling-account-select"></select>
+  </label>
+
+  <div class="kouling-layout">
+    <aside class="workspace-account-rail kouling-panel kouling-account-panel" aria-label="共享账号">
+      <div class="kouling-account-heading">
+        <h2>共享账号 <span id="kouling-account-count">—</span></h2>
+        <button type="button" class="quiet" data-account-window>管理</button>
+      </div>
+      <div id="kouling-accounts" class="workspace-account-list"></div>
+      <p class="kouling-muted">与其他功能共用登录</p>
+    </aside>
+
+    <div id="kouling-content" class="kouling-content" aria-busy="false">
+      <section class="kouling-panel kouling-hero" aria-labelledby="kouling-current-account">
+        <div class="kouling-hero-top">
+          <div>
+            <p id="kouling-current-account">请选择账号</p>
+            <div class="kouling-word-row">
+              <h2 id="kouling-word">等待查询当期口令</h2>
+              <button id="kouling-copy" class="quiet kouling-copy-btn" type="button" hidden>复制口令</button>
+            </div>
+            <p id="kouling-state-hint" class="kouling-muted">先查询官方当期口令状态，仅在官方返回可参与时单次发送。</p>
+          </div>
+          <span id="kouling-badge" class="kouling-badge">未查询</span>
+        </div>
+
+        <dl class="kouling-metrics">
+          <div>
+            <dt>当期状态</dt>
+            <dd id="kouling-metric-state">—</dd>
+          </div>
+          <div>
+            <dt>本期获奖</dt>
+            <dd><strong id="kouling-metric-current">0</strong><small>项</small></dd>
+          </div>
+          <div>
+            <dt>历史累计获奖</dt>
+            <dd><strong id="kouling-metric-history">0</strong><small>条</small></dd>
+          </div>
+        </dl>
+
+        <div class="kouling-hero-bottom">
+          <p id="kouling-run-status" role="status">仅按官方独立活动记录确认奖品，结果不确定时只做只读复查，绝不重发。</p>
+          <div class="kouling-actions">
+            <button id="kouling-recheck" class="secondary" type="button" disabled>仅复查状态</button>
+            <button id="kouling-claim" class="secondary" type="button" disabled>单次发送并复查</button>
+            <button id="kouling-burst" class="primary" type="button" disabled>多次参与</button>
+          </div>
+        </div>
+      </section>
+
+      <div class="kouling-grid">
+        <section class="kouling-panel">
+          <header class="kouling-panel-heading">
+            <div>
+              <h2>本期获奖记录</h2>
+              <p>来自 queryLxWord 实时返回，仅展示官方已确认奖品</p>
+            </div>
+            <span id="kouling-current-count" class="count-chip">0</span>
+          </header>
+          <ul id="kouling-current-prizes" class="kouling-prize-list">
+            <li class="kouling-empty">查询后显示本期官方获奖记录。</li>
+          </ul>
+        </section>
+
+        <section class="kouling-panel">
+          <header class="kouling-panel-heading">
+            <div>
+              <h2>历史获奖记录</h2>
+              <p>来自 queryHisWinRecord，同时用于去重核对新增奖品</p>
+            </div>
+            <a href="/coupons">我的卡券 ↗</a>
+          </header>
+          <ul id="kouling-history-prizes" class="kouling-prize-list">
+            <li class="kouling-empty">查询后显示历史官方获奖记录。</li>
+          </ul>
+        </section>
+      </div>
+
+      <details class="kouling-panel kouling-details" open>
+        <summary>执行记录</summary>
+        <ol id="kouling-records"></ol>
+      </details>
+
+      <details id="kouling-rules-box" class="kouling-panel kouling-details" hidden>
+        <summary>官方活动规则</summary>
+        <p id="kouling-rules" class="kouling-rules"></p>
+      </details>
+
+      <p id="kouling-sync" class="kouling-muted kouling-sync">北京时间 · 页面定时刷新本地记录</p>
+    </div>
+  </div>
+</main>
+
+<dialog id="kouling-settings" closedby="any" aria-labelledby="kouling-settings-title">
+  <form id="kouling-settings-form">
+    <header class="kouling-dialog-heading">
+      <h2 id="kouling-settings-title">自动参与设置</h2>
+      <button type="button" class="close quiet" data-kouling-close="kouling-settings" aria-label="关闭自动设置">×</button>
+    </header>
+    <label class="kouling-toggle" for="kouling-enabled">
+      <span>每日自动取词并定时多次参与</span>
+      <input id="kouling-enabled" type="checkbox" switch>
+    </label>
+    <div class="kouling-field-grid">
+      <label class="kouling-field" for="kouling-fetch-time">
+        提前取词时间 · 北京时间（精确到秒）
+        <input id="kouling-fetch-time" type="time" step="1" required>
+      </label>
+      <label class="kouling-field" for="kouling-submit-time">
+        自动参与时间 · 北京时间（精确到秒）
+        <input id="kouling-submit-time" type="time" step="1" required>
+      </label>
+      <label class="kouling-field" for="kouling-repeat-count">
+        自动发送次数（1～20 次）
+        <input id="kouling-repeat-count" type="number" min="1" max="20" step="1" required>
+      </label>
+      <label class="kouling-field" for="kouling-interval">
+        每次间隔（0.5～30 秒）
+        <input id="kouling-interval" type="number" min="0.5" max="30" step="0.5" required>
+      </label>
+    </div>
+    <p class="kouling-muted">活动时段为北京时间 10:00—23:00（口令通常提前发布）。默认 09:00:00 提前查询并保存今日口令、准备好灵犀凭据；到达 09:59:50 后按设定次数与间隔自动发送，发送结束后做两次官方记录复查。23:00 后停止当日自动检查；已中奖、已抢完或达上限自动跳过。</p>
+    <p id="kouling-settings-error" class="kouling-error" role="alert"></p>
+    <footer class="kouling-actions">
+      <button type="button" class="secondary" data-kouling-close="kouling-settings">取消</button>
+      <button type="submit" class="primary">保存设置</button>
+    </footer>
+  </form>
+</dialog>
+</body>
+</html>

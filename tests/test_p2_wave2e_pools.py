@@ -156,7 +156,9 @@ class Wave2EPoolTests(unittest.TestCase):
         self.assertEqual(regular_pool._thread_name_prefix, 'regular-bg')
 
         platforms = app.extensions['platform_manager'].platforms
+        cloud_tasks = platforms['cloud-tasks']['controller'].scheduler
         daily_gold = platforms['daily-gold']['controller'].scheduler
+        lingxi_kouling = platforms['lingxi-kouling']['controller'].scheduler
         seven_day = platforms['seven-day']['controller'].scheduler
         sunday_drama = platforms['sunday-drama']['controller'].scheduler
         wechat_checkin = platforms['wechat-checkin']['controller'].scheduler
@@ -166,7 +168,11 @@ class Wave2EPoolTests(unittest.TestCase):
             ('checkin_beans', app.extensions['checkin_beans'], 'executor', '_owns_executor'),
             ('net_age_surprise', app.extensions['net_age_surprise_scheduler'], 'executor', '_owns_executor'),
             ('recharge_checkin', app.extensions['recharge_app'].extensions['continuous_checkin'], 'pool', '_owns_executor'),
+            ('cloud_tasks_work', cloud_tasks, 'executor', '_owns_executor'),
+            ('cloud_tasks_read', cloud_tasks, 'read_executor', '_owns_read_executor'),
             ('daily_gold', daily_gold, 'executor', '_owns_executor'),
+            ('lingxi_kouling_work', lingxi_kouling, 'executor', '_owns_executor'),
+            ('lingxi_kouling_read', lingxi_kouling, 'read_executor', '_owns_read_executor'),
             ('seven_day', seven_day, 'executor', '_owns_executor'),
             ('sunday_drama_work', sunday_drama, 'executor', '_owns_executor'),
             ('sunday_drama_read', sunday_drama, 'read_executor', '_owns_read_executor'),

@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>移动云盘任务 · 本地工具台</title><link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/portal.css"><link rel="stylesheet" href="/static/workspace.css">
+  <link rel="stylesheet" href="/activities/cloud-tasks/static/cloud-tasks.css">
+  <script src="/static/account-window.js" defer></script><script src="/static/workspace.js" defer></script>
+  <script src="/activities/cloud-tasks/static/cloud-tasks.js" defer></script>
+  <link rel="stylesheet" href="/static/mobile.css?v=mobile-1"><script src="/static/mobile.js?v=mobile-1" defer></script>
+  {% include 'theme_head.html' %}
+</head>
+<body class="workspace-app" data-workspace="cloud-tasks">
+<main class="portal-shell cloud-shell">
+  <header class="cloud-heading">
+    <div>
+      <span class="cloud-eyebrow">长期活动 · 内嵌 V8 数美设备档案 · 三域凭据复用与写前防重</span>
+      <h1>移动云盘任务</h1>
+      <p id="cloud-subtitle">每日自动覆盖全部有效共享账号：执行云盘签到、已启用云朵任务与待领 AI 豆领取。</p>
+    </div>
+    <div class="cloud-actions">
+      <button id="cloud-refresh" class="secondary" type="button">刷新状态</button>
+      <button id="cloud-settings-open" class="secondary" type="button">自动设置</button>
+      <button id="cloud-all" class="primary" type="button">全部账号执行</button>
+    </div>
+  </header>
+
+  <p id="cloud-warning" class="cloud-notice" hidden></p>
+  <p id="cloud-feedback" class="cloud-feedback" role="status" aria-live="polite" hidden></p>
+
+  <label class="cloud-mobile-account" for="cloud-account-select">共享账号
+    <select id="cloud-account-select"></select>
+  </label>
+
+  <div class="cloud-layout">
+    <aside class="workspace-account-rail cloud-panel cloud-account-panel" aria-label="共享账号">
+      <div class="cloud-account-heading">
+        <h2>共享账号 <span id="cloud-account-count">—</span></h2>
+        <button type="button" class="quiet" data-account-window>管理</button>
+      </div>
+      <div id="cloud-accounts" class="workspace-account-list"></div>
+      <p class="cloud-muted">与其他功能共用登录</p>
+    </aside>
+
+    <div id="cloud-content" class="cloud-content" aria-busy="false">
+      <section class="cloud-panel cloud-hero" aria-labelledby="cloud-current-account">
+        <div class="cloud-hero-top">
+          <div>
+            <p id="cloud-current-account">请选择账号</p>
+            <h2 id="cloud-hero-title">等待查询移动云盘状态</h2>
+            <p id="cloud-device-hint" class="cloud-muted">数美设备档案由进程内 V8 沙箱生成并按账号加密持久复用，无需浏览器。</p>
+          </div>
+          <span id="cloud-badge" class="cloud-badge muted">未查询</span>
+        </div>
+
+        <dl class="cloud-metrics">
+          <div>
+            <dt>专属 AI 豆余额</dt>
+            <dd><strong id="cloud-metric-beans">—</strong><small>豆</small></dd>
+          </div>
+          <div>
+            <dt>本月 / 累计签到</dt>
+            <dd><strong id="cloud-metric-sign">—</strong></dd>
+          </div>
+          <div>
+            <dt>可领待领收益</dt>
+            <dd><strong id="cloud-metric-pending">0</strong><small>项</small></dd>
+          </div>
+          <div>
+            <dt>数美设备档案</dt>
+            <dd id="cloud-metric-device">未采集</dd>
+          </div>
+        </dl>
+
+        <div class="cloud-hero-bottom">
+          <p id="cloud-run-status" role="status">所有写入先落盘防重，网络异常时仅只读复查，绝不盲目重发。</p>
+          <div class="cloud-actions">
+            <button id="cloud-device-btn" class="secondary" type="button" disabled>刷新设备档案</button>
+            <button id="cloud-cleanup-btn" class="secondary" type="button" disabled>清理过期自检文件</button>
+            <button id="cloud-sign-btn" class="secondary" type="button" disabled>立即签到</button>
+            <button id="cloud-tasks-btn" class="secondary" type="button" disabled>执行任务与领奖</button>
+            <button id="cloud-run-one" class="primary" type="button" disabled>一键签到+任务</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="cloud-panel cloud-section">
+        <header class="cloud-panel-heading">
+          <div>
+            <h2>云朵任务清单</h2>
+            <p>支持自动执行、手动按需触发与透明展示官方排除项</p>
+          </div>
+          <div class="cloud-actions">
+            <button id="cloud-522-btn" class="quiet" type="button" disabled hidden>后台执行 100 文件任务 (522)</button>
+            <button id="cloud-survey-open" class="quiet" type="button" disabled hidden>填写调查问卷 (118)</button>
+            <span id="cloud-task-count" class="count-chip">0/0</span>
+          </div>
+        </header>
+        <ul id="cloud-task-list" class="cloud-task-list">
+          <li class="cloud-empty">选择账号并刷新后显示官方云朵任务状态。</li>
+        </ul>
+      </section>
+
+      <details class="cloud-panel cloud-details" open>
+        <summary>执行记录</summary>
+        <ol id="cloud-records"></ol>
+      </details>
+
+      <p id="cloud-sync" class="cloud-muted cloud-sync">北京时间 · 页面定时刷新本地记录</p>
+    </div>
+  </div>
+</main>
+
+<dialog id="cloud-settings" closedby="any" aria-labelledby="cloud-settings-title">
+  <form id="cloud-settings-form">
+    <header class="cloud-dialog-heading">
+      <h2 id="cloud-settings-title">移动云盘自动设置</h2>
+      <button type="button" class="close quiet" data-cloud-close="cloud-settings" aria-label="关闭自动设置">×</button>
+    </header>
+    <label class="cloud-toggle" for="cloud-enabled">
+      <span>每日自动签到、执行云盘任务并领取 AI 豆</span>
+      <input id="cloud-enabled" type="checkbox" switch>
+    </label>
+    <label class="cloud-field" for="cloud-run-time">
+      每日开始执行时间 · 北京时间（精确到秒）
+      <input id="cloud-run-time" type="time" step="1" required>
+    </label>
+    <label class="cloud-toggle" for="cloud-enable-522">
+      <span>启用月度 100 文件上传任务（522，默认关闭）</span>
+      <input id="cloud-enable-522" type="checkbox" switch>
+    </label>
+    <label class="cloud-toggle" for="cloud-enable-620">
+      <span>启用访问全球通星动日任务（620，默认关闭，独立会话防冲突）</span>
+      <input id="cloud-enable-620" type="checkbox" switch>
+    </label>
+    <p class="cloud-muted">每日自动任务默认覆盖全部有效共享账号；程序晚启动或账号恢复登录后将先核对官方进度再补做，已完成的不会重复提交。任务 118（调查问卷）须由账号本人在页面手动填答提交。</p>
+    <p id="cloud-settings-error" class="cloud-error" role="alert"></p>
+    <footer class="cloud-actions">
+      <button type="button" class="secondary" data-cloud-close="cloud-settings">取消</button>
+      <button type="submit" class="primary">保存设置</button>
+    </footer>
+  </form>
+</dialog>
+
+<dialog id="cloud-survey" closedby="any" aria-labelledby="cloud-survey-title">
+  <form id="cloud-survey-form">
+    <header class="cloud-dialog-heading">
+      <h2 id="cloud-survey-title">移动云盘调查问卷（任务 118）</h2>
+      <button type="button" class="close quiet" data-cloud-close="cloud-survey" aria-label="关闭问卷">×</button>
+    </header>
+    <p id="cloud-survey-loading" class="cloud-muted">正在加载官方实时问卷题目…</p>
+    <div id="cloud-survey-body" hidden>
+      <fieldset class="cloud-survey-group">
+        <legend id="survey-q1-label">1. 总体满意度评分（1～10 分）</legend>
+        <div id="survey-score-row" class="cloud-score-row"></div>
+      </fieldset>
+      <fieldset id="survey-q2-group" class="cloud-survey-group" hidden>
+        <legend id="survey-q2-label">2. 需要改进的方面（评分 1～6 分时必填）</legend>
+        <div id="survey-improvements" class="cloud-check-grid"></div>
+        <label id="survey-other-wrap" class="cloud-field" for="survey-other" hidden>
+          请填写其他改进意见
+          <input id="survey-other" type="text" maxlength="250" placeholder="请如实填写">
+        </label>
+      </fieldset>
+      <label class="cloud-field" for="survey-suggestion">
+        <span id="survey-q3-label">3. 意见与建议（选填）</span>
+        <textarea id="survey-suggestion" rows="3" maxlength="250" placeholder="可选填写您的真实建议"></textarea>
+      </label>
+      <fieldset class="cloud-survey-group">
+        <legend id="survey-q4-label">4. 是否愿意接受客服回访</legend>
+        <div class="cloud-radio-row">
+          <label><input type="radio" name="survey-followup" value="true"> 是</label>
+          <label><input type="radio" name="survey-followup" value="false"> 否</label>
+        </div>
+      </fieldset>
+    </div>
+    <p id="cloud-survey-error" class="cloud-error" role="alert"></p>
+    <footer class="cloud-actions">
+      <button type="button" class="secondary" data-cloud-close="cloud-survey">取消</button>
+      <button id="cloud-survey-submit" type="submit" class="primary" disabled>确认提交真实问卷</button>
+    </footer>
+  </form>
+</dialog>
+</body>
+</html>

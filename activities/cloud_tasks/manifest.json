@@ -1,0 +1,10 @@
+{
+  "format_version": 1,
+  "id": "cloud-tasks",
+  "version": "1.0.0",
+  "title": "移动云盘任务",
+  "module": "activities.cloud_tasks.plugin",
+  "home": "/cloud-tasks",
+  "temporary": false,
+  "navigation": "main"
+}

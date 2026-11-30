@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import warnings
 
 from workspace.http_transport import RequestException, requests
-from features.member_benefits.risk_runtime import run_dfp, run_wheel
+from features.member_benefits.risk_runtime import DFP_ALLOWED_SERVERS, run_dfp, run_wheel
 from runtime_paths import DATA_DIR
 
 try:
@@ -41,6 +41,9 @@ WASM_SHA256 = '4f6f69cf9a46a8a2c3fb23ed4c31b08a9da5b2afc1bc2149ee7364c77f0570a8'
 ROOT = Path(__file__).resolve().parents[2] / 'recharge' / 'member_benefits_runtime'
 DFP_STATE_SCOPE = 'member-campus-dfp-state'
 WHEEL_MIN_LIFETIME_MS = 500
+_DFP_BRIDGE_URLS = frozenset(
+    target for server in DFP_ALLOWED_SERVERS for target in (server, server + '?')
+)
 
 
 class CampusProtocolError(Exception):
@@ -52,7 +55,7 @@ class CampusProtocolError(Exception):
 class _RiskTransport:
     def __init__(self):
         self.session = requests.Session(
-            impersonate='chrome150', ja3=EDGE157_JA3, akamai=EDGE157_AKAMAI)
+            impersonate='chrome150', ja3=EDGE157_JA3, akamai=EDGE157_AKAMAI, default_headers=False)
 
     def __enter__(self):
         return self
@@ -60,7 +63,7 @@ class _RiskTransport:
     def request(self, payload):
         url = str(payload.get('url') or '')
         method = str(payload.get('method') or 'POST').upper()
-        if method not in ('GET', 'POST') or url not in (GETTOKEN_URL, 'https://yxfk.market.chinamobile.com:8081/mgt/decision-engine/udid/c1'):
+        if method not in ('GET', 'POST') or (url != GETTOKEN_URL and url not in _DFP_BRIDGE_URLS):
             raise ValueError('设备请求桥拒绝了非预期接口')
         headers = {str(key): str(value) for key, value in (payload.get('headers') or {}).items()
                    if str(key).lower() not in ('host', 'content-length', 'connection')}
@@ -218,7 +221,7 @@ class CampusRiskProtocol:
             if (wheel.get('schema_version') != 1 or wheel.get('error') or
                     not isinstance(values, list) or len(values) != 2 or
                     len(str(values[0])) != 344 or not 600 <= len(str(values[1])) <= 900 or
-                    decoded[:1] != [256] or len(decoded) != 2 or not 480 <= decoded[1] <= 532 or
+                    decoded[:1] != [256] or len(decoded) != 2 or not 480 <= decoded[1] <= 675 or
                     not 8000 <= int(call.get('bodyLen') or 0) <= 12000 or
                     call.get('status') != 200 or str(call.get('responseCode')) != '0' or
                     call.get('responseSuccess') is not True or int(call.get('responseDataLength') or 0) != 32 or
@@ -237,7 +240,11 @@ class CampusRiskProtocol:
             if order is None:
                 return result
             payload = {**order, 'operDfp': None}
-            headers = {'phone': token, 'Referer': page_url,
+            headers = {'phone': token, 'Referer': page_url, 'Origin': ORIGIN,
+                       'User-Agent': EDGE_UA, 'Accept-Language': 'zh-CN',
+                       'sec-ch-ua': '"Not-A.Brand";v="99", "Microsoft Edge";v="157", "Chromium";v="157"',
+                       'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': '"Windows"',
+                       'Sec-Fetch-Dest': 'empty', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Site': 'same-origin',
                        'wasmParams': json.dumps(values, ensure_ascii=False, separators=(',', ':')),
                        'Accept': 'application/json, text/plain, */*',
                        'Content-Type': 'application/json;charset=UTF-8'}

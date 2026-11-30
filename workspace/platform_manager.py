@@ -30,6 +30,7 @@ PACKAGE_SAFE_EXTENSIONS = (
     'credential_cache',
     'app_identity_recover',
     'checkin_scheduler',
+    'lingxi_token_provider',
     'usage_queries',
     'bill_queries',
     'services_queries',
@@ -58,6 +59,16 @@ BUILTIN_CLEANUP = {
         'storage_keys': ('seven-day',),
         'storage_prefixes': (),
         'credential_scopes': (),
+    },
+    'lingxi-kouling': {
+        'storage_keys': ('lingxi-kouling',),
+        'storage_prefixes': (),
+        'credential_scopes': (),
+    },
+    'cloud-tasks': {
+        'storage_keys': ('cloud-tasks',),
+        'storage_prefixes': (),
+        'credential_scopes': ('cloud:activity', 'cloud:file', 'cloud:ai'),
     },
 }
 
@@ -269,7 +280,7 @@ class PlatformManager:
             scheduler = entry['controller'].scheduler
             self.features.bind_scheduler(manifest.id, scheduler,
                 background=tuple(name for name in ('tick','run','_enqueue','login_restored','logged_in') if callable(getattr(scheduler, name, None))),
-                workers=tuple(name for name in ('_work','_perform','_refresh') if callable(getattr(scheduler, name, None))))
+                workers=tuple(name for name in ('_work','_perform','_refresh','_prepare','_run_survey') if callable(getattr(scheduler, name, None))))
 
     def _routes(self):
         @self.app.errorhandler(PlatformError)

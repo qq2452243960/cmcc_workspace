@@ -57,6 +57,34 @@ DEFAULT_PAGE_URL = (
     "?channelCode=P00000011939&pageKey=3&pageRecorded=true"
 )
 
+# Verified V8 call stacks produced by the pinned wheel-0.0.8.js / wheel_bg-0.0.8.wasm
+# pair on the rightsmarket canvas page (mirrors wheel_runtime.js).
+_WHEEL_INIT_STACK = (
+    "Error",
+    "    at eval (eval at <anonymous> (<anonymous>:226:111), <anonymous>:1:1)",
+    "    at https://res.coc.10086.cn/res/cdn/coc1-online/fixedPath/coc3/WASM/wheel-0.0.8.js:226:111",
+    "    at handleError (https://res.coc.10086.cn/res/cdn/coc1-online/fixedPath/coc3/WASM/wheel-0.0.8.js:963:18)",
+    "    at __wbg_eval_c311194bb27c7836 (https://res.coc.10086.cn/res/cdn/coc1-online/fixedPath/coc3/WASM/wheel-0.0.8.js:225:58)",
+    "    at wasm://wasm/0018f6f6:wasm-function[221]:0x4808d",
+    "    at wasm://wasm/0018f6f6:wasm-function[207]:0x450a3",
+    "    at __wbg_finalize_init (https://res.coc.10086.cn/res/cdn/coc1-online/fixedPath/coc3/WASM/wheel-0.0.8.js:1084:10)",
+    "    at Object.__wbg_init [as default] (https://res.coc.10086.cn/res/cdn/coc1-online/fixedPath/coc3/WASM/wheel-0.0.8.js:1166:12)",
+    "    at async https://res.coc.10086.cn/res/cdn/coc1-online/fixedPath/coc3/rightsmarket-h5-canvas/build_production/js/app~d0ae3f07.6d8d6002.js:1052:1",
+)
+_WHEEL_GDT_STACK = (
+    "Error",
+    "    at eval (eval at <anonymous> (<anonymous>:226:111), <anonymous>:1:1)",
+    "    at https://res.coc.10086.cn/res/cdn/coc1-online/fixedPath/coc3/WASM/wheel-0.0.8.js:226:111",
+    "    at handleError (https://res.coc.10086.cn/res/cdn/coc1-online/fixedPath/coc3/WASM/wheel-0.0.8.js:963:18)",
+    "    at __wbg_eval_c311194bb27c7836 (https://res.coc.10086.cn/res/cdn/coc1-online/fixedPath/coc3/WASM/wheel-0.0.8.js:225:58)",
+    "    at wasm://wasm/0018f6f6:wasm-function[221]:0x4808d",
+    "    at wasm://wasm/0018f6f6:wasm-function[146]:0xea5d",
+    "    at wasm://wasm/0018f6f6:wasm-function[165]:0x341ff",
+    "    at wasm://wasm/0018f6f6:wasm-function[356]:0x55c40",
+    "    at Wheel.g_dt_with_custom_url (https://res.coc.10086.cn/res/cdn/coc1-online/fixedPath/coc3/WASM/wheel-0.0.8.js:44:26)",
+    "    at https://res.coc.10086.cn/res/cdn/coc1-online/fixedPath/coc3/rightsmarket-h5-canvas/build_production/js/app~d0ae3f07.6d8d6002.js:1100:22",
+)
+
 # Generated once from the verified 280x60 canvas output. The wheel always draws
 # the same input, so preserving that PNG keeps the embedded runtime deterministic.
 CANVAS_DATA_URL = "data:image/png;base64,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"
@@ -352,16 +380,15 @@ def _run_wheel_python(
             screen_width=390, screen_height=844, window_width=390, window_height=844,
             screen_orientation_type="portrait-primary",
         )
-    else:
-        environment["canvas_fingerprint"] = CANVAS_DATA_URL
+    init_ms = started_ms - 18
     environment.update(
         collection_time=started_ms, cookie=cookie_dict, device_token=[],
         hardware_concurrency=os.cpu_count() or 4, hostname=parsed.hostname or "",
-        init_stack=[], init_time=started_ms, last_call_stack=[],
-        local_storage=local_store, page_url=page_url,
+        init_stack=list(_WHEEL_INIT_STACK), init_time=init_ms, last_call_stack=list(_WHEEL_GDT_STACK),
+        local_storage={"benefit_phone": token}, page_url=page_url,
         platform=nav_platform, platform_touch=f"{nav_platform}:{environment.get('max_touch_points', 0)}",
         port=str(parsed.port or ""), protocol=f"{parsed.scheme}:",
-        time_elapsed=0,
+        time_elapsed=started_ms - init_ms,
         timezone_offset=int((time.altzone if time.localtime(started_ms / 1000).tm_isdst > 0 else time.timezone) / 60),
         tls_fingerprint={"has_subtle_crypto": False, "is_secure_context": True,
                          "protocol": f"{parsed.scheme}:", "user_agent_contains_ssl": "ssl" in user_agent.lower()},
@@ -372,14 +399,32 @@ def _run_wheel_python(
         {"benefit_phone": token, "encryptedText": gdt_pair[1], "timestamp": started_ms},
         ensure_ascii=False, separators=(",", ":"),
     )
+    ua_lower = user_agent.lower()
+    ch_platform = (
+        '"iOS"' if ("iphone" in ua_lower or "ipad" in ua_lower)
+        else '"Android"' if "android" in ua_lower
+        else '"Windows"' if "windows" in ua_lower
+        else '"macOS"' if ("macintosh" in ua_lower or "mac os" in ua_lower)
+        else '"Linux"'
+    )
     req_headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/plain, */*",
-        "Referer": page_url,
-        "Origin": f"{parsed.scheme}://{parsed.netloc}",
-        "User-Agent": user_agent,
+        "content-type": "application/json",
         "coc-aurora": gdt_pair[0],
+        "user-agent": user_agent,
+        "referer": page_url,
+        "accept-language": "zh-CN",
+        "sec-ch-ua": '"Not-A.Brand";v="99", "Microsoft Edge";v="157", "Chromium";v="157"',
+        "sec-ch-ua-mobile": "?1" if mobile else "?0",
+        "sec-ch-ua-platform": ch_platform,
+        "accept": "*/*",
+        "origin": f"{parsed.scheme}://{parsed.netloc}",
+        "priority": "u=1, i",
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
     }
+    if document_cookie:
+        req_headers["cookie"] = document_cookie
     if mock_gettoken:
         resp = {
             "status": 200,

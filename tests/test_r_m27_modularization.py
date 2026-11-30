@@ -35,7 +35,9 @@ EXPECTED_URL_RULES = (
     ('/_ui/p0-sandbox', 'ui_p0_sandbox', ('GET',)),
     ('/access', 'access_page', ('GET',)),
     ('/accounts', 'account_center', ('GET',)),
+    ('/activities/cloud-tasks/static/<path:filename>', 'cloud_tasks.static', ('GET',)),
     ('/activities/daily-gold/static/<path:filename>', 'daily_gold.static', ('GET',)),
+    ('/activities/lingxi-kouling/static/<path:filename>', 'lingxi_kouling.static', ('GET',)),
     ('/activities/seven-day/static/<path:filename>', 'seven_day.static', ('GET',)),
     ('/activities/sunday-drama/static/<path:filename>', 'sunday_drama.static', ('GET',)),
     ('/activities/wechat-checkin/static/<path:filename>', 'wechat_checkin.static', ('GET',)),
@@ -65,6 +67,11 @@ EXPECTED_URL_RULES = (
     ('/api/checkin/teams/awards', 'checkin_team_awards', ('POST',)),
     ('/api/checkin/teams/join', 'join_checkin_teams', ('POST',)),
     ('/api/checkin/teams/preview', 'preview_checkin_teams', ('POST',)),
+    ('/api/cloud-tasks/run', 'cloud_tasks.run', ('POST',)),
+    ('/api/cloud-tasks/settings', 'cloud_tasks.settings', ('POST',)),
+    ('/api/cloud-tasks/status', 'cloud_tasks.status', ('GET',)),
+    ('/api/cloud-tasks/survey', 'cloud_tasks.survey_questions', ('GET',)),
+    ('/api/cloud-tasks/survey', 'cloud_tasks.survey_submit', ('POST',)),
     ('/api/conversation/new', 'new_conversation', ('POST',)),
     ('/api/coupons', 'coupon_list', ('GET',)),
     ('/api/coupons/accounts', 'coupon_accounts', ('GET',)),
@@ -84,6 +91,9 @@ EXPECTED_URL_RULES = (
     ('/api/features', 'features', ('GET',)),
     ('/api/features/<feature_id>', 'switch', ('POST',)),
     ('/api/features/order', 'save_order', ('POST',)),
+    ('/api/lingxi-kouling/run', 'lingxi_kouling.run', ('POST',)),
+    ('/api/lingxi-kouling/settings', 'lingxi_kouling.settings', ('POST',)),
+    ('/api/lingxi-kouling/status', 'lingxi_kouling.status', ('GET',)),
     ('/api/lingxi/chat/batch/<batch_id>', 'get_lingxi_chat_batch', ('GET',)),
     ('/api/lingxi/chat/batch/<batch_id>/stop', 'stop_lingxi_chat_batch', ('POST',)),
     ('/api/lingxi/chat/batch/start', 'start_lingxi_chat_batch', ('POST',)),
@@ -178,12 +188,14 @@ EXPECTED_URL_RULES = (
     ('/bills', 'bills_page', ('GET',)),
     ('/checkin', 'checkin_page', ('GET',)),
     ('/checkin/wechat', 'wechat_checkin.page', ('GET',)),
+    ('/cloud-tasks', 'cloud_tasks.page', ('GET',)),
     ('/coupon-verification/<path:resource>', 'coupon_verification_proxy', ('GET', 'POST')),
     ('/coupons', 'coupons_page', ('GET',)),
     ('/daily-gold', 'daily_gold.page', ('GET',)),
     ('/favicon.ico', 'favicon', ('GET',)),
     ('/information', 'bills_page', ('GET',)),
     ('/lingxi', 'lingxi_page', ('GET',)),
+    ('/lingxi-kouling', 'lingxi_kouling.page', ('GET',)),
     ('/lingxi/tasks', 'lingxi_tasks_page', ('GET',)),
     ('/login-verification/<path:resource>', 'coupon_verification_proxy', ('GET', 'POST')),
     ('/member-benefits', 'member_benefits_page', ('GET',)),
@@ -215,6 +227,7 @@ EXPECTED_EXTENSIONS = (
     'lingxi_batch_runner',
     'lingxi_chat_states',
     'lingxi_scheduler',
+    'lingxi_token_provider',
     'member_benefits',
     'mobile_rights',
     'monthly_coupon_scheduler',
@@ -316,11 +329,11 @@ class RM27BackendModularizationTests(unittest.TestCase):
                 for rule in app.url_map.iter_rules()
             )
         )
-        self.assertEqual(len(actual_rules), 165)
+        self.assertEqual(len(actual_rules), 177)
         self.assertEqual(actual_rules, EXPECTED_URL_RULES)
 
         actual_extensions = tuple(sorted(app.extensions.keys()))
-        self.assertEqual(len(actual_extensions), 34)
+        self.assertEqual(len(actual_extensions), 35)
         self.assertEqual(actual_extensions, EXPECTED_EXTENSIONS)
 
         before_hooks = [fn.__name__ for fn in app.before_request_funcs.get(None, ())]

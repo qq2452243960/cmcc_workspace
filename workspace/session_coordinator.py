@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import secrets
 from threading import Lock, RLock
 import time
+from types import SimpleNamespace
 from typing import Callable
 
 from flask import request, session
@@ -76,6 +77,10 @@ class WorkspaceSessionCoordinator:
         app.extensions['unified_logins'] = self.unified
         app.extensions['lingxi_chat_states'] = self.chat_states
         app.extensions['app_identity_recover'] = self.recover_activity_identity
+        app.extensions['lingxi_token_provider'] = SimpleNamespace(
+            ensure=self.ensure_activity_lingxi_token,
+            invalidate=self.invalidate_activity_lingxi_token,
+        )
 
         self._scoped_ensure_token = self.features.scoped('lingxi', skip_disabled=True)(self._ensure_token)
 
@@ -362,6 +367,39 @@ class WorkspaceSessionCoordinator:
 
     def ensure_token(self, saved, *, refresh: bool = False):
         return self._scoped_ensure_token(saved, refresh=refresh)
+
+    def ensure_activity_lingxi_token(self, login_id: str, *, refresh: bool = False) -> str:
+        """Reuse or refresh the shared Lingxi H5 authCode for activity plugins without coupling to the lingxi UI switch."""
+        with self.unified.lock:
+            saved = self.unified.get_id(login_id)
+            if saved is None:
+                raise AppCredentialError('共享账号已退出，请重新选择账号。', login_required=True)
+            if saved.status == 'login_required':
+                raise AppCredentialError('共享账号需要重新验证，请在账号管理恢复登录。', login_required=True)
+        self._ensure_token(saved, refresh=refresh)
+        with self.unified.lock:
+            current = self.unified.get_id(login_id)
+            if current is None or current.status == 'login_required':
+                raise AppCredentialError('共享账号需要重新验证，请在账号管理恢复登录。', login_required=True)
+            if not current.token:
+                raise LingxiError('灵犀会话暂不可用，请稍后重试。', authentication=True)
+            return current.token
+
+    def invalidate_activity_lingxi_token(self, login_id: str, bad_token: str) -> None:
+        """Clear a rejected shared Lingxi authCode only if it has not already been rotated."""
+        if not bad_token:
+            return
+        with self.unified.lock:
+            saved = self.unified.get_id(login_id)
+            if saved is None or saved.token != bad_token:
+                return
+            saved.token = ''
+            saved.app_context['lingxi_verified_at'] = 0
+            self.unified.save()
+            maintenance = self.app.extensions.get('session_maintenance')
+            if maintenance is not None and hasattr(maintenance, 'due'):
+                maintenance.due.pop(saved.id, None)
+        self.sync_chat_credentials(saved)
 
     def _ensure_token(self, saved, *, refresh: bool = False) -> None:
         # Only APP renewal needs the shared phone lock. Slow Lingxi verification

@@ -1,0 +1,10 @@
+{
+  "format_version": 1,
+  "id": "lingxi-kouling",
+  "version": "1.0.0",
+  "title": "灵犀口令红包",
+  "module": "activities.lingxi_kouling.plugin",
+  "home": "/lingxi-kouling",
+  "temporary": false,
+  "navigation": "main"
+}

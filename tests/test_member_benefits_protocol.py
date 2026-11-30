@@ -83,6 +83,9 @@ class MemberBenefitsProtocolTests(unittest.TestCase):
             kwargs = send.call_args.kwargs
             self.assertEqual(kwargs['headers']['phone'], 't' * 36)
             self.assertEqual(kwargs['headers']['Referer'], PAGE_URL)
+            self.assertEqual(kwargs['headers']['User-Agent'], EDGE_UA)
+            self.assertEqual(kwargs['headers']['sec-ch-ua-platform'], '"Windows"')
+            self.assertEqual(kwargs['headers']['Sec-Fetch-Mode'], 'cors')
             self.assertNotIn('gr-risk-p3', kwargs['headers'])
             self.assertNotIn('Cookie', kwargs['headers'])
             self.assertNotIn('memberId', kwargs['json'])
@@ -322,6 +325,50 @@ class MemberBenefitsProtocolTests(unittest.TestCase):
         finally:
             server.server_close()
             worker.join(timeout=2)
+
+    def test_risk_transport_allows_dfp_url_with_optional_trailing_query_delimiter(self):
+        dfp_base = 'https://yxfk.market.chinamobile.com:8081/mgt/decision-engine/udid/c1'
+        with protocol_module._RiskTransport() as transport:
+            fake_response = Mock(status_code=200, headers={'content-type': 'application/json', 'etag': 't' * 40},
+                                 text='{"status":2}')
+            with patch.object(transport.session, 'request', return_value=fake_response) as send:
+                for target in (dfp_base, dfp_base + '?'):
+                    res = transport.request({'method': 'GET', 'url': target, 'headers': {'param': 'abc'}})
+                    self.assertEqual(res['status'], 200)
+                self.assertEqual(send.call_count, 2)
+                for rejected in (dfp_base + '?extra=1', 'https://evil.example/mgt/decision-engine/udid/c1'):
+                    with self.assertRaisesRegex(ValueError, '设备请求桥拒绝了非预期接口'):
+                        transport.request({'method': 'GET', 'url': rejected})
+
+    def test_prepare_passes_integrity_check_with_pure_python_wheel_runtime(self):
+        class MockGettokenTransport(ProtocolTransport):
+            def request(self, payload):
+                return {
+                    'status': 200,
+                    'headers': {'content-type': 'application/json'},
+                    'body': '{"code":"0","data":"00000000000000000000000000000000","success":true}',
+                    'transport': 'curl_cffi:fixture',
+                }
+
+        entries = (
+            PAGE_URL,
+            'https://dev.coc.10086.cn/coc3/canvas/rightsmarket-h5-canvas/online/zero?memberId=1',
+            'https://dev.coc.10086.cn/coc3/canvas/rightsmarket-h5-canvas/online/halfprizemzone'
+            '?channelCode=P00000011939&pageKey=3&pageRecorded=true',
+            'https://dev.coc.10086.cn/coc3/canvas/rightsmarket-h5-canvas/online/halfprize?memberId=1447',
+        )
+        with TemporaryDirectory() as directory:
+            protocol = CampusRiskProtocol(
+                state_dir=Path(directory),
+                transport_factory=MockGettokenTransport,
+                dfp_runtime=Mock(return_value=dfp_result()),
+            )
+            for entry in entries:
+                with self.subTest(entry=entry):
+                    with patch('features.member_benefits.protocol.WHEEL_MIN_LIFETIME_MS', 0):
+                        result = protocol.prepare((), 't' * 36, '', entry)
+                    self.assertEqual(result['risk_token'], 'p' * 40)
+                    self.assertEqual(len(result['wasm_params']), 2)
 
 
 if __name__ == '__main__':

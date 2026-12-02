@@ -33,7 +33,9 @@ public final class WorkspaceService extends Service {
                     JSONObject result = new JSONObject(Python.getInstance().getModule("workspace.clients.android_runtime").callAttr("start", getFilesDir().getAbsolutePath()).toString());
                     token = result.getString("token"); url = result.getString("url");
                 } catch (Exception failure) {
-                    error = "本机服务启动失败，请关闭后重试。";
+                    String detail = failure.getMessage();
+                                        if (detail != null && detail.length() > 300) detail = detail.substring(0, 300);
+                                        error = "本机服务启动失败：" + failure.getClass().getSimpleName() + (detail == null || detail.isEmpty() ? "" : "：" + detail) + "。请截图发我。";
                     starting = false;
                     if (wake != null && wake.isHeld()) wake.release();
                     android.util.Log.e("LingxiWorkspace", "Startup failed", failure);

@@ -18,14 +18,16 @@ from zlib import error as CompressionError
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+_RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"})
+
+
+def _isreserved(name):
+    stem = name.split(".", 1)[0].upper()
+    return stem in _RESERVED_NAMES or re.fullmatch(r"(COM|LPT)[1-9]", stem) is not None
+
+
 if not hasattr(ntpath, "isreserved"):
-    _RESERVED = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"})
-
-  def isreserved(name):
-        stem = name.split(".", 1)[0].upper()
-        return stem in _RESERVED or re.fullmatch(r"(COM|LPT)[1-9]", stem) is not None
-
-    ntpath.isreserved = isreserved
+    ntpath.isreserved = _isreserved
 
 
 FORMAT_VERSION = 1

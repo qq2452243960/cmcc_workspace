@@ -1,0 +1,74 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/android.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 35
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+
+      - name: Install Gradle 8.10.2
+        run: |
+          mkdir -p .build/android-tools/gradle
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.10.2-bin.zip -o /tmp/gradle-8.10.2-bin.zip
+          unzip -q /tmp/gradle-8.10.2-bin.zip -d .build/android-tools/gradle
+          .build/android-tools/gradle/gradle-8.10.2/bin/gradle --version
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
+          python3 -m pip install Pillow
+
+      - name: Install Node dependencies
+        run: npm ci --prefix web
+
+      - name: Build Android APK
+        run: |
+          mkdir -p analysis
+          python3 build_tools/build_android.py
+          ls -lh release/
+          sha256sum release/LingxiWorkspace-2.1.0-Android-arm64.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LingxiWorkspace-2.1.0-Android-arm64
+          path: release/LingxiWorkspace-2.1.0-Android-arm64.apk
+          if-no-files-found: error
+          retention-days: 30

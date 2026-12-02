@@ -47,7 +47,6 @@ public final class MemberBenefitsV8 {
     }
 
     private static final int V8_MAX_HEAP_SIZE_MB = 128;
-    private static final long NEAR_HEAP_LIMIT_HEADROOM_BYTES = 16L * 1024L * 1024L;
     private static boolean v8FlagsConfigured = false;
 
     private static synchronized void ensureV8FlagsConfigured() {
@@ -64,10 +63,6 @@ public final class MemberBenefitsV8 {
         ensureV8FlagsConfigured();
         V8Runtime runtime = V8Host.getV8Instance().createV8Runtime();
         try {
-            runtime.setNearHeapLimitCallback((currentHeapLimit, initialHeapLimit) -> {
-                runtime.terminateExecution();
-                return currentHeapLimit + NEAR_HEAP_LIMIT_HEADROOM_BYTES;
-            });
             try (V8ValueGlobalObject global = runtime.getGlobalObject()) {
                 global.bind(bridge);
                 global.set("__member_config_json", configJson);

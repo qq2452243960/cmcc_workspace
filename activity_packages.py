@@ -20,10 +20,12 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 if not hasattr(ntpath, "isreserved"):
     _RESERVED = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"})
+
   def isreserved(name):
-      stem = name.split(".", 1)[0].upper()
-    return stem in _RESERVED or re.fullmatch(r"(COM|LPT)[1-9]", stem) is not None
-ntpath.isreserved = isreserved
+        stem = name.split(".", 1)[0].upper()
+        return stem in _RESERVED or re.fullmatch(r"(COM|LPT)[1-9]", stem) is not None
+
+    ntpath.isreserved = isreserved
 
 
 FORMAT_VERSION = 1
